@@ -105,6 +105,10 @@ static void scan_f32_start(void) {
     static int started; if (started || !getenv("DM_SCAN_F32")) return; started = 1;
     pthread_t t; if (!pthread_create(&t, NULL, scan_f32_main, NULL)) { pthread_detach(t); LOG("[scan] DM_SCAN_F32=%s: the game's memory searched every 10 s", getenv("DM_SCAN_F32")); }
 }
+// the guest's memory for the cheat engine (cheats.c): the whole block, the heap as opened so far, the alias region
+void dm_guest_regions(uint64_t *as, uint64_t *as_n, uint64_t *heap, uint64_t *heap_n, uint64_t *alias, uint64_t *alias_n) {
+    *as = (uint64_t)(uintptr_t)g_as; *as_n = g_as ? RESERVE : 0; *heap = (uint64_t)(uintptr_t)g_heap; *heap_n = g_heap_cur; *alias = (uint64_t)(uintptr_t)g_alias; *alias_n = g_alias_cap;
+}
 int dm_guest_as_contains(uintptr_t a) { uintptr_t b = (uintptr_t)g_as; return g_as && a >= b && a - b < RESERVE; }
 
 static void *alias_windows_thread(void *arg);
