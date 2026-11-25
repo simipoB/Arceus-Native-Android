@@ -2392,8 +2392,14 @@ typedef struct vtex {
     struct { uint64_t key, frame; uint16_t lv, ly; uint8_t asp, dc; } sk[8]; int nsk; int presented;   // stores of its attachments not yet read or overwritten (sk_*); shown in the window
     uint8_t dkeep; uint64_t dfirst;        // DM_VK_DEPTH_DISCARD: something read this depth image (keep storing it); the frame it was first a pass's depth (depth_store)
     uint64_t hp_stamp;                     // HUD-free frame generation: g_hp_seq + 1 of the frame it was last a render target in (hp_*)
+    uint64_t wg_any, wg_whole;             // pass memo: g_wg_seq at its last write of any kind / at its last write other than a one-subresource colour pass (wg_*)
     xf_t xf;                               // renderer stage 3 (xf_learn.h): its frame-end depth / stencil store, learnt from the next frames (under g_fgrmu)
 } vtex;
+// Pass memo (DM_VK_PASS_MEMO): write generations. wg_any moves at every write (a sampled image's content); wg_whole at every write that is not a draw pass
+//   into one colour subresource and nothing else (those are told apart per subresource by the memo's own table, memo_draw)
+static uint64_t g_wg_seq;
+static inline void wg_any(vtex *x) { if (x) x->wg_any = ++g_wg_seq; }
+static inline void wg_whole(vtex *x) { if (x) x->wg_whole = x->wg_any = ++g_wg_seq; }
 // the queue family takes timestamps (the frame recorder's pass times, fg_rec.h); looked up once
 static int g_tsq_ok(void) {
     static int v = -1; if (v >= 0) return v;
@@ -4458,7 +4464,7 @@ typedef struct { vtex *x; VkImageView v; uint32_t w, h, layers; p_set_rt rt; uin
 static lc_ent g_lc[LC_N], g_lc_cur;   // kept clears (g_nlc of them); the one the pass being begun takes
 static int g_lc_busy; static pthread_t g_lc_thr;   // (a kept clear being written out: its pass_begin takes and writes nothing; the thread that keeps them)
 static uint64_t g_lc_kept, g_lc_folded, g_lc_replaced, g_lc_written, g_lc_redo, g_lc_net;   // the present line: kept, taken by a load op, replaced, written out as before, passes begun again, by the read net
-static int lc_settle(void);
+static int lc_settle(void); static void memo_pass_writes(void);
 static int pass_begin(void) {
     tf_end();
     if (P.open && g_rt_stale) rt_resolve();
@@ -4572,6 +4578,7 @@ static int pass_begin(void) {
         pthread_mutex_unlock(&g_fgrmu); }
     if (!P_tf) { hp_pass_begin(CB(), hp_c0); g_hpc.z = hp_z; g_hpc.zclr = (uint8_t)hp_zclr; g_hpc.zcd = hp_zcd; }   // (HUD-free frame generation: the scene copy before the first HUD pass)
     if (!P_tf) g_seg_fgp = fgr_pass_begin(CB(), tw, th, nlay ? nlay : 1, P.samples, fga, fgn);   // (the held frame decides this pass's stores by it)   // (the transform feedback capture passes are ours, not the game's)
+    memo_pass_writes();   // (pass memo: the targets' write generations)
     g_ra_next = !P_tf;   // (a held frame: the game's pass gets the render area its draws reach, seg_area)
     rend_begin(CB(), &ri, P.cfmt, P.hd ? P.dfmt : P.hs ? P.sfmt : 0, P.samples, 0); g_stat_begins++;
     if (prof) { uint64_t pt3 = mono_ns(); g_pb_ns[0] += pt1 - pt0; g_pb_ns[1] += pt2 - pt1; g_pb_ns[2] += pt3 - pt2; }
@@ -5911,6 +5918,7 @@ static void push_stage_h(vshader *s, int st, VkPipelineBindPoint bp, VkPipelineL
                 else if (h->skind == S_UBO) sid = (int)(ubo_word(st, h->sreg, h->soff) >> 20);
                 else if (h->skind == S_ID) sid = h->sreg;
                 VkImageView v = tid ? tex_view_for(tid, r, storage, s->key, st, s->img_writes) : VK_NULL_HANDLE;
+                if (storage && tid > 0) { treg_t wrg; if (treg_get(tid, &wrg)) wg_whole(tex_res(&wrg.t)); }   // (pass memo: a storage image may be written)
                 if (TD_TRACE) VLOG("[trace]   %s %s tid %d ser=%llu%s", storage ? "image" : "texture", r->name, tid, 0ull, v ? "" : " (no view: dummy)");
                 // DM_VK_TEXOVR=<fs key>:<binding>=0|1,...: that binding reads 0 or 1. Without it, the game profile's tex_unwritten_one pairs read 1 (textures the game
                 // never draws on this host: Pokémon Legends: Arceus' ambient occlusion result, whose pass never runs); DM_VK_TEXOVR=none turns that off
@@ -5998,46 +6006,117 @@ static int shadow_target(const p_set_rt *rt) {
 //   a draw into a single colour target (no depth) whose program, blend state, draw parameters, vertex bindings, bound texture handles and the uniform bytes its
 //   shaders read hash the same as the last draw into that target subresource one frame earlier. Logged every 300 frames
 static _Atomic uint64_t g_present_n;   // (defined with the present code)
-static int memo_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_PASS_MEMO"); v = e && !strcmp(e, "count") ? 1 : 0;
-    if (v) VLOG("pass memo: counting draws that repeat the frame before into the same target subresource (DM_VK_PASS_MEMO=count; nothing is left out)"); } return v; }
-typedef struct { uint64_t key, hash, frame; } memo_ent;
+static int memo_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_PASS_MEMO"); v = !e ? 0 : !strcmp(e, "count") ? 1 : (!strcmp(e, "skip") || !strcmp(e, "1")) ? 2 : 0;
+    if (v == 2 && (getenv("DM_GOLDEN_REC") || sk_on())) { VLOG("pass memo: counting only (a golden recording and learnt stores need every pass)"); v = 1; }
+    if (v) VLOG("pass memo: %s (DM_VK_PASS_MEMO=%s)", v == 2 ? "a draw that repeats the last write into the same colour subresource, with nothing else written to that image since, is left out"
+                                                             : "counting draws that repeat (nothing is left out)", e); } return v; }
+typedef struct { uint64_t key, hash, frame, whole; uint8_t ok; } memo_ent;
 enum { MEMO_N = 4096 };
 static memo_ent g_memo_t[MEMO_N];
-static uint64_t g_memo_frame, g_memo_cand, g_memo_rep, g_memo_cand_s, g_memo_rep_s, g_memo_ubytes;   // (_s: targets of 128 x 128 or less)
-static uint64_t memo_fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } return h; }
-static void memo_count(const p_draw *dw, const p_draw_idx *di) {
+static uint64_t g_memo_why[17];   // (not eligible, by reason: memo_draw's why)
+static uint64_t g_memo_frame, g_memo_cand, g_memo_rep, g_memo_cand_s, g_memo_rep_s, g_memo_ubytes, g_memo_skip, g_memo_inel;   // (_s: targets of 128 x 128 or less)
+static uint64_t memo_fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h ^= w; h *= 1099511628211ull; h ^= h >> 29; }
+    for (; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h; }
+// the target when it is one colour subresource and nothing else (one layer, no depth / stencil, not multisampled): its image, and a key for the subresource
+static vtex *memo_target(uint64_t *key) {
+    if (!R.has_rt || R.rt.n != 1 || R.rt.depth || !R.rt.color[0]) return NULL;
+    vtex *x = tex_res(R.rt.color[0]); if (!x || !x->img || x->samples > 1 || x->is3d) return NULL;
+    const view_t *v = R.rt.has_cview[0] ? &R.rt.cview[0] : NULL;
+    int layers = v && v->set_layers ? (int)v->nlayers : (int)x->layers; if (layers != 1) return NULL;   // (a layered pass: every face at once)
+    uint32_t lv = v && v->set_levels ? v->base_level : 0, ly = v && v->set_layers ? v->min_layer : 0;
+    uint64_t k = memo_fnv(1469598103934665603ull, &x, sizeof x); k = memo_fnv(k, &lv, 4); k = memo_fnv(k, &ly, 4); *key = k | 1;
+    return x;
+}
+// pass_begin: the targets are written. A pass into one colour subresource with no clear moves only wg_any (memo_draw keeps that subresource's own record of its
+//   last write); any other pass moves wg_whole of everything it attaches
+static void memo_pass_writes(void) {
+    if (!memo_mode()) return;
+    uint64_t k; vtex *one = pend_raw() ? NULL : memo_target(&k);
+    if (one) { wg_any(one); return; }
+    for (int i = 0; i < 8; i++) if (R.rt.color[i]) wg_whole(tex_res(R.rt.color[i]));
+    if (R.rt.depth) wg_whole(tex_res(R.rt.depth));
+}
+// A draw: 1 when it is left out. Eligible: into one colour subresource, no clear pending, no pass open on it yet this frame, no blending / logic op (its output does
+//   not depend on what is there), no transform feedback, not indirect, shaders that write nothing else (storage buffers / images) and read no texel buffers or
+//   uniform pointers, vertex and index data of 4 KB or less. Hashed: program, blend / colour / channel mask / multisample / polygon state, vertex layout and data,
+//   index data, viewports, depth range, scissor, draw parameters, the uniform bytes the shaders read, each texture's handle, registration, image and that image's
+//   write generation (wg_any), separate samplers' handles. Left out when the same hash was the last write into that subresource and nothing else wrote the image
+//   since (wg_whole as it was). Counted either way, logged every 300 frames ("[memo]")
+static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
     uint64_t f = atomic_load(&g_present_n);
     if (f != g_memo_frame) {
         if (f / 300 != g_memo_frame / 300 && g_memo_cand) {
-            VLOG("[memo] frames up to %llu: %llu draws into a lone colour target, %llu (%.1f %%) the same as the frame before into the same subresource; small targets (<= 128 px): %llu, %llu (%.1f %%) the same; %.1f KB of uniforms hashed a frame",
+            VLOG("[memo] frames up to %llu: %llu draws into a lone colour target, %llu (%.1f %%) the same as the frame before into the same subresource; small targets (<= 128 px): %llu, %llu (%.1f %%) the same; left out %llu (%.1f a frame), not eligible %llu; %.1f KB of uniforms hashed a frame",
                  (unsigned long long)f, (unsigned long long)g_memo_cand, (unsigned long long)g_memo_rep, 100.0 * g_memo_rep / g_memo_cand, (unsigned long long)g_memo_cand_s,
-                 (unsigned long long)g_memo_rep_s, g_memo_cand_s ? 100.0 * g_memo_rep_s / g_memo_cand_s : 0.0, g_memo_ubytes / 300.0 / 1024.0);
-            g_memo_cand = g_memo_rep = g_memo_cand_s = g_memo_rep_s = g_memo_ubytes = 0; }
+                 (unsigned long long)g_memo_rep_s, g_memo_cand_s ? 100.0 * g_memo_rep_s / g_memo_cand_s : 0.0, (unsigned long long)g_memo_skip, g_memo_skip / 300.0,
+                 (unsigned long long)g_memo_inel, g_memo_ubytes / 300.0 / 1024.0);
+            { static const char *nm[17] = { "pass open", "clear", "blend", "logic op", "xfb", "capture", "indirect", "program", "vertex data", "index data",
+                "storage buffer", "storage buffer (uniform)", "storage image", "texel buffer", "uniform pointer", "deferred uniforms", "reads its target" };
+              char t[600]; size_t o = 0; for (int i = 0; i < 17; i++) if (g_memo_why[i] && o < sizeof t - 40) o += (size_t)snprintf(t + o, sizeof t - o, " %s %llu;", nm[i], (unsigned long long)g_memo_why[i]);
+              if (o) VLOG("[memo] not eligible because:%s", t); memset(g_memo_why, 0, sizeof g_memo_why); }
+            g_memo_cand = g_memo_rep = g_memo_cand_s = g_memo_rep_s = g_memo_ubytes = g_memo_skip = g_memo_inel = 0; }
         g_memo_frame = f; }
-    if (!R.has_rt || R.rt.n != 1 || R.rt.depth || !R.rt.color[0] || !S.prog) return;
-    vprog *pr = prog_get(S.prog); if (!pr) return;
-    const tex_t *t = R.rt.color[0]; const uint64_t off = 1469598103934665603ull;
-    uint64_t key = memo_fnv(off, &t->serial, sizeof t->serial); if (R.rt.has_cview[0]) key = memo_fnv(key, &R.rt.cview[0], sizeof R.rt.cview[0]);
-    uint64_t h = memo_fnv(off, &S.prog, sizeof S.prog);
-    h = memo_fnv(h, &S.blend[0], sizeof S.blend[0]); h = memo_fnv(h, &S.color, sizeof S.color); h = memo_fnv(h, S.vbuf, sizeof S.vbuf);
-    if (dw) h = memo_fnv(h, dw, sizeof *dw); if (di) h = memo_fnv(h, di, sizeof *di);
-    for (int st = 0; st < 5; st++) { const vshader *s = pr->sh[st]; if (!s) continue;
-        for (int i = 0; i < s->nres; i++) { const vres_how *hw = &s->how[i]; if (hw->reg >= 16) continue;
-            if (hw->what == W_CBUF) { const p_bind_buf *u = &S.ubo[st][hw->reg]; if (!u->addr || !u->size) continue;
-                uint64_t n = u->size < 4096 ? u->size : 4096; uint8_t b[4096];
-                if (g_nubd && ubd_hits(u->addr, u->addr + n)) { if (!ubd_covers(u->addr, u->addr + n)) { h = memo_fnv(h, &u->addr, 8); continue; } ubd_read(u->addr, n, b); }
-                else memcpy(b, (const void *)(uintptr_t)u->addr, n);
-                h = memo_fnv(h, b, n); g_memo_ubytes += n; }
-            else if (hw->what == W_TEX && hw->reg < NTEX) h = memo_fnv(h, &S.tex[st][hw->reg], sizeof S.tex[st][hw->reg]); } }
-    uint32_t lv = R.rt.has_cview[0] ? R.rt.cview[0].base_level : 0, w = t->d.width >> lv, ht = t->d.height >> lv;
-    int small = w <= 128 && ht <= 128;
+    uint64_t key; vtex *x = memo_target(&key); if (!x || !S.prog) return 0;
     memo_ent *e = &g_memo_t[key % MEMO_N];
-    int rep = e->key == key && e->frame + 1 == f && e->hash == h;
-    g_memo_cand++; g_memo_rep += rep; g_memo_cand_s += small; g_memo_rep_s += rep && small;
-    e->key = key; e->hash = h; e->frame = f;
+    int open_here = P.open && !g_rt_stale;   // (a pass already open on these targets: an earlier draw of this frame wrote the subresource)
+    int why = open_here ? 0 : pend_raw() ? 1 : (S.color.blend_en & 1) ? 2 : S.color.logic_op != NVN_LOGIC_OP_COPY ? 3 : (P_tf || S.tf_on) ? 4 : atomic_load(&g_cap) == 2 ? 5
+            : (dw && (dw->ind || dw->mdi_cnt)) || (di && (di->ind || di->mdi_cnt)) ? 6 : -1;
+    int ok = why < 0;
+    vprog *pr = ok ? prog_get(S.prog) : NULL; if (ok && !pr) { ok = 0; why = 7; }
+    uint64_t h = 1469598103934665603ull;
+    if (ok) {
+        h = memo_fnv(h, &S.prog, sizeof S.prog); h = memo_fnv(h, &S.blend[0], sizeof S.blend[0]); h = memo_fnv(h, &S.color, sizeof S.color); h = memo_fnv(h, &S.chmask, sizeof S.chmask);
+        h = memo_fnv(h, &S.ms, sizeof S.ms); h = memo_fnv(h, &S.poly, sizeof S.poly);
+        h = memo_fnv(h, S.attr, sizeof S.attr[0] * (size_t)(S.nattr > 0 && S.nattr <= 16 ? S.nattr : 0)); h = memo_fnv(h, S.stream, sizeof S.stream[0] * (size_t)(S.nstream > 0 && S.nstream <= 16 ? S.nstream : 0));
+        h = memo_fnv(h, S.vp, sizeof S.vp); h = memo_fnv(h, S.dr, sizeof S.dr); h = memo_fnv(h, &R.has_sc, sizeof R.has_sc); if (R.has_sc) h = memo_fnv(h, &R.sc, sizeof R.sc);
+        h = memo_fnv(h, S.blend_color, sizeof S.blend_color); h = memo_fnv(h, &S.rast_discard, sizeof S.rast_discard);
+        if (dw) h = memo_fnv(h, dw, sizeof *dw); if (di) h = memo_fnv(h, di, sizeof *di);
+        // index data, by content (and the highest vertex it reaches); then the vertex data the draw can read, by content: each stream the attributes use, from
+        //   its start to the last vertex (instance) read plus the furthest attribute's offset and 16 bytes; 64 KB at most a stream
+        uint64_t nvert = 0, ninst = 1;
+        if (dw) { nvert = (uint64_t)(dw->first > 0 ? dw->first : 0) + (uint64_t)(dw->count > 0 ? dw->count : 0); ninst = (uint64_t)(dw->base_instance > 0 ? dw->base_instance : 0) + (uint64_t)(dw->instances > 0 ? dw->instances : 1); }
+        if (ok && di) { uint64_t isz = di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4, n = (uint64_t)(di->count > 0 ? di->count : 0) * isz;
+            if (n > 16384 || !di->ibuf || (g_nubd && ubd_hits(di->ibuf, di->ibuf + n))) { ok = 0; why = 9; }
+            else { const uint8_t *ib = (const uint8_t *)(uintptr_t)di->ibuf; uint64_t mx = 0;
+                h = memo_fnv(h, ib, (size_t)n);
+                for (uint64_t i = 0; i < (uint64_t)di->count; i++) { uint64_t v = isz == 1 ? ib[i] : isz == 2 ? ((const uint16_t *)ib)[i] : ((const uint32_t *)ib)[i]; if (v > mx) mx = v; }
+                nvert = (uint64_t)((int64_t)mx + di->base_vertex + 1 > 0 ? (int64_t)mx + di->base_vertex + 1 : 0);
+                ninst = (uint64_t)(di->base_instance > 0 ? di->base_instance : 0) + (uint64_t)(di->instances > 0 ? di->instances : 1); } }
+        for (int b = 0; ok && b < 16; b++) { const NVNbufferRange *vb = &S.vbuf[b]; if (!vb->address) continue;
+            int used = 0; uint64_t aoff = 0;
+            for (int a = 0; a < S.nattr && a < 16; a++) if (S.attr[a].fmt && S.attr[a].stream == (uint32_t)b) { used = 1; if (S.attr[a].offset > aoff) aoff = S.attr[a].offset; }
+            if (!used) continue;
+            uint64_t stride = b < S.nstream ? S.stream[b].stride : 0, div = b < S.nstream ? S.stream[b].divisor : 0, nel = div ? (ninst + div - 1) / div : nvert;
+            uint64_t n = (nel ? (nel - 1) * stride : 0) + aoff + 16; if (vb->size && n > vb->size) n = vb->size;
+            if (n > 65536 || (g_nubd && ubd_hits(vb->address, vb->address + n))) { ok = 0; why = 8; break; }
+            h = memo_fnv(h, &n, sizeof n); h = memo_fnv(h, (const void *)(uintptr_t)vb->address, (size_t)n); }
+        for (int st = 0; ok && st < 5; st++) { const vshader *sh = pr->sh[st]; if (!sh) continue;
+            for (int i = 0; ok && i < sh->nres; i++) { const vres_how *hw = &sh->how[i];
+                if (hw->what == W_SSBO || hw->what == W_SBUFU || hw->what == W_IMG || hw->what == W_TBUF || hw->what == W_UBOP) { ok = 0; why = 10 + (hw->what == W_SSBO ? 0 : hw->what == W_SBUFU ? 1 : hw->what == W_IMG ? 2 : hw->what == W_TBUF ? 3 : 4); break; }
+                if (hw->what == W_CBUF) { if (hw->reg >= 16) continue; const p_bind_buf *u = &S.ubo[st][hw->reg]; if (!u->addr || !u->size) continue;
+                    uint64_t n = u->size < 4096 ? u->size : 4096; uint8_t b[4096];
+                    if (g_nubd && ubd_hits(u->addr, u->addr + n)) { if (!ubd_covers(u->addr, u->addr + n)) { ok = 0; why = 15; break; } ubd_read(u->addr, n, b); }
+                    else memcpy(b, (const void *)(uintptr_t)u->addr, n);
+                    h = memo_fnv(h, b, n); g_memo_ubytes += n; }
+                else if (hw->what == W_TEX || hw->what == W_TEXU) {   // the texture: its handle, registration, image and that image's write generation
+                    uint64_t th = hw->what == W_TEX ? (hw->reg < NTEX ? S.tex[st][hw->reg] : 0) : ubo_word(st, hw->reg, hw->off);
+                    int tid = (int)(th & 0xfffff); treg_t rg; h = memo_fnv(h, &th, sizeof th);
+                    if (tid > 0 && treg_get(tid, &rg)) { vtex *tx = tex_res(&rg.t); if (tx == x) { ok = 0; why = 16; break; }   // (it reads its own target)
+                        h = memo_fnv(h, &rg, sizeof rg); h = memo_fnv(h, &tx, sizeof tx); if (tx) h = memo_fnv(h, &tx->wg_any, sizeof tx->wg_any); }
+                    if (hw->skind == S_SEP && hw->sreg < 128) h = memo_fnv(h, &S.samp[st][hw->sreg], 8); } } }
+    }
+    uint32_t lv = R.rt.has_cview[0] && R.rt.cview[0].set_levels ? R.rt.cview[0].base_level : 0, w = x->w >> lv, ht = x->h >> lv; int small = w <= 128 && ht <= 128;
+    int same = ok && e->ok && e->key == key && e->hash == h;
+    g_memo_cand++; g_memo_cand_s += small; if (!ok) { g_memo_inel++; if (why >= 0 && why < 17) g_memo_why[why]++; }
+    if (same && e->frame + 1 == f) { g_memo_rep++; g_memo_rep_s += small; }
+    if (same && e->whole == x->wg_whole && memo_mode() == 2) { g_memo_skip++; e->frame = f; return 1; }
+    e->key = key; e->hash = h; e->frame = f; e->whole = x->wg_whole; e->ok = (uint8_t)ok;   // (the draw runs: the subresource's last write is this one)
+    return 0;
 }
 static void draw(const p_draw *dw, const p_draw_idx *di) {
-    if (memo_mode()) memo_count(dw, di);
+    if (memo_mode() && memo_draw(dw, di)) return;   // (pass memo: the same draw into an unchanged subresource is left out)
     if (&dm_shadow_off && dm_shadow_off && R.has_rt && shadow_target(&R.rt)) return;
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_DUALSRC"); on = !(e && (!strcmp(e, "off") || !strcmp(e, "keep"))); }
     const blend_st b = S.blend[0];
@@ -6500,6 +6579,7 @@ static int zcopy_draw(vtex *s, vtex *d, const VkImageSubresourceLayers *ss, cons
         //   buffer outside a pass is a secondary (a gap, seg_gap_begin), where a render pass cannot begin (VUID-vkCmdBeginRenderPass-bufferlevel: Adreno's render
         //   passes, Q_NO_DYNREN). rend_begin makes the copy a pass of its own there: recorded into a secondary that inherits it, the pass begun around it in the primary
         //   at the flush (seg_record_prim). CB () is that secondary until rend_end; elsewhere it is the submission's command buffer, as before
+        wg_whole(d);   // (pass memo)
         rend_begin(CB(), &ri, NULL, (uint32_t)d->fmt, 1, 0);
         VkCommandBuffer cb = CB();
         vkCmdSetViewport(cb, 0, 1, &vpt); vkCmdSetScissor(cb, 0, 1, &sc);
@@ -6610,6 +6690,7 @@ static int b10_quantize_region(VkCommandBuffer cb, vtex *x, uint32_t level, uint
 static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
     vtex *x = tex_res(c->tex);
     sk_read(x);   // copied from, or written in part
+    if (!to_buffer) wg_whole(x);   // (pass memo)
     if (!to_buffer && x && (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) g_st_used = 0xff;   // (stencil from memory: any bit)
     if (log_copy_pair(c->tex->serial, c->src | (uint64_t)to_buffer << 63)) VLOG("frame %llu copy %s: texture ser %llu %ux%u format %#x flags %#x region %d,%d %dx%d, buffer %#llx%s", (unsigned long long)g_frame_no, to_buffer ? "texture→buffer" : "buffer→texture", (unsigned long long)c->tex->serial,
                          c->tex->d.width, c->tex->d.height, c->tex->d.format, c->tex->d.flags, c->r.xoffset, c->r.yoffset, c->r.width, c->r.height, (unsigned long long)c->src, x && x->img ? "" : " (no image)");
@@ -6670,6 +6751,7 @@ static void copy_t2t(const p_copy_t2t *c) {
                          c->src->d.width, c->src->d.height, c->src->d.format, c->src->d.flags, c->sr.xoffset, c->sr.yoffset, c->sr.width, c->sr.height, (unsigned long long)c->dst->serial,
                          c->dst->d.width, c->dst->d.height, c->dst->d.format, c->dst->d.flags, c->dr.xoffset, c->dr.yoffset, c->dr.width, c->dr.height, s && d && s->img && d->img ? "" : " (an image missing)");
     if (!s || !d || !s->img || !d->img) return;
+    wg_whole(d);   // (pass memo)
     depth_read(s);   // (copied from: DM_VK_DEPTH_DISCARD keeps storing it)
     if (s->drop || d->drop) { RED_ONCE(105, "a texture kept at half quality in a texture copy: left out (DM_VK_TEX_QUALITY=full to compare)"); return; }
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
@@ -6748,6 +6830,7 @@ static void copy_t2t(const p_copy_t2t *c) {
 static void clear_tex(const p_clear_tex *c) {
     vtex *x = tex_res(c->tex); if (!x || !x->img) return;
     sk_read(x);   // (counted as a read: the pending store keeps storing)
+    wg_whole(x);   // (pass memo)
     unsigned lv = c->has_view && c->view.set_levels ? c->view.base_level : 0, l0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     int nz = c->r.depth ? c->r.depth : 1;
     uint32_t w = x->w >> lv ? x->w >> lv : 1, h = x->h >> lv ? x->h >> lv : 1;
