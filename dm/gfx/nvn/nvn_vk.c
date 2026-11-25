@@ -1584,7 +1584,7 @@ typedef struct { VkBuffer buf; vmalloc_t a; uint8_t *map; VkDeviceSize used, siz
 // (ra / box: the part of the target the pass's contents can write, seg_area: ra 0 unknown (the whole target), 1 known and nothing yet, 2 known: box)
 // (dsk / dsw / dst: a game pass that pass_end closed knows whether it wrote its depth / stencil attachment (P.dwrote / swrote, a clear by load op included) and whether
 //   a draw in it tested either (P.dtest); dsk 0: not known (our own passes, a pass closed elsewhere), taken as written and tested: seg_record_prim's NONE ops)
-typedef struct { int pass, fgp; VkCommandBuffer cb; VkRenderingInfo ri; VkRenderingAttachmentInfo ca[8], da, sa; uint32_t cf[8], dsfmt, samples, work; int ra; VkRect2D box; uint8_t dsk, dsw, dst; } seg_t;
+typedef struct { int pass, fgp; VkCommandBuffer cb; VkRenderingInfo ri; VkRenderingAttachmentInfo ca[8], da, sa; uint32_t cf[8], dsfmt, samples, work; int ra; VkRect2D box; uint8_t dsk, dsw, dst, own; uint32_t pgd; } seg_t;   // (own / pgd: DM_VK_PASSGPU on held frames: ours, draws in it)
 typedef struct {
     VkCommandPool pool; VkCommandBuffer cb, ucb; int ucb_open; uint64_t fence;
     VkCommandBuffer prim; VkCommandBuffer *sec; int nsec, csec; int dec; seg_t *seg; int nseg, cseg; seg_t cur;   // (the held frame's pieces: above; prim the submission's own primary)
@@ -1725,9 +1725,9 @@ static void gpu_ts_done(sub_t *s) {
 //   ("[passgpu]"), then the counts start again. The timestamps between passes keep the GPU from running a pass into the next: the total is a little above normal
 enum { PG_PER = 512, PG_STATS = 1024, PG_SIGS = 96 };
 typedef struct { uint16_t w, h; uint32_t cf0, dsf; uint8_t nc, ord, own; } pg_sig;
-typedef struct { pg_sig sig; uint32_t draws; uint64_t frame; } pg_meta;
-typedef struct { pg_sig sig; double ms; uint64_t n, draws; } pg_stat;
-static int g_pg; static VkQueryPool g_pgq; static double g_pgper;
+typedef struct { pg_sig sig; uint32_t draws; uint64_t frame; uint16_t mg, area; } pg_meta;   // (mg: passes merged into it; area: render area, per mille of the target)
+typedef struct { pg_sig sig; double ms; uint64_t n, draws, mg, area; } pg_stat;
+static int g_pg, g_pg_every = 300; static VkQueryPool g_pgq; static double g_pgper;
 static pg_meta g_pgm[NSUB][PG_PER / 2]; static int g_pgn[NSUB], g_pg_open = -1; static uint64_t g_pg_draws0;
 static pg_sig g_pg_fsig[PG_SIGS]; static uint8_t g_pg_fcnt[PG_SIGS]; static int g_pg_nfs; static uint64_t g_pg_fframe = ~0ull;   // (record side: this frame's targets seen)
 static pg_stat g_pgs[PG_STATS]; static int g_pg_ns; static uint64_t g_pg_last, g_pg_from = ~0ull, g_pg_frames, g_pg_lastf = ~0ull; static double g_pg_tot;   // (completion side)
@@ -1738,8 +1738,8 @@ static void pg_init(uint32_t valid_bits) {
     if (!valid_bits || !(g_props.limits.timestampPeriod > 0)) { VLOG("[passgpu] the queue has no timestamps: no per-pass GPU time"); return; }
     VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = PG_PER * NSUB };
     if (vkCreateQueryPool(g_dev, &qi, NULL, &g_pgq)) { g_pgq = VK_NULL_HANDLE; return; }
-    g_pgper = g_props.limits.timestampPeriod; g_pg = 1;
-    VLOG("[passgpu] GPU time per render pass, logged every 300 frames (DM_VK_PASSGPU; held frames' passes are not timed)");
+    g_pgper = g_props.limits.timestampPeriod; g_pg = 1; { const char *v = getenv("DM_VK_PASSGPU_EVERY"); if (v && atoi(v) > 0) g_pg_every = atoi(v); }   // (DM_VK_PASSGPU_EVERY=<n>: logged every n frames, 1 for a golden frame)
+    VLOG("[passgpu] GPU time per render pass, logged every %d frames (DM_VK_PASSGPU; held frames: each pass or merged run as the flush begins it)", g_pg_every);
 }
 static void pg_sub_begin(sub_t *s) {   // (the primary, before any pass)
     int i = (int)(s - g_subs); g_pgn[i] = 0;
@@ -1755,7 +1755,7 @@ static void pg_pass_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const u
     int j = 0; for (; j < g_pg_nfs; j++) { pg_sig t = g_pg_fsig[j]; t.ord = 0; if (pg_sig_eq(&t, &sg)) break; }
     if (j == g_pg_nfs && j < PG_SIGS) { g_pg_fsig[j] = sg; g_pg_fcnt[j] = 0; g_pg_nfs++; }
     if (j < PG_SIGS) sg.ord = g_pg_fcnt[j] < 255 ? g_pg_fcnt[j]++ : 255;
-    g_pgm[i][k] = (pg_meta){ sg, 0, g_frame_no }; g_pg_draws0 = g_stat_draws; g_pg_open = k;
+    g_pgm[i][k] = (pg_meta){ sg, 0, g_frame_no, 0, 1000 }; g_pg_draws0 = g_stat_draws; g_pg_open = k;
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k));
 }
 static void pg_pass_end(VkCommandBuffer cb) {
@@ -1763,6 +1763,28 @@ static void pg_pass_end(VkCommandBuffer cb) {
     int i = (int)(s - g_subs), k = g_pg_open; g_pg_open = -1;
     g_pgm[i][k].draws = (uint32_t)(g_stat_draws - g_pg_draws0); g_pgn[i] = k + 1;
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k + 1));
+}
+// Held frames (DM_VK_FRAME_HOLD=2): the flush (seg_record_prim) begins each pass, or a run of passes merged into one, in the primary with the render area and stores
+//   decided then; the timestamps go around that. The pass's key is its whole target (as on the unheld path, so the tables compare); mg and area say what the flush did
+static void pg_held_start(sub_t *s) { if (!g_pg) return; int i = (int)(s - g_subs); g_pgn[i] = 0; g_pg_open = -1; vkCmdResetQueryPool(s->prim, g_pgq, (uint32_t)i * PG_PER, PG_PER); }
+static void pg_held_begin(sub_t *s, const seg_t *g, int last, const VkRect2D *ra) {
+    g_pg_open = -1; if (!g_pg) return;
+    int i = (int)(s - g_subs), k = g_pgn[i]; if (k >= PG_PER / 2) return;
+    if (s->frame != g_pg_fframe) { g_pg_fframe = s->frame; g_pg_nfs = 0; }
+    const VkRenderingInfo *ri = &g->ri;
+    pg_sig sg = { (uint16_t)(ri->renderArea.offset.x + ri->renderArea.extent.width), (uint16_t)(ri->renderArea.offset.y + ri->renderArea.extent.height),
+                  ri->colorAttachmentCount ? g->cf[0] : 0, ri->pDepthAttachment && ri->pDepthAttachment->imageView ? g->dsfmt : 0, (uint8_t)ri->colorAttachmentCount, 0, g->own };
+    int j = 0; for (; j < g_pg_nfs; j++) { pg_sig t = g_pg_fsig[j]; t.ord = 0; if (pg_sig_eq(&t, &sg)) break; }
+    if (j == g_pg_nfs && j < PG_SIGS) { g_pg_fsig[j] = sg; g_pg_fcnt[j] = 0; g_pg_nfs++; }
+    if (j < PG_SIGS) sg.ord = g_pg_fcnt[j] < 255 ? g_pg_fcnt[j]++ : 255;
+    uint32_t d = 0; for (int q = (int)(g - s->seg); q <= last; q += 2) d += s->seg[q].pgd;
+    double full = (double)ri->renderArea.extent.width * ri->renderArea.extent.height, a = (double)ra->extent.width * ra->extent.height;
+    g_pgm[i][k] = (pg_meta){ sg, d, s->frame, (uint16_t)((last - (int)(g - s->seg)) / 2), (uint16_t)(full > 0 ? 1000 * a / full + 0.5 : 1000) }; g_pg_open = k;
+    vkCmdWriteTimestamp(s->prim, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k));
+}
+static void pg_held_end(sub_t *s) {
+    if (!g_pg || g_pg_open < 0) return; int i = (int)(s - g_subs), k = g_pg_open; g_pg_open = -1; g_pgn[i] = k + 1;
+    vkCmdWriteTimestamp(s->prim, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k + 1));
 }
 static int pg_cmp(const void *a, const void *b) { double x = ((const pg_stat *)a)->ms, y = ((const pg_stat *)b)->ms; return x < y ? 1 : x > y ? -1 : 0; }
 static void pg_done(sub_t *s) {   // (the completion thread, submissions in order)
@@ -1777,16 +1799,18 @@ static void pg_done(sub_t *s) {   // (the completion thread, submissions in orde
         if (t1 < t0) continue;
         uint64_t st = t0 > g_pg_last ? t0 : g_pg_last; double ms = t1 > st ? (double)(t1 - st) * g_pgper / 1e6 : 0; if (t1 > g_pg_last) g_pg_last = t1;
         int j = 0; for (; j < g_pg_ns; j++) if (pg_sig_eq(&g_pgs[j].sig, &m->sig)) break;
-        if (j == g_pg_ns) { if (j >= PG_STATS) continue; g_pgs[j] = (pg_stat){ m->sig, 0, 0, 0 }; g_pg_ns++; }
-        g_pgs[j].ms += ms; g_pgs[j].n++; g_pgs[j].draws += m->draws; g_pg_tot += ms;
+        if (j == g_pg_ns) { if (j >= PG_STATS) continue; g_pgs[j] = (pg_stat){ m->sig, 0, 0, 0, 0, 0 }; g_pg_ns++; }
+        g_pgs[j].ms += ms; g_pgs[j].n++; g_pgs[j].draws += m->draws; g_pgs[j].mg += m->mg; g_pgs[j].area += m->area; g_pg_tot += ms;
     }
-    if (g_pg_frames >= 300) {
+    if (g_pg_frames >= (uint64_t)g_pg_every) {
         double f = (double)g_pg_frames; qsort(g_pgs, (size_t)g_pg_ns, sizeof *g_pgs, pg_cmp);
         VLOG("[passgpu] frames %llu-%llu: passes %.2f ms a frame in %d kinds of pass; the ones taking most (ms a frame, share, passes and draws a frame; target WxH, colour formats x count, depth format, k-th such pass in the frame):",
              (unsigned long long)g_pg_from, (unsigned long long)g_pg_lastf, g_pg_tot / f, g_pg_ns);
-        for (int j = 0; j < g_pg_ns && j < 24; j++) { const pg_stat *p = &g_pgs[j];
-            VLOG("[passgpu] %5.2f ms %4.1f %%  %4.1f x %6.1f draws  %ux%u c%u x%u d%u #%u%s", p->ms / f, g_pg_tot > 0 ? 100 * p->ms / g_pg_tot : 0, p->n / f, p->n ? (double)p->draws / f : 0,
-                 p->sig.w, p->sig.h, p->sig.cf0, p->sig.nc, p->sig.dsf, p->sig.ord, p->sig.own ? " (ours: present / scaling / overlay)" : ""); }
+        static int rows; if (!rows) { const char *v = getenv("DM_VK_PASSGPU_ROWS"); rows = v && atoi(v) > 0 ? atoi(v) : 24; }   // (DM_VK_PASSGPU_ROWS: rows logged, 24)
+        for (int j = 0; j < g_pg_ns && j < rows; j++) { const pg_stat *p = &g_pgs[j];
+            VLOG("[passgpu] %5.2f ms %4.1f %%  %4.1f x %6.1f draws  %ux%u c%u x%u d%u #%u  area %3.0f %%%s%s", p->ms / f, g_pg_tot > 0 ? 100 * p->ms / g_pg_tot : 0, p->n / f, p->n ? (double)p->draws / f : 0,
+                 p->sig.w, p->sig.h, p->sig.cf0, p->sig.nc, p->sig.dsf, p->sig.ord, p->n ? p->area / (10.0 * p->n) : 100, p->mg ? "  +merged" : "", p->sig.own ? " (ours: present / scaling / overlay)" : "");
+            if (p->mg) VLOG("[passgpu]        (%.1f passes merged in a frame)", p->mg / f); }
         g_pg_ns = 0; g_pg_tot = 0; g_pg_frames = 0; g_pg_from = ~0ull;
     }
 }
@@ -2171,7 +2195,7 @@ static VkRect2D seg_area(const sub_t *s, int i, int last) {
 static void seg_pass_begin(const VkRenderingInfo *ri, const uint32_t *cf, uint32_t dsfmt, uint32_t samples, int game) {   // the gap ends; the pass's contents go to a secondary
     sub_t *s = g_sub; VKCHECK(vkEndCommandBuffer(s->cb)); seg_push(s, (seg_t){ .pass = 0, .fgp = -1, .cb = s->cb, .work = g_gap_work }); g_gap_cb = VK_NULL_HANDLE;
     seg_t *g = &s->cur; memset(g, 0, sizeof *g); g->pass = 1; g->fgp = g_seg_fgp; g->ri = *ri; g->dsfmt = dsfmt; g->samples = samples ? samples : 1;
-    g->ra = game && seg_area_ok(ri) && ra_on() ? 1 : 0;   // (a game's pass: its area measured as its contents are recorded, seg_area_note)
+    g->ra = game && seg_area_ok(ri) && ra_on() ? 1 : 0; g->own = !game; g->pgd = (uint32_t)g_stat_draws;   // (a game's pass: its area measured as its contents are recorded, seg_area_note)
     for (uint32_t i = 0; i < ri->colorAttachmentCount && i < 8; i++) { g->ca[i] = ri->pColorAttachments[i]; g->cf[i] = cf && ri->pColorAttachments[i].imageView ? cf[i] : 0; }
     if (ri->pDepthAttachment) g->da = *ri->pDepthAttachment;
     if (ri->pStencilAttachment) g->sa = *ri->pStencilAttachment;
@@ -2238,7 +2262,7 @@ static void rend_begin_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const u
 static void rend_end(VkCommandBuffer cb) {
     // (a held frame: the pass's secondary ends and a new gap begins; the breadcrumbs' pass closes there, its GPU mark with DM_VK_BREADCRUMBS in the gap, after the pass:
     //   a fill is not allowed inside a pass. That mark is work in the gap, so with breadcrumbs on the passes around it are not run as one, seg_record_prim)
-    if (g_sub && g_sub->dec && g_seg_in && cb == g_sub->cb) { VKCHECK(vkEndCommandBuffer(cb)); seg_push(g_sub, g_sub->cur); g_seg_in = 0; seg_gap_begin(g_sub); cr_pass_end(g_sub->cb); return; }
+    if (g_sub && g_sub->dec && g_seg_in && cb == g_sub->cb) { VKCHECK(vkEndCommandBuffer(cb)); g_sub->cur.pgd = (uint32_t)g_stat_draws - g_sub->cur.pgd; seg_push(g_sub, g_sub->cur); g_seg_in = 0; seg_gap_begin(g_sub); cr_pass_end(g_sub->cb); return; }
     if (g_dynren) vkCmdEndRendering(cb); else vkCmdEndRenderPass(cb);
     pg_pass_end(cb);   // (DM_VK_PASSGPU)
     cr_pass_end(cb);   // (breadcrumbs: with DM_VK_BREADCRUMBS the GPU marks the pass done)
@@ -8832,6 +8856,7 @@ static void ds_none(sub_t *s, int i, int last) {
 static void seg_record_prim(sub_t *s) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VKCHECK(vkBeginCommandBuffer(s->prim, &bi));
+    pg_held_start(s);   // (DM_VK_PASSGPU)
     pthread_mutex_lock(&g_fgrmu); fgr_rstart_build();
     for (int i = 0; i < s->nseg; i++) { seg_t *g = &s->seg[i];
         if (!g->pass) { vkCmdExecuteCommands(s->prim, 1, &g->cb); continue; }
@@ -8848,9 +8873,11 @@ static void seg_record_prim(sub_t *s) {
         VkRect2D ra = seg_area(s, i, last); const VkRect2D *fa = &g->ri.renderArea;   // (the part of the targets these passes' draws reach)
         int small = ra.offset.x != fa->offset.x || ra.offset.y != fa->offset.y || ra.extent.width != fa->extent.width || ra.extent.height != fa->extent.height;
         g_ra_px_full += (uint64_t)fa->extent.width * fa->extent.height; g_ra_px += (uint64_t)ra.extent.width * ra.extent.height; g_ra_n += small;
+        pg_held_begin(s, g, last, &ra);   // (DM_VK_PASSGPU)
         rend_begin_ex(s->prim, &g->ri, g->cf, g->dsfmt, g->samples, 0, 1, small ? &ra : NULL);
         for (int j = i; j <= last; j += 2) vkCmdExecuteCommands(s->prim, 1, &s->seg[j].cb);
         if (g_dynren) vkCmdEndRendering(s->prim); else vkCmdEndRenderPass(s->prim);
+        pg_held_end(s);
         i = last;
     }
     pthread_mutex_unlock(&g_fgrmu);
