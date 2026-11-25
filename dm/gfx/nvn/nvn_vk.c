@@ -5992,7 +5992,52 @@ static int shadow_target(const p_set_rt *rt) {
     if (last_is && !logged) { logged = 1; LOG("[nvn] shadows off: draws to the %ux%u depth-only target (target %d, %u layers) are dropped (DM_SHADOWS=off)", t->d.width, t->d.height, t->d.target, t->d.depth); }
     return last_is;
 }
+// ---------- Pass memo (DM_VK_PASS_MEMO=count: counting only, nothing changes) ----------
+// Sword / Shield blend two light-preset cube maps from the game's files into an environment cube every frame: ~100 one-draw passes, each face and mip level
+//   (128 px down to 1 px) its own pass. Whatever draws the same thing into the same face and level as the frame before could be left out. Counted here first:
+//   a draw into a single colour target (no depth) whose program, blend state, draw parameters, vertex bindings, bound texture handles and the uniform bytes its
+//   shaders read hash the same as the last draw into that target subresource one frame earlier. Logged every 300 frames
+static _Atomic uint64_t g_present_n;   // (defined with the present code)
+static int memo_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_PASS_MEMO"); v = e && !strcmp(e, "count") ? 1 : 0;
+    if (v) VLOG("pass memo: counting draws that repeat the frame before into the same target subresource (DM_VK_PASS_MEMO=count; nothing is left out)"); } return v; }
+typedef struct { uint64_t key, hash, frame; } memo_ent;
+enum { MEMO_N = 4096 };
+static memo_ent g_memo_t[MEMO_N];
+static uint64_t g_memo_frame, g_memo_cand, g_memo_rep, g_memo_cand_s, g_memo_rep_s, g_memo_ubytes;   // (_s: targets of 128 x 128 or less)
+static uint64_t memo_fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } return h; }
+static void memo_count(const p_draw *dw, const p_draw_idx *di) {
+    uint64_t f = atomic_load(&g_present_n);
+    if (f != g_memo_frame) {
+        if (f / 300 != g_memo_frame / 300 && g_memo_cand) {
+            VLOG("[memo] frames up to %llu: %llu draws into a lone colour target, %llu (%.1f %%) the same as the frame before into the same subresource; small targets (<= 128 px): %llu, %llu (%.1f %%) the same; %.1f KB of uniforms hashed a frame",
+                 (unsigned long long)f, (unsigned long long)g_memo_cand, (unsigned long long)g_memo_rep, 100.0 * g_memo_rep / g_memo_cand, (unsigned long long)g_memo_cand_s,
+                 (unsigned long long)g_memo_rep_s, g_memo_cand_s ? 100.0 * g_memo_rep_s / g_memo_cand_s : 0.0, g_memo_ubytes / 300.0 / 1024.0);
+            g_memo_cand = g_memo_rep = g_memo_cand_s = g_memo_rep_s = g_memo_ubytes = 0; }
+        g_memo_frame = f; }
+    if (!R.has_rt || R.rt.n != 1 || R.rt.depth || !R.rt.color[0] || !S.prog) return;
+    vprog *pr = prog_get(S.prog); if (!pr) return;
+    const tex_t *t = R.rt.color[0]; const uint64_t off = 1469598103934665603ull;
+    uint64_t key = memo_fnv(off, &t->serial, sizeof t->serial); if (R.rt.has_cview[0]) key = memo_fnv(key, &R.rt.cview[0], sizeof R.rt.cview[0]);
+    uint64_t h = memo_fnv(off, &S.prog, sizeof S.prog);
+    h = memo_fnv(h, &S.blend[0], sizeof S.blend[0]); h = memo_fnv(h, &S.color, sizeof S.color); h = memo_fnv(h, S.vbuf, sizeof S.vbuf);
+    if (dw) h = memo_fnv(h, dw, sizeof *dw); if (di) h = memo_fnv(h, di, sizeof *di);
+    for (int st = 0; st < 5; st++) { const vshader *s = pr->sh[st]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) { const vres_how *hw = &s->how[i]; if (hw->reg >= 16) continue;
+            if (hw->what == W_CBUF) { const p_bind_buf *u = &S.ubo[st][hw->reg]; if (!u->addr || !u->size) continue;
+                uint64_t n = u->size < 4096 ? u->size : 4096; uint8_t b[4096];
+                if (g_nubd && ubd_hits(u->addr, u->addr + n)) { if (!ubd_covers(u->addr, u->addr + n)) { h = memo_fnv(h, &u->addr, 8); continue; } ubd_read(u->addr, n, b); }
+                else memcpy(b, (const void *)(uintptr_t)u->addr, n);
+                h = memo_fnv(h, b, n); g_memo_ubytes += n; }
+            else if (hw->what == W_TEX && hw->reg < NTEX) h = memo_fnv(h, &S.tex[st][hw->reg], sizeof S.tex[st][hw->reg]); } }
+    uint32_t lv = R.rt.has_cview[0] ? R.rt.cview[0].base_level : 0, w = t->d.width >> lv, ht = t->d.height >> lv;
+    int small = w <= 128 && ht <= 128;
+    memo_ent *e = &g_memo_t[key % MEMO_N];
+    int rep = e->key == key && e->frame + 1 == f && e->hash == h;
+    g_memo_cand++; g_memo_rep += rep; g_memo_cand_s += small; g_memo_rep_s += rep && small;
+    e->key = key; e->hash = h; e->frame = f;
+}
 static void draw(const p_draw *dw, const p_draw_idx *di) {
+    if (memo_mode()) memo_count(dw, di);
     if (&dm_shadow_off && dm_shadow_off && R.has_rt && shadow_target(&R.rt)) return;
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_DUALSRC"); on = !(e && (!strcmp(e, "off") || !strcmp(e, "keep"))); }
     const blend_st b = S.blend[0];
