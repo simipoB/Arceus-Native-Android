@@ -15,7 +15,12 @@ CFLAGS = -O2 -g -fPIC -MMD -MP -Wall -Wno-unused-function -Wno-unused-variable -
 LIBSRC = $(NVN)/nvn_vk.c $(NVN)/nvn_spv.c $(NVN)/nvn_tex.c $(NVN)/nvn_dirty.c $(NVN)/framecap_zip.c $(NVN)/golden_rec.c \
          $(filter-out ../gfx/tex/nvn_fmt_mtl.c,$(wildcard ../gfx/tex/*.c)) pc_host.c
 LIBOBJ = $(patsubst %.c,$(OUT)/obj/%.o,$(notdir $(LIBSRC)))
-LIBS = -lz -lm -ldl -lpthread
+LIBS = -lz -lm -ldl -lpthread -lstdc++
+CXX ?= g++
+MO = ../third_party/meshoptimizer
+MOOBJ = $(OUT)/obj/mo_vcacheoptimizer.o $(OUT)/obj/mo_allocator.o
+$(OUT)/obj/mo_%.o: $(MO)/%.cpp $(MO)/meshoptimizer.h
+	@mkdir -p $(dir $@); $(CXX) -std=c++17 -O2 -fPIC -fno-exceptions -fno-rtti -c $< -o $@
 vpath %.c $(NVN) ../gfx/tex . ../gfx/golden
 
 all: $(OUT)/libnvnvk.a $(OUT)/golden_play $(OUT)/golden_synth
@@ -24,7 +29,7 @@ $(GEN): $(wildcard ../games/*/game.tsv) ../games/game.py
 $(OUT)/obj/%.o: %.c $(GEN)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/obj/nvn_vk.o: $(NVN)/golden_vk.inc
-$(OUT)/libnvnvk.a: $(LIBOBJ)
+$(OUT)/libnvnvk.a: $(LIBOBJ) $(MOOBJ)
 	rm -f $@; ar rcs $@ $^
 $(OUT)/golden_play: $(OUT)/obj/golden_play.o $(OUT)/libnvnvk.a
 	$(CC) -o $@ $^ $(LIBS)

@@ -72,6 +72,11 @@ $(OUT)/libdxbcspv.a: $(DXS_OBJ)
 $(OUT)/objl/lsfg_import.o: app/jni/lsfg_import.cpp
 	@mkdir -p $(dir $@); $(CXX) $(CXXFLAGS) -c $< -o $@
 LIBOBJ += $(OUT)/objl/lsfg_import.o
+# meshoptimizer's vertex cache optimizer (MIT, dm/third_party/meshoptimizer): the engine's index reordering (gfx/nvn/idx_opt.h)
+MO = ../third_party/meshoptimizer
+$(OUT)/mo/%.o: $(MO)/%.cpp $(MO)/meshoptimizer.h
+	@mkdir -p $(dir $@); $(CXX) -std=c++17 -O2 -fPIC -fno-exceptions -fno-rtti -fvisibility=hidden -c $< -o $@
+LIBOBJ += $(OUT)/mo/vcacheoptimizer.o $(OUT)/mo/allocator.o
 $(OUT)/lib/libnxnative.so: $(LIBOBJ) $(OUT)/libvpx.a $(OUT)/libdxbcspv.a
 	@mkdir -p $(dir $@); $(CXX) -shared -static-libstdc++ -o $@ $(LIBOBJ) $(OUT)/libvpx.a $(OUT)/libdxbcspv.a -lm -ldl -llog -lz -laaudio -lmediandk -lvulkan -landroid -Wl,-Bsymbolic -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 -u ANativeActivity_onCreate
 .PHONY: lib
