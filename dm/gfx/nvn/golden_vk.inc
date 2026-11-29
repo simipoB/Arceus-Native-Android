@@ -14,6 +14,13 @@ int golden_be_pool_of(uint64_t addr, uint64_t *lo, uint64_t *hi) {
     if (i >= 0) { *lo = (uint64_t)g_pools[i].base; *hi = (uint64_t)(g_pools[i].base + g_pools[i].size); }
     pthread_mutex_unlock(&g_mu); return i >= 0;
 }
+int golden_be_read_moved(void *dst, uint64_t addr, size_t n) {   // a pool on the driver's memory (moved_from, or its dma-buf mapped over the game's pages: fdmapped): mapped
+    // read-write, but a device mapping process_vm_readv refuses (EFAULT)
+    pthread_mutex_lock(&g_mu); int i = pool_find_linear(addr, 1);
+    int ok = i >= 0 && (g_pools[i].moved_from || g_pools[i].fdmapped) && addr + n <= (uint64_t)(g_pools[i].base + g_pools[i].size);
+    if (ok) memcpy(dst, (const void *)(uintptr_t)addr, n);   // (under the lock: the pool cannot go away meanwhile)
+    pthread_mutex_unlock(&g_mu); return ok;
+}
 int golden_be_treg_n(void) { pthread_mutex_lock(&g_rmu); int n = g_ntreg; pthread_mutex_unlock(&g_rmu); return n; }
 int golden_be_treg_get(int id, tex_t *t, view_t *v, int *has_v) {
     pthread_mutex_lock(&g_rmu); int ok = id >= 0 && id < g_ntreg && g_treg[id].ok;

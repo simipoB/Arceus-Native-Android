@@ -27,7 +27,7 @@
 
 // The backend's side (golden_vk.inc): weak, so a build whose backend has none (the Metal one) still links and simply cannot record
 #define W __attribute__((weak))
-W int golden_be_pools(golden_be_pool_t *out, int max); W int golden_be_pool_of(uint64_t addr, uint64_t *lo, uint64_t *hi);
+W int golden_be_pools(golden_be_pool_t *out, int max); W int golden_be_pool_of(uint64_t addr, uint64_t *lo, uint64_t *hi); W int golden_be_read_moved(void *dst, uint64_t addr, size_t n);
 W int golden_be_treg_n(void); W int golden_be_treg_get(int id, tex_t *t, view_t *v, int *has_v); W int golden_be_sreg_n(void); W int golden_be_sreg_get(int id, samp_par *p);
 W void golden_be_globals(int *origin_ll, int *depth_zero, int *tex_pool_n, char *gpu, size_t ngpu); W size_t golden_be_state_ops(uint8_t *buf, size_t cap);
 W int golden_be_shader(const uint8_t key[8], int *stage, void **spv, size_t *nspv, void **vkr, size_t *nvkr, void **gl, size_t *ngl);
@@ -93,7 +93,17 @@ static int safe_read(void *dst, uint64_t src, size_t n) {
     ssize_t k = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
     if (k == (ssize_t)n) return 1;
     if (k < 0 && (errno == ENOSYS || errno == EPERM)) { memcpy(dst, (const void *)(uintptr_t)src, n); return 1; }
+    // a pool moved onto the driver's memory (buffer pools since 11-26, command memory among them): a device mapping the kernel's process_vm_readv refuses, readable directly
+    if (golden_be_read_moved && golden_be_read_moved(dst, src, n)) return 1;
     return 0;
+}
+static void maps_line(uint64_t a) {   // (diagnosis: the mapping an unreadable address lies in, once per mapping start)
+    static uint64_t said[8]; FILE *f = fopen("/proc/self/maps", "r"); if (!f) return; char l[512]; int found = 0;
+    while (fgets(l, sizeof l, f)) { unsigned long long lo, hi; if (sscanf(l, "%llx-%llx", &lo, &hi) != 2 || a < lo || a >= hi) continue; found = 1;
+        int k; for (k = 0; k < 8 && said[k] && said[k] != lo; k++) {} if (k < 8 && said[k] == lo) break; if (k < 8) said[k] = lo;
+        l[strcspn(l, "\n")] = 0; GLOG("  %#llx lies in: %s", (unsigned long long)a, l); break; }
+    if (!found) GLOG("  %#llx lies in no mapping", (unsigned long long)a);
+    fclose(f);
 }
 static void mem_ref_locked(uint64_t addr, uint64_t len) {
     if (!len || !addr || g_fail) return;
@@ -170,7 +180,7 @@ void golden_note_texi(const golden_texi *h, const uint8_t *data, size_t n) {
 static void walk(const uint8_t *p, int depth) {
     if (!p || depth > 16) return;
     for (int guard = 0; guard < (1 << 24); guard++) {
-        op_hdr h; if (!safe_read(&h, (uint64_t)(uintptr_t)p, sizeof h)) { GLOG("[RED] command record at %p not readable", (const void *)p); return; }
+        op_hdr h; if (!safe_read(&h, (uint64_t)(uintptr_t)p, sizeof h)) { int err = errno; GLOG("[RED] command record at %p not readable (errno %d, depth %d)", (const void *)p, err, depth); maps_line((uint64_t)(uintptr_t)p); return; }
         uint32_t sz = h.size >= 8 ? h.size : 8;
         mem_ref_locked((uint64_t)(uintptr_t)p, sz);
         uint8_t a[sizeof(p_set_rt) + 64]; size_t pl = sz - 8 < sizeof a ? sz - 8 : sizeof a; memset(a, 0, sizeof a);
