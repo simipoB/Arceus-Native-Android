@@ -2397,9 +2397,9 @@ typedef struct vtex {
 } vtex;
 // Pass memo (DM_VK_PASS_MEMO): write generations. wg_any moves at every write (a sampled image's content); wg_whole at every write that is not a draw pass
 //   into one colour subresource and nothing else (those are told apart per subresource by the memo's own table, memo_draw)
-static uint64_t g_wg_seq;
-static inline void wg_any(vtex *x) { if (x) x->wg_any = ++g_wg_seq; }
-static inline void wg_whole(vtex *x) { if (x) x->wg_whole = x->wg_any = ++g_wg_seq; }
+static _Atomic uint64_t g_wg_seq;
+static inline void wg_any(vtex *x) { if (x) x->wg_any = atomic_fetch_add(&g_wg_seq, 1) + 1; }
+static inline void wg_whole(vtex *x) { if (x) x->wg_whole = x->wg_any = atomic_fetch_add(&g_wg_seq, 1) + 1; }
 // the queue family takes timestamps (the frame recorder's pass times, fg_rec.h); looked up once
 static int g_tsq_ok(void) {
     static int v = -1; if (v >= 0) return v;
@@ -2733,6 +2733,7 @@ static VkClearColorValue b10_clear(const float rgba[4]) {
 }
 // First use of a new image: to GENERAL (where every image stays), cleared to 0 when asked (new Switch memory reads 0; a new Vulkan image is undefined)
 static void img_init(vtex *t, int zero) {
+    wg_whole(t);   // (pass memo: a new image at a freed one's address must not match its record)
     VkCommandBuffer cb = ucb(); int once = !cb; if (once) cb = once_begin();
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -4622,6 +4623,7 @@ static void lc_out(int i) {   // kept clear i written out as the pass it was, no
     } else if (g_sub && !P.open && (e.x->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {   // (the texture object names another image by now: the kept one cleared directly, the same values)
         g_pass_last_by_rt = 0; barrier_all(CB());   // (as outside_pass: no pass is open here)
         VkClearDepthStencilValue cv = { e.cd, e.cs }; VkImageSubresourceRange rg = { (e.d ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (e.s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), e.lv, 1, e.ly, e.layers };
+        wg_whole(e.x);   // (pass memo)
         vkCmdClearDepthStencilImage(CB(), e.x->img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rg); barrier_all(CB()); g_lc_written++;
     } else RED_ONCE(165, "a kept depth clear could not be written out (%s): lost", !g_sub ? "no submission" : P.open ? "a pass is open" : "its image takes no transfers");
     vtex_unref(e.x);
@@ -6013,12 +6015,60 @@ static int memo_mode(void) { static int v = -1; if (v < 0) { const char *e = get
 typedef struct { uint64_t key, hash, frame, whole; uint8_t ok; } memo_ent;
 enum { MEMO_N = 4096 };
 static memo_ent g_memo_t[MEMO_N];
-static uint64_t g_memo_why[17];   // (not eligible, by reason: memo_draw's why)
+static uint64_t g_memo_why[18];   // (not eligible, by reason: memo_draw's why)
 static uint64_t g_memo_frame, g_memo_cand, g_memo_rep, g_memo_cand_s, g_memo_rep_s, g_memo_ubytes, g_memo_skip, g_memo_inel;   // (_s: targets of 128 x 128 or less)
 static uint64_t memo_fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; size_t i = 0;
     for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h ^= w; h *= 1099511628211ull; h ^= h >> 29; }
     for (; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
     return h; }
+// Buffer writes the GPU makes (copies, fills, uniform updates without the snapshots' write-through) reach the memory this hashes only when it runs them, and the
+//   game updates the light-preset passes' uniforms that way every frame. So the memo keeps what such writes leave, in recording order, which is what a later draw
+//   reads: per 256-byte block, for MEMO_GW_FRAMES presents after the block's last write. An update's bytes are known, and a copy's when its source's are (the light-preset
+//   uniforms arrive by copies); a fill's and a bigger copy's are not (a draw reading them is not eligible). No free slot for a written block: no draw is eligible for those presents
+enum { MEMO_GW_N = 1 << 13, MEMO_GW_PROBE = 8, MEMO_GW_FRAMES = 8 };
+typedef struct { uint64_t blk, frame; uint8_t known, data[256]; } memo_blk;   // (frame: present + 1 of the last write; 0: free)
+static memo_blk g_memo_gw[MEMO_GW_N];
+static uint64_t g_memo_lost;   // present + 1 of the last write there was no slot for
+static int memo_live(uint64_t then, uint64_t now) { return then && now - then < MEMO_GW_FRAMES; }
+static memo_blk *memo_blk_find(uint64_t blk, uint64_t now, memo_blk **spare) {
+    uint64_t at = (blk * 0x9E3779B97F4A7C15ull) >> 40;
+    for (int i = 0; i < MEMO_GW_PROBE; i++) { memo_blk *e = &g_memo_gw[(at + (uint64_t)i) % MEMO_GW_N];
+        if (memo_live(e->frame, now)) { if (e->blk == blk) return e; } else if (spare && !*spare) *spare = e; }
+    return NULL;
+}
+static void memo_gpu_write(uint64_t addr, uint64_t n, const void *data) {   // (data NULL: bytes the CPU does not know)
+    if (!memo_mode() || !n) return;
+    uint64_t now = atomic_load(&g_present_n) + 1;
+    if (n > 256u * MEMO_GW_N / 4) { g_memo_lost = now; return; }
+    for (uint64_t blk = addr >> 8; blk <= (addr + n - 1) >> 8; blk++) {
+        uint64_t base = blk << 8, lo = addr > base ? addr : base, hi = addr + n < base + 256 ? addr + n : base + 256;
+        memo_blk *spare = NULL, *e = memo_blk_find(blk, now, &spare);
+        if (!e) { if (!spare) { g_memo_lost = now; continue; }
+            e = spare; e->blk = blk; e->known = data != NULL;
+            if (data && hi - lo < 256) memcpy(e->data, (const void *)(uintptr_t)base, 256); }   // (the rest of the block: as memory has it, no write to it pending)
+        else if (!data) e->known = 0;
+        else if (!e->known && hi - lo == 256) e->known = 1;
+        e->frame = now;
+        if (data) memcpy(e->data + (lo - base), (const uint8_t *)data + (lo - addr), (size_t)(hi - lo));
+    }
+}
+// [addr, addr + n) as a draw recorded now reads it, into out. 0: not known
+static int memo_read(uint64_t addr, uint64_t n, uint8_t *out) {
+    uint64_t now = atomic_load(&g_present_n) + 1;
+    if (!n) return 1;
+    if (memo_live(g_memo_lost, now)) return 0;
+    memcpy(out, (const void *)(uintptr_t)addr, (size_t)n);
+    for (uint64_t blk = addr >> 8; blk <= (addr + n - 1) >> 8; blk++) {
+        memo_blk *e = memo_blk_find(blk, now, NULL); if (!e) continue;
+        if (!e->known) return 0;
+        uint64_t base = blk << 8, lo = addr > base ? addr : base, hi = addr + n < base + 256 ? addr + n : base + 256;
+        memcpy(out + (lo - addr), e->data + (lo - base), (size_t)(hi - lo));
+    }
+    return 1;
+}
+static uint8_t g_memo_buf[65536];
+static memo_ent *g_memo_pend;   // the running draw's record: it counts once the draw is sure to be recorded (memo_ran)
+static void memo_ran(void) { if (g_memo_pend) { g_memo_pend->ok = 1; g_memo_pend = NULL; } }
 // the target when it is one colour subresource and nothing else (one layer, no depth / stencil, not multisampled): its image, and a key for the subresource
 static vtex *memo_target(uint64_t *key) {
     if (!R.has_rt || R.rt.n != 1 || R.rt.depth || !R.rt.color[0]) return NULL;
@@ -6045,6 +6095,7 @@ static void memo_pass_writes(void) {
 //   write generation (wg_any), separate samplers' handles. Left out when the same hash was the last write into that subresource and nothing else wrote the image
 //   since (wg_whole as it was). Counted either way, logged every 300 frames ("[memo]")
 static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
+    g_memo_pend = NULL;
     uint64_t f = atomic_load(&g_present_n);
     if (f != g_memo_frame) {
         if (f / 300 != g_memo_frame / 300 && g_memo_cand) {
@@ -6052,9 +6103,9 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
                  (unsigned long long)f, (unsigned long long)g_memo_cand, (unsigned long long)g_memo_rep, 100.0 * g_memo_rep / g_memo_cand, (unsigned long long)g_memo_cand_s,
                  (unsigned long long)g_memo_rep_s, g_memo_cand_s ? 100.0 * g_memo_rep_s / g_memo_cand_s : 0.0, (unsigned long long)g_memo_skip, g_memo_skip / 300.0,
                  (unsigned long long)g_memo_inel, g_memo_ubytes / 300.0 / 1024.0);
-            { static const char *nm[17] = { "pass open", "clear", "blend", "logic op", "xfb", "capture", "indirect", "program", "vertex data", "index data",
-                "storage buffer", "storage buffer (uniform)", "storage image", "texel buffer", "uniform pointer", "deferred uniforms", "reads its target" };
-              char t[600]; size_t o = 0; for (int i = 0; i < 17; i++) if (g_memo_why[i] && o < sizeof t - 40) o += (size_t)snprintf(t + o, sizeof t - o, " %s %llu;", nm[i], (unsigned long long)g_memo_why[i]);
+            { static const char *nm[18] = { "pass open", "clear", "blend", "logic op", "xfb", "capture", "indirect", "program", "vertex data", "index data",
+                "storage buffer", "storage buffer (uniform)", "storage image", "texel buffer", "uniform pointer", "deferred uniforms", "reads its target", "bytes a GPU fill or copy wrote, unknown to the CPU" };
+              char t[600]; size_t o = 0; for (int i = 0; i < 18; i++) if (g_memo_why[i] && o < sizeof t - 40) o += (size_t)snprintf(t + o, sizeof t - o, " %s %llu;", nm[i], (unsigned long long)g_memo_why[i]);
               if (o) VLOG("[memo] not eligible because:%s", t); memset(g_memo_why, 0, sizeof g_memo_why); }
             g_memo_cand = g_memo_rep = g_memo_cand_s = g_memo_rep_s = g_memo_ubytes = g_memo_skip = g_memo_inel = 0; }
         g_memo_frame = f; }
@@ -6079,7 +6130,8 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
         if (dw) { nvert = (uint64_t)(dw->first > 0 ? dw->first : 0) + (uint64_t)(dw->count > 0 ? dw->count : 0); ninst = (uint64_t)(dw->base_instance > 0 ? dw->base_instance : 0) + (uint64_t)(dw->instances > 0 ? dw->instances : 1); }
         if (ok && di) { uint64_t isz = di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4, n = (uint64_t)(di->count > 0 ? di->count : 0) * isz;
             if (n > 16384 || !di->ibuf || (g_nubd && ubd_hits(di->ibuf, di->ibuf + n))) { ok = 0; why = 9; }
-            else { const uint8_t *ib = (const uint8_t *)(uintptr_t)di->ibuf; uint64_t mx = 0;
+            else if (!memo_read(di->ibuf, n, g_memo_buf)) { ok = 0; why = 17; }
+            else { const uint8_t *ib = g_memo_buf; uint64_t mx = 0;
                 h = memo_fnv(h, ib, (size_t)n);
                 for (uint64_t i = 0; i < (uint64_t)di->count; i++) { uint64_t v = isz == 1 ? ib[i] : isz == 2 ? ((const uint16_t *)ib)[i] : ((const uint32_t *)ib)[i]; if (v > mx) mx = v; }
                 nvert = (uint64_t)((int64_t)mx + di->base_vertex + 1 > 0 ? (int64_t)mx + di->base_vertex + 1 : 0);
@@ -6091,14 +6143,15 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
             uint64_t stride = b < S.nstream ? S.stream[b].stride : 0, div = b < S.nstream ? S.stream[b].divisor : 0, nel = div ? (ninst + div - 1) / div : nvert;
             uint64_t n = (nel ? (nel - 1) * stride : 0) + aoff + 16; if (vb->size && n > vb->size) n = vb->size;
             if (n > 65536 || (g_nubd && ubd_hits(vb->address, vb->address + n))) { ok = 0; why = 8; break; }
-            h = memo_fnv(h, &n, sizeof n); h = memo_fnv(h, (const void *)(uintptr_t)vb->address, (size_t)n); }
+            if (!memo_read(vb->address, n, g_memo_buf)) { ok = 0; why = 17; break; }
+            h = memo_fnv(h, &n, sizeof n); h = memo_fnv(h, g_memo_buf, (size_t)n); }
         for (int st = 0; ok && st < 5; st++) { const vshader *sh = pr->sh[st]; if (!sh) continue;
             for (int i = 0; ok && i < sh->nres; i++) { const vres_how *hw = &sh->how[i];
                 if (hw->what == W_SSBO || hw->what == W_SBUFU || hw->what == W_IMG || hw->what == W_TBUF || hw->what == W_UBOP) { ok = 0; why = 10 + (hw->what == W_SSBO ? 0 : hw->what == W_SBUFU ? 1 : hw->what == W_IMG ? 2 : hw->what == W_TBUF ? 3 : 4); break; }
                 if (hw->what == W_CBUF) { if (hw->reg >= 16) continue; const p_bind_buf *u = &S.ubo[st][hw->reg]; if (!u->addr || !u->size) continue;
                     uint64_t n = u->size < 4096 ? u->size : 4096; uint8_t b[4096];
                     if (g_nubd && ubd_hits(u->addr, u->addr + n)) { if (!ubd_covers(u->addr, u->addr + n)) { ok = 0; why = 15; break; } ubd_read(u->addr, n, b); }
-                    else memcpy(b, (const void *)(uintptr_t)u->addr, n);
+                    else if (!memo_read(u->addr, n, b)) { ok = 0; why = 17; break; }
                     h = memo_fnv(h, b, n); g_memo_ubytes += n; }
                 else if (hw->what == W_TEX || hw->what == W_TEXU) {   // the texture: its handle, registration, image and that image's write generation
                     uint64_t th = hw->what == W_TEX ? (hw->reg < NTEX ? S.tex[st][hw->reg] : 0) : ubo_word(st, hw->reg, hw->off);
@@ -6109,10 +6162,10 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
     }
     uint32_t lv = R.rt.has_cview[0] && R.rt.cview[0].set_levels ? R.rt.cview[0].base_level : 0, w = x->w >> lv, ht = x->h >> lv; int small = w <= 128 && ht <= 128;
     int same = ok && e->ok && e->key == key && e->hash == h;
-    g_memo_cand++; g_memo_cand_s += small; if (!ok) { g_memo_inel++; if (why >= 0 && why < 17) g_memo_why[why]++; }
+    g_memo_cand++; g_memo_cand_s += small; if (!ok) { g_memo_inel++; if (why >= 0 && why < 18) g_memo_why[why]++; }
     if (same && e->frame + 1 == f) { g_memo_rep++; g_memo_rep_s += small; }
     if (same && e->whole == x->wg_whole && memo_mode() == 2) { g_memo_skip++; e->frame = f; return 1; }
-    e->key = key; e->hash = h; e->frame = f; e->whole = x->wg_whole; e->ok = (uint8_t)ok;   // (the draw runs: the subresource's last write is this one)
+    e->key = key; e->hash = h; e->frame = f; e->whole = x->wg_whole; e->ok = 0; g_memo_pend = ok ? e : NULL;   // (the subresource's last write is this one, if the draw is recorded: memo_ran)
     return 0;
 }
 static void draw(const p_draw *dw, const p_draw_idx *di) {
@@ -6225,6 +6278,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *mark) {
     if (tfcap && g_tf_pts > 0) topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;   // (a capture as points: one per vertex, tf_points.h)
     uint64_t pp1 = mark ? mono_ns() : 0;
     uint32_t vbm = 0; VkPipeline p = pso_get(pr, topo, &vbm); if (!p) return;
+    memo_ran();   // (pass memo: not before: a draw still waiting for its pipeline is dropped above)
     if (mark) { g_vp_pass += pp1 - pp0; g_vp_pso += mono_ns() - pp1; }   // (DM_VK_PROF: the "pass + pipeline" stage split)
     if (TD_TRACE) VLOG("[trace] draw vs %s fs %s blend_en %#x", pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-", (unsigned)S.color.blend_en);
     VkCommandBuffer cb = CB(); if (mark) mark[1] = mono_ns();
@@ -6453,6 +6507,7 @@ static void sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
         VkBufferCopy c1 = { so, to, n }; vkCmdCopyBuffer(CB(), sb, tb, 1, &c1); barrier_all(CB()); VkBufferCopy c2 = { to, dof, n }; vkCmdCopyBuffer(CB(), tb, db, 1, &c2);
     } else { VkBufferCopy c = { so, dof, n }; vkCmdCopyBuffer(CB(), sb, db, 1, &c); }
     barrier_all(CB()); wb_note(dst, n);
+    if (memo_mode()) memo_gpu_write(dst, n, n <= sizeof g_memo_buf && memo_read(src, n, g_memo_buf) ? g_memo_buf : NULL);   // (pass memo: the source's bytes, as far as the CPU knows them)
 }
 static void sub_update(const void *data, uint64_t dst, uint64_t n) {   // the data is copied now (the game may reuse its command memory before the GPU runs)
     if (!n) return;
@@ -6461,6 +6516,7 @@ static void sub_update(const void *data, uint64_t dst, uint64_t n) {   // the da
     //   before it must be there by then: written into that memory now, in recording order, as well as by the copy below (which lands only when the GPU runs it,
     //   after every snapshot of this submission was taken: those draws read the data from before the update)
     if (ubo_snap_on()) { dm_guest_write_prepare((void *)(uintptr_t)dst, n); memcpy((void *)(uintptr_t)dst, data, n); g_snap_wt++; snapc_drop(dst, n); }   // (copies of the range taken before it: gone)
+    memo_gpu_write(dst, n, data);   // (pass memo: without that write-through the memory it hashes is old until the GPU runs the copy below)
     if (P.open && !P_tf && g_nubd < UBD_MAX && ubd_on()) {   // kept until the pass ends (see ubd_flush); draws after it read it through ubd_shadow
         VkBuffer tb; VkDeviceSize to; uint8_t *m = arena_alloc(g_sub, n, &tb, &to); memcpy(m, data, n);
         g_ubd[g_nubd++] = (ubd_ent){ dst, dst + n, tb, to, m }; g_ubd_deferred++; return; }
@@ -6475,7 +6531,7 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (P.open) g_brk[3]++;
     outside_pass();
     if (dof % 4 || n % 4) { RED_ONCE(45, "buffer fill not 4-byte aligned (%#llx, %llu)", (unsigned long long)dof, (unsigned long long)n); return; }
-    vkCmdFillBuffer(CB(), db, dof, n, value); barrier_all(CB()); wb_note(dst, n);
+    vkCmdFillBuffer(CB(), db, dof, n, value); barrier_all(CB()); wb_note(dst, n); memo_gpu_write(dst, n, NULL);
 }
 
 // ================= Texture copies and clears =================
@@ -6878,6 +6934,8 @@ static void clear_in_pass(int color_index, const VkClearValue *v, VkImageAspectF
     // nothing attached there (a slot switched off: format 0, or a target that could not be attached): nothing to clear, and Vulkan forbids naming it
     if ((asp & VK_IMAGE_ASPECT_COLOR_BIT) && (color_index < 0 || color_index >= P.ncolor || !P.cfmt[color_index])) return;
     if (!(asp & VK_IMAGE_ASPECT_COLOR_BIT)) { if (!P.hd) asp &= ~VK_IMAGE_ASPECT_DEPTH_BIT; if (!P.hs) asp &= ~VK_IMAGE_ASPECT_STENCIL_BIT; if (!asp) return; }
+    {   // (pass memo: pass_begin may have counted only a one-subresource pass; a clear in it is another write)
+        const tex_t *ct = asp & VK_IMAGE_ASPECT_COLOR_BIT ? R.rt.color[color_index] : R.rt.depth; if (ct) wg_whole(tex_res(ct)); }
     VkClearAttachment a = { asp, (uint32_t)(color_index < 0 ? 0 : color_index), *v };
     VkRect2D rc = {{0, 0}, {P.tw, P.th}};
     if (R.has_sc) { long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h; if (x1 > (long)P.tw) x1 = P.tw; if (y1 > (long)P.th) y1 = P.th;
