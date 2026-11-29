@@ -16,6 +16,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     private static native void nativeGyro(float yaw, float pitch);   // (android_main.c -> hle_hid.c dm_gyro_set: gyro aiming)
     private static native int nativeLoading();   // 1 while the game loads (android_main.c: a burst of its file reads)
     private static native long nativeFrames();   // frames the engine has presented (android_main.c), -1 before it draws
+    private static native void nativeTrimMemory(int level);   // (android_main.c -> nvn_vk.c nvn_vk_mem_pressure: the engine's caches given back)
     private InputManager im;
     static volatile boolean alive;   // the game runs in this process (SetupActivity: the app icon goes back to it rather than to the setup screen)
     static boolean viaSetup;   // this process started the game from the setup screen (SetupActivity.startGame)
@@ -230,6 +231,13 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     }
     @Override protected void onResume() { super.onResume(); check(); displayMode(); gyro(); }
     @Override protected void onPause() { gyroOff(); super.onPause(); }
+    // Android short of memory, or the game off the screen: the engine gives back what it keeps only as a cache (nvn_vk.c mp_serve), so Android is less likely to end
+    //   the game to get memory (4 / 6 GB phones). Since Android 14 only TRIM_MEMORY_UI_HIDDEN and _BACKGROUND reach an app; the engine also watches the phone's
+    //   available memory itself (android_main.c log_mirror)
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_UI_HIDDEN) try { nativeTrimMemory(level); } catch (UnsatisfiedLinkError e) { }
+    }
     // Gyro aiming (the menu's Gyro aiming, DM_GYRO aim / on): the gyroscope's rates turned to the screen as it is held, yaw (turning right positive) and pitch
     //   (the top edge going away positive), to the engine (hle_hid.c, which adds them to the camera while aiming or always). Listened to only while it is on
     private android.hardware.SensorEventListener gyroL;

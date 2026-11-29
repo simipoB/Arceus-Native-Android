@@ -369,6 +369,11 @@ static void *combo_hold_main(void *p) {
     if (atomic_load(&g_combo_held) && atomic_load(&g_combo_seq) == seq) { atomic_fetch_add(&g_minus_seq, 1); front_open_menu(0); }   // (the − hold's own timer stops)
     return NULL;
 }
+void nvn_vk_mem_pressure(int why) __attribute__((weak));   // nvn_vk.c mp_serve: the engine's caches given back at the next present
+JNIEXPORT void JNICALL Java_com_nxnative_GameActivity_nativeTrimMemory(JNIEnv *env, jclass c, jint level) {   // GameActivity.java onTrimMemory
+    (void)env; (void)c; fprintf(stderr, "[mem] Android: trim memory, level %d\n", (int)level);
+    if (nvn_vk_mem_pressure) nvn_vk_mem_pressure(level >= 20 ? 3 : 2);   // (20 TRIM_MEMORY_UI_HIDDEN and up: the game is off the screen)
+}
 JNIEXPORT jlong JNICALL Java_com_nxnative_GameActivity_nativeFrames(JNIEnv *env, jclass c) { (void)env; (void)c; return dm_nvn_frame_count ? (jlong)dm_nvn_frame_count() : -1; }   // the performance overlay's fps
 // The performance overlay's line as a premultiplied RGBA picture (GameActivity.java perfBitmap), w x h at x, y in window pixels: the native renderer draws it into the frame
 //   (nr_ovl.c nr_ovl_text_set). Returns 1 while it does (drawn in the last 2 s), and the activity then leaves its popup window out: the popup was a layer the compositor
@@ -1584,6 +1589,19 @@ static void *log_mirror(void *p) {
           extern void crash_dump_now(const char *why) __attribute__((weak));
           if (at > 0 && (n + 1) * 5 >= at && crash_dump_now) { at = -1; fprintf(stderr, "[dm] DM_STATE_DUMP_AT: what each thread waits on follows\n"); crash_dump_now("DM_STATE_DUMP_AT"); } }
         { extern void recomp_log_stats(void) __attribute__((weak)); if (recomp_log_stats && n % 12 == 11) recomp_log_stats(); }   // (DM_RECOMP: the recompiled code's counts, each minute)
+        // The phone's available memory low (MemAvailable, /proc/meminfo: cheap): the engine gives back its caches (nvn_vk.c mp_serve) before Android ends the game for
+        //   memory. Low: under DM_MEM_LOW_MB, by default a sixteenth of the phone's memory, at least 300 MB (4 GB phone 300, 8 GB 500, 12 GB 750). Asked when it falls
+        //   under that, then again when it falls another 15 % or after 60 s still under it. Android 14 and later no longer tell a running app (onTrimMemory)
+        { static long low = -1, last_ask; static int t_ask;
+          if (low < 0) { const char *e = getenv("DM_MEM_LOW_MB"); long tot = kb_of("/proc/meminfo", "MemTotal:") / 1024;
+              low = e && *e ? atol(e) : tot / 16 > 300 ? tot / 16 : 300; fprintf(stderr, "[mem] low-memory mark: %ld MB available (DM_MEM_LOW_MB; 0: never)\n", low); }
+          long av = low > 0 ? kb_of("/proc/meminfo", "MemAvailable:") / 1024 : -1;
+          if (av >= 0 && av < low) {
+              if (!last_ask || av < last_ask * 85 / 100 || (n - t_ask) * 5 >= 60) {
+                  fprintf(stderr, "[mem] the phone's available memory is low: %ld MB (mark %ld MB); %ld MB of the app swapped\n", av, low, kb_of("/proc/self/status", "VmSwap:") / 1024);
+                  extern void nvn_vk_mem_pressure(int why) __attribute__((weak)); if (nvn_vk_mem_pressure) nvn_vk_mem_pressure(1);
+                  last_ask = av; t_ask = n; } }
+          else if (av >= 0) last_ask = 0; }
         if (n % 6 == 0) fprintf(stderr, "[mem] app %ld MB resident (%ld MB swapped), phone %ld MB available of %ld MB; heat %s\n", kb_of("/proc/self/status", "VmRSS:") / 1024,
                                 kb_of("/proc/self/status", "VmSwap:") / 1024, kb_of("/proc/meminfo", "MemAvailable:") / 1024, kb_of("/proc/meminfo", "MemTotal:") / 1024, thermal_text(th, sizeof th));
         // A freeze report: no frame shown for two of these 5 s looks (5 to 10 s) while the game is in the foreground with its window: what each guest thread waits on is

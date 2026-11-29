@@ -967,20 +967,22 @@ static void vk_free(vmalloc_t a) {
 //   blocks again all the time. Nothing in an empty block is in use: everything the GPU may still read is freed only once it is done (defer_add, arena_reset).
 //   Every 300 presents; DM_VK_MEM_TRIM=0 keeps every block as before
 static uint64_t g_trim_bytes; static int g_trim_n;
-static void vk_trim(void) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_MEM_TRIM"); on = !(e && !strcmp(e, "0")); } if (!on) return;
+static VkDeviceSize vk_trim_(int hard) {   // hard (memory pressure, mp_serve): every empty block goes now, not after 10 s, and none is kept per memory type
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_MEM_TRIM"); on = !(e && !strcmp(e, "0")); } if (!on) return 0;
     uint64_t now = mono_ns(); uint32_t kept = 0; VkDeviceSize freed = 0; int nf = 0;   // kept: memory types that still have one empty block
     pthread_mutex_lock(&g_amu);
     for (int k = 0; k < g_nblocks;) {
         vblock *b = g_blocks[k];
-        if (b->used || now - b->idle_since < 10000000000ull) { k++; continue; }
-        if (b->type < 32 && !(kept >> b->type & 1)) { kept |= 1u << b->type; k++; continue; }
+        if (b->used || (!hard && now - b->idle_since < 10000000000ull)) { k++; continue; }
+        if (!hard && b->type < 32 && !(kept >> b->type & 1)) { kept |= 1u << b->type; k++; continue; }
         vkFreeMemory(g_dev, b->mem, NULL); freed += b->size; nf++;   // (a mapped block is unmapped by its freeing. The count sat inside this comment until 2026-11-24: the line below never printed)
         free(b->fr); free(b); g_blocks[k] = g_blocks[--g_nblocks];
     }
     pthread_mutex_unlock(&g_amu);
     if (nf) { g_trim_bytes += freed; g_trim_n += nf; static int said; if (said++ < 30) VLOG("device memory: %d empty block%s given back (%.0f MB; %.0f MB in all so far)", nf, nf == 1 ? "" : "s", freed / 1048576.0, g_trim_bytes / 1048576.0); }
+    return freed;
 }
+static void vk_trim(void) { vk_trim_(0); }
 // The device memory this engine holds in its blocks (MB), for the log's memory line (android_main.c log_mirror): a run Android ends for memory then shows whether
 //   the growth was the engine's GPU memory or something else
 long nvn_vk_device_mb(void) {
@@ -2407,6 +2409,7 @@ typedef struct vtex {
     uint64_t hp_stamp;                     // HUD-free frame generation: g_hp_seq + 1 of the frame it was last a render target in (hp_*)
     uint64_t wg_any, wg_whole;             // pass memo: g_wg_seq at its last write of any kind / at its last write other than a one-subresource colour pass (wg_*)
     xf_t xf;                               // renderer stage 3 (xf_learn.h): its frame-end depth / stencil store, learnt from the next frames (under g_fgrmu)
+    const void *gpool;                     // the game's memory pool object the texture lies in (t->pool): its images go when that pool is finalized (mtl_alias_drop_pool)
 } vtex;
 // Pass memo (DM_VK_PASS_MEMO): write generations. wg_any moves at every write (a sampled image's content); wg_whole at every write that is not a draw pass
 //   into one colour subresource and nothing else (those are told apart per subresource by the memo's own table, memo_draw)
@@ -2781,6 +2784,7 @@ static vtex *tex_new(const tex_t *t, int pkg) {
     uint32_t vf = 0; uint8_t swz[4];
     if (!nvn_fmt_to_vk(t->d.format, &vf, swz) || !vf) { RED_ONCE(2, "texture format %#x has no Vulkan equivalent (first case)", t->d.format); return NULL; }
     vtex *x = calloc(1, sizeof *x); atomic_fetch_add(&g_live_tex, 1); x->refs = 1; x->fmt = (VkFormat)vf; x->nvn_fmt = t->d.format; memcpy(x->fswz, swz, 4); pthread_mutex_init(&x->vmu, NULL);
+    x->gpool = t->pool;
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = x->fmt, .mipLevels = t->d.levels ? t->d.levels : 1, .arrayLayers = 1,
                              .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
     ci.extent = (VkExtent3D){ t->d.width ? t->d.width : 1, t->d.height ? t->d.height : 1, 1 };
@@ -3163,6 +3167,27 @@ int mtl_tex_gpu_owned(uint64_t serial) {
     pthread_mutex_lock(&g_smu); vtex *x = serial_get(serial); int r = x && !x->pkg && (x->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)); pthread_mutex_unlock(&g_smu);
     return r;
 }
+// The images of the textures in a pool the game finalizes go with it: the sharing table's (above), and since 2026-11-29 the texture objects' too (g_by_serial, and the
+//   ghosts of finalized ones). A texture object the game threw away without nvnTextureFinalize (its memory reused, no re-Initialize) kept its image in g_by_serial for
+//   the rest of the run: device memory that grew scene after scene (the idea from another Switch port's notes, which found it a likely cause of growth across scenes;
+//   not yet seen in a Pokémon log: the 'pool finalized:' line below says how often it happens). A texture used again after its pool went (invalid in NVN) is made
+//   again from its memory at its next use, as a new one is. The GPU may still read a dropped image: it goes after the GPU is done (vtex_unref, defer_add).
+//   DM_VK_POOL_DROP_TEX=0: only the sharing table's, as before
+static int pool_drop_tex_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_POOL_DROP_TEX"); v = !(e && *e == '0'); } return v; }
+static uint64_t g_pdrop_n, g_pdrop_bytes;
+static int drop_serials_locked(nvn_hmap *m, const void *pool, int pre_only, uint64_t *bytes) {   // caller holds g_smu; entries of pool (NULL: any), or only the uploaded-ahead ones
+    int n = 0;
+    for (int pass = 0; pass < 64; pass++) {   // (deleting from the map moves its other entries: the keys are taken first, then deleted, a batch at a time)
+        enum { B = 256 }; uint64_t keys[B]; int nk = 0;
+        for (uint32_t i = 0; i < m->cap && nk < B; i++) { vtex *x = m->vals[i]; if (!x) continue;
+            int take = pool ? x->gpool == pool : !pre_only || atomic_load(&x->pre);   // (NULL pool: every entry, or the uploaded-ahead ones only)
+            if (!take) continue;
+            memcpy(&keys[nk++], m->keys + (size_t)i * m->klen, 8); }
+        for (int k = 0; k < nk; k++) { vtex *x = nvn_hm_del(m, &keys[k]); if (x) { if (bytes) *bytes += x->a.size; vtex_unref(x); n++; } }
+        if (nk < B) break;
+    }
+    return n;
+}
 void mtl_alias_drop_pool(const void *pool) {
     pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_alias.cap; i++) {
@@ -3171,8 +3196,16 @@ void mtl_alias_drop_pool(const void *pool) {
         if (k.pool != (uint64_t)(uintptr_t)pool) continue;
         vtex *x = nvn_hm_del(&g_alias, &k); if (x) vtex_unref(x); i = (uint32_t)-1;   // deletion shifts entries: rescan
     }
+    int n = 0; uint64_t b = 0;
+    if (pool && pool_drop_tex_on()) {
+        n = drop_serials_locked(&g_by_serial, pool, 0, &b);
+        if (g_ghost.n) { n += drop_serials_locked(&g_ghost, pool, 0, &b); }   // (their ring slots stay: an empty slot's delete finds nothing)
+    }
     g_ser_gen++;
     pthread_mutex_unlock(&g_smu);
+    if (n) { g_pdrop_n += (uint64_t)n; g_pdrop_bytes += b; static int said;
+        if (said++ < 40) VLOG("pool finalized: %d image%s of texture objects the game did not finalize released with it (%.1f MB; %llu, %.0f MB so far; DM_VK_POOL_DROP_TEX=0: kept)",
+                              n, n == 1 ? "" : "s", b / 1048576.0, (unsigned long long)g_pdrop_n, g_pdrop_bytes / 1048576.0); }
 }
 // Texture object → its image (nvn_mtl.m tex_mtl_): CPU-filled ones (packaged layout, CPU-written, linear) uploaded and re-uploaded when their pages change; buffer textures as views of
 // their pool; the rest are GPU images shared by storage + description. The returned image is valid until the submission completes (tables hold it, replacements are deferred)
@@ -3211,6 +3244,7 @@ static vtex *tex_res(const tex_t *t) {
         if (o % g_props.limits.minTexelBufferOffsetAlignment) { RED_ONCE(8, "buffer texture offset %#llx not aligned to %llu", (unsigned long long)o, (unsigned long long)g_props.limits.minTexelBufferOffsetAlignment); pthread_mutex_unlock(&g_smu); return NULL; }
         if (nvn_fmt_vk_b10_swapped(t->d.format)) { vf = VK_FORMAT_B10G11R11_UFLOAT_PACK32; b10_note("a buffer texture: kept in the packed format (its texels are the game's memory)", NULL, (int)vf); }
         vtex *x = calloc(1, sizeof *x); atomic_fetch_add(&g_live_tex, 1); x->refs = 1; x->fmt = (VkFormat)vf; x->nvn_fmt = t->d.format; pthread_mutex_init(&x->vmu, NULL);
+        x->gpool = t->pool;   // (a view of the pool's buffer: it must not outlive the pool)
         VkDeviceSize n = (VkDeviceSize)t->d.width * bpb; if (n > left) n = left;
         VkBufferViewCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b, .format = x->fmt, .offset = o, .range = n };
         if (vkCreateBufferView(g_dev, &bci, NULL, &x->bview)) { RED_ONCE(9, "buffer texture view failed (format %u, %llu bytes)", vf, (unsigned long long)n); free(x); pthread_mutex_unlock(&g_smu); return NULL; }
@@ -3962,13 +3996,13 @@ static int shmod_on(void) {
     return v;
 }
 static uint64_t g_shmod_idle_ns = 60000000000ull;   // (the tests shorten it)
-static void shmod_release(void) {
-    if (!shmod_on() || pthread_rwlock_trywrlock(&g_shmod_rw)) return;   // (a pipeline is being built: the next round)
+static int shmod_release_(uint64_t idle_ns) {   // idle_ns: unused this long (g_shmod_idle_ns; memory pressure, mp_serve: shorter); the count released
+    if (!shmod_on() || pthread_rwlock_trywrlock(&g_shmod_rw)) return 0;   // (a pipeline is being built: the next round)
     uint64_t now = mono_ns(); int n = 0; int64_t bytes = 0;
     pthread_mutex_lock(&g_shmu);
     for (uint32_t i = 0; i < g_shcache.cap; i++) {
         vshader *s = g_shcache.vals[i]; if (!s || !s->code || !s->mod || atomic_load(&s->rel)) continue;
-        if (now - atomic_load(&s->used_ns) < g_shmod_idle_ns) continue;
+        if (now - atomic_load(&s->used_ns) < idle_ns) continue;
         int64_t b = (int64_t)s->nw * 4;
         vkDestroyShaderModule(g_dev, s->mod, NULL); shmod_count(s->mod, b, -1); s->mod = VK_NULL_HANDLE;
         if (s->glmod && s->glcode) { int64_t gb = (int64_t)s->nglw * 4; vkDestroyShaderModule(g_dev, s->glmod, NULL); shmod_count(s->glmod, gb, -1); s->glmod = VK_NULL_HANDLE; s->relgl = 1; b += gb; }
@@ -3982,8 +4016,10 @@ static void shmod_release(void) {
     pthread_mutex_unlock(&g_shmu);
     pthread_rwlock_unlock(&g_shmod_rw);
     if (n) { atomic_fetch_add(&g_shmod_rel_n, (uint64_t)n); atomic_fetch_add(&g_shmod_rel_bytes, (uint64_t)bytes);
-             static int said; if (said++ < 20) VLOG("shader modules: %d shaders unused for %.0f s released (%.1f MB of SPIR-V; %lld modules left)", n, g_shmod_idle_ns / 1e9, bytes / 1048576.0, (long long)atomic_load(&g_shmod_n)); }
+             static int said; if (said++ < 20) VLOG("shader modules: %d shaders unused for %.0f s released (%.1f MB of SPIR-V; %lld modules left)", n, idle_ns / 1e9, bytes / 1048576.0, (long long)atomic_load(&g_shmod_n)); }
+    return n;
 }
+static void shmod_release(void) { shmod_release_(g_shmod_idle_ns); }
 // (g_shmod_rw held for reading) s's modules made again if they were released, and its use noted; 0: one could not be made (the pipeline is not built)
 static int shmod_ensure(vshader *s) {
     if (!s) return 1;
@@ -8789,6 +8825,43 @@ static void seg_record_prim(sub_t *s) {
 void nvn_fgr_arm_series(void) { fgr_arm_series(atomic_load(&g_present_n)); }   // (hle_resscale.c: a battle begins)
 int nvn_on_replay_thread(void) __attribute__((weak));   // (hle_nvn.c: 1 on the replay thread, DM_NVN_ASYNC)
 int nvn_hint_wall(void) __attribute__((weak));          // (hle_nvn.c: DM_HINT_WORK=wall)
+// ================= Memory pressure: the phone is short of memory =================
+// Android ends the app with the most memory when the phone runs short, and on 4 / 6 GB phones that is the game (the crash reports with no crash in them). Before that
+//   it pushes the game's memory out to compressed swap, and every touch of a swapped page then waits for it to come back (another Switch port measured up to 1.8 GB of
+//   the game swapped out on an 8 GB phone, and some 60 such waits a frame late in a session). What this engine holds only as a cache is given back when asked
+//   (nvn_vk_mem_pressure: android_main.c, from Android's onTrimMemory and from the phone's available memory falling low), at the next present, at most every 10 s:
+//   - the images of textures the game finalized, kept in case it makes the same texture again (the ghosts, serial_put): made again from memory if it does;
+//   - textures uploaded ahead of their first draw and not drawn yet (mtl_tex_preupload): uploaded again at that draw;
+//   - shader modules unused for 5 s (60 s otherwise): made again from the kept SPIR-V at the next pipeline build (shmod_ensure);
+//   - every empty device-memory block at once, none kept per memory type (vk_trim_), once now and again 2 s later, when the GPU is done with what was dropped;
+//   - the C allocator's free memory (M_PURGE).
+//   Pipelines stay (built again they would hitch the game); nothing the game's frames still draw goes. The '[mem] pressure' line says what each time gave back.
+//   DM_VK_MEM_PRESSURE=0: none of it
+static _Atomic int g_mp_req;   // why (1 the phone's available memory low, 2 Android's onTrimMemory, 3 the app left the screen), 0 none asked
+static uint64_t g_mp_last, g_mp_again;   // (present thread) when it last ran; when the follow-up block trim is due (0 none)
+void nvn_vk_mem_pressure(int why) { atomic_store(&g_mp_req, why > 0 ? why : 1); }   // any thread
+static void mp_serve(void) {   // mtl_present: the present thread
+    uint64_t now = mono_ns();
+    if (g_mp_again && now >= g_mp_again) { g_mp_again = 0; VkDeviceSize f = vk_trim_(1); if (f) VLOG("[mem] pressure: %.0f MB more device memory given back once the GPU was done", f / 1048576.0); }
+    int why = atomic_load(&g_mp_req); if (!why) return;
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_MEM_PRESSURE"); on = !(e && *e == '0'); }
+    if (!on || (g_mp_last && now - g_mp_last < 10000000000ull)) { atomic_store(&g_mp_req, 0); return; }
+    atomic_store(&g_mp_req, 0); g_mp_last = now;
+    uint64_t gb = 0, pb = 0;
+    pthread_mutex_lock(&g_smu);
+    int ng = g_ghost.n ? drop_serials_locked(&g_ghost, NULL, 0, &gb) : 0; memset(g_ghost_ring, 0, sizeof g_ghost_ring); g_ghost_next = 0;
+    int np = atomic_load(&g_pre_unused) ? drop_serials_locked(&g_by_serial, NULL, 1, &pb) : 0;
+    if (ng || np) g_ser_gen++;
+    pthread_mutex_unlock(&g_smu);
+    int ns = shmod_release_(5000000000ull);
+    VkDeviceSize fb = vk_trim_(1); g_mp_again = now + 2000000000ull;
+#if defined(__ANDROID__) && defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
+    static const char *const W[] = { "", "the phone's available memory is low", "Android asked (onTrimMemory)", "the game left the screen" };
+    VLOG("[mem] pressure (%s): released %d cached image%s of finalized textures (%.0f MB), %d uploaded-ahead texture%s not drawn yet (%.0f MB), %d idle shader%s; %.0f MB of empty device memory given back",
+         W[why >= 1 && why <= 3 ? why : 1], ng, ng == 1 ? "" : "s", gb / 1048576.0, np, np == 1 ? "" : "s", pb / 1048576.0, ns, ns == 1 ? "" : "s", fb / 1048576.0);
+}
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
     { static _Atomic int first; if (!atomic_exchange(&first, 1)) { dm_boot_mark("first present"); atomic_store(&g_pw_playing, 1); } }   // (the prewarm builds one pipeline a present from here)
     uint64_t hp_scene = g_hp_scene_seq == g_hp_seq + 1;   // (HUD-free: this frame's scene copy was made; read before hp_learn starts the next frame)
@@ -8869,7 +8942,8 @@ uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
                                        (unsigned long long)g_xf_dc, (unsigned long long)g_xf_bad, (unsigned long long)g_merge_n);
     if (n % 300 == 0 && hold_dec() && g_ra_px_full) VLOG("present %llu: render areas: %llu passes begun on part of their targets; %.1f %% of the targets' pixels loaded / stored (DM_VK_RENDER_AREA)",
                                        (unsigned long long)n, (unsigned long long)g_ra_n, 100.0 * (double)g_ra_px / (double)g_ra_px_full);
-    if (n % 300 == 0) { pso_evict(); vk_trim(); shmod_release(); }   // (pipelines kept: Arm's driver, Xclipse, phones under 9 GB; empty device blocks given back; idle shader modules released)
+    if (n % 300 == 0) { pso_evict(); vk_trim(); shmod_release(); }
+    mp_serve();   // (memory pressure, above: nothing unless asked)   // (pipelines kept: Arm's driver, Xclipse, phones under 9 GB; empty device blocks given back; idle shader modules released)
     if (n % 300 == 0 && g_dsc_hits + g_dsc_new) VLOG("present %llu: descriptor sets written %llu, reused %llu (%.0f %%)", (unsigned long long)n, (unsigned long long)g_dsc_new, (unsigned long long)g_dsc_hits, 100.0 * (double)g_dsc_hits / (double)(g_dsc_hits + g_dsc_new));
     // the state shadow's count (DM_VK_STATE_LOG=<presents>, 300 by default; 0: never): driver calls a draw for its state (pipeline, dynamic state, vertex and index
     //   buffers, descriptor pushes; the draw itself not counted), sent and left out as unchanged
