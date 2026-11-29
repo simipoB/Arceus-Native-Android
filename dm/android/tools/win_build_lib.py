@@ -69,6 +69,10 @@ for s in sorted(g(DXS + "/dxbc/*.cpp") + g(DXS + "/ir/*.cpp") + g(DXS + "/ir/pas
     s = s.replace("\\", "/"); o = OUT + "/dxs/" + s[len(DXS) + 1:-4] + ".o"; dxs_obj.append(o)
     jobs.append((CXX + CXXFLAGS + ["-c", s, "-o", o], s, o))
 jobs.append((CXX + CXXFLAGS + ["-c", "app/jni/lsfg_import.cpp", "-o", OUT + "/objl/lsfg_import.o"], "app/jni/lsfg_import.cpp", OUT + "/objl/lsfg_import.o"))
+# meshoptimizer's vertex cache optimizer (the engine's index reordering, gfx/nvn/idx_opt.h), as Makefile.host
+MO = "../third_party/meshoptimizer"
+for s_ in ("vcacheoptimizer", "allocator"):
+    jobs.append((CXX + ["-std=c++17", "-O2", "-fPIC", "-fno-exceptions", "-fno-rtti", "-fvisibility=hidden", "-c", MO + "/" + s_ + ".cpp", "-o", OUT + "/mo/" + s_ + ".o"], MO + "/" + s_ + ".cpp", OUT + "/mo/" + s_ + ".o"))
 
 def build(j):
     cmd, s, o = j

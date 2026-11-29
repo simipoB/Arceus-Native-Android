@@ -1634,7 +1634,9 @@ static void snapc_put(uint64_t a, uint64_t n, VkBuffer b, VkDeviceSize o) {
     g_snapc[s].addr = a; g_snapc[s].len = n; g_snapc[s].b = b; g_snapc[s].o = o; g_snapc[s].gen = g_snapc_gen; g_snapc[s].use = ++g_snapc_use;
     if (a < g_snapc_lo) g_snapc_lo = a; if (a + n > g_snapc_hi) g_snapc_hi = a + n;
 }
+static void io_gpu_write(uint64_t addr, uint64_t n);   // (idx_opt.h)
 static void wb_note(uint64_t addr, uint64_t n) {
+    io_gpu_write(addr, n);   // (index reordering: a copy made from these indices is no longer sure)
     snapc_drop(addr, n);   // (the uniform snapshots' copies of it: above)
     if (!n || !g_sub || !atomic_load(&g_nshadow)) return;
     pthread_mutex_lock(&g_mu); int k = pool_find(addr, n); int sh = k >= 0 && g_pools[k].shadow; pthread_mutex_unlock(&g_mu);
@@ -6197,6 +6199,7 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
     e->key = key; e->hash = h; e->frame = f; e->whole = x->wg_whole; e->ok = 0; g_memo_pend = ok ? e : NULL;   // (the subresource's last write is this one, if the draw is recorded: memo_ran)
     return 0;
 }
+#include "idx_opt.h"
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (memo_mode() && memo_draw(dw, di)) return;   // (pass memo: the same draw into an unchanged subresource is left out)
     if (&dm_shadow_off && dm_shadow_off && R.has_rt && shadow_target(&R.rt)) return;
@@ -6490,7 +6493,8 @@ static void draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *mark) {
         vkCmdDrawIndexed(cb, n, inst, 0, di->base_vertex, (uint32_t)di->base_instance); return;
     }
     VkBuffer ib; VkDeviceSize io;
-    if (!pool_buf(di->ibuf, (uint64_t)di->count * isz, &ib, &io, NULL)) { RED_ONCE(38, "index buffer in no pool"); return; }
+    if (prim == 4 && !tfcap && io_on() && io_order_free() && io_get(di, &ib, &io)) {}   // (index reordering, idx_opt.h: the same triangles in vertex-cache order)
+    else if (!pool_buf(di->ibuf, (uint64_t)di->count * isz, &ib, &io, NULL)) { RED_ONCE(38, "index buffer in no pool"); return; }
     sh_index(cb, sh, cnt, ib, io, di->itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(cb, (uint32_t)di->count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
 }
