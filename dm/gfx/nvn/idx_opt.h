@@ -45,9 +45,20 @@ static void io_gpu_write(uint64_t addr, uint64_t n) {
     uint64_t a = addr >> 16, b = (addr + n - 1) >> 16; if (b - a > IO_PG) b = a + IO_PG;
     for (uint64_t p = a; p <= b; p++) g_io_pg[(p * 0x9E3779B97F4A7C15ull >> 40) % IO_PG]++;
 }
+static int io_u64cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static int io_has_twins(const uint32_t *ix, uint32_t count) {   // two triangles over the same three vertices (a double-sided pair, a repeat): they meet at equal depth,
+    // where the drawing order picks the pixel, so a mesh with any is left in its own order (a hash collision only leaves one more alone)
+    uint32_t nt = count / 3; if (nt < 2) return 0;
+    uint64_t *k = malloc((size_t)nt * 8); if (!k) return 1;
+    for (uint32_t t = 0; t < nt; t++) { uint32_t a = ix[3 * t], b = ix[3 * t + 1], c = ix[3 * t + 2], s;
+        if (a > b) { s = a; a = b; b = s; } if (b > c) { s = b; b = c; c = s; } if (a > b) { s = a; a = b; b = s; }
+        uint64_t h = a * 0x9E3779B97F4A7C15ull; h ^= h >> 31; h += b; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 29; h += c; h *= 0x94D049BB133111EBull; k[t] = h ^ (h >> 32); }
+    qsort(k, nt, 8, io_u64cmp); int tw = 0; for (uint32_t t = 1; t < nt && !tw; t++) tw = k[t] == k[t - 1];
+    free(k); return tw;
+}
 static void io_make(io_ent *e) {   // (worker, or the recording thread with DM_VK_IDX_OPT_NOW): src -> opt
     uint32_t mx = 0; for (uint32_t i = 0; i < e->count; i++) if (e->src[i] > mx) mx = e->src[i];
-    uint32_t *o = malloc((size_t)e->count * 4);
+    uint32_t *o = io_has_twins(e->src, e->count) ? NULL : malloc((size_t)e->count * 4);
     if (o && mx < 4000000u) meshopt_optimizeVertexCache(o, e->src, e->count, (size_t)mx + 1); else { free(o); o = NULL; }
     e->opt = o; atomic_store(&e->state, IO_MADE);
 }
@@ -111,6 +122,11 @@ static int io_get(const p_draw_idx *di, VkBuffer *b, VkDeviceSize *o) {
     if (st == IO_MADE) {
         if (e->stale || !e->opt) { int was = e->stale; e->stale = 0; free(e->src); free(e->opt); e->src = e->opt = NULL;
             if (was) { atomic_store(&e->state, IO_WATCHING); io_drop(e, f); } else { atomic_store(&e->state, IO_NEVER); g_io_never++; } return 0; }
+        { static long lo = -2, hi; static unsigned long seq; if (lo == -2) { const char *b = getenv("DM_VK_IDX_OPT_BISECT"); lo = -1; if (b) sscanf(b, "%ld-%ld", &lo, &hi); }   // (test: only copies lo..hi-1)
+          if (lo >= 0) { unsigned long s = seq++; if ((long)s < lo || (long)s >= hi) { free(e->src); free(e->opt); e->src = e->opt = NULL; atomic_store(&e->state, IO_NEVER); return 0; }
+              if (hi - lo == 1) { VLOG("[idxopt] bisect: copy %lu = indices at %#llx, %u of them (%d-bit), base vertex %d", s, (unsigned long long)e->addr, e->count, isz * 8, di->base_vertex);
+                  int st = S.attr[0].stream; VLOG("[idxopt] bisect: attribute 0 format %#x, stream %d, stride %u, depth test %d write %d func %d", S.attr[0].fmt, st,
+                      st < S.nstream ? S.stream[st].stride : 0, S.ds.dt, S.ds.dw, S.ds.df); } } }
         void *map; e->buf = buf_make_c(n, &e->a, &map, VA_LONG); e->bytes = (uint32_t)n; g_io_bytes += n; g_io_made++;
         if (isz == 2) { uint16_t *d = map; for (uint32_t i = 0; i < e->count; i++) d[i] = (uint16_t)e->opt[i]; } else memcpy(map, e->opt, n);
         free(e->src); free(e->opt); e->src = e->opt = NULL;
@@ -125,6 +141,10 @@ static int io_get(const p_draw_idx *di, VkBuffer *b, VkDeviceSize *o) {
 // whether the draw's result is the same whatever order its triangles come in (the draw's own state: no blending, no logic op, no stencil writes)
 static int io_order_free(void) {
     if (S.color.blend_en || S.color.logic_op != NVN_LOGIC_OP_COPY) return 0;
+    // overlapping triangles resolve by depth only with a depth test that writes and orders (less / greater, or equal): without one the later triangle wins wherever two
+    // overlap (Shield's trainer close-up: a roof edge changed, 6 pixels)
+    if (!P.hd || !S.ds.dt || !S.ds.dw) return 0;
+    { int c = S.ds.df ? S.ds.df - 1 : 7; if (c != VK_COMPARE_OP_LESS && c != VK_COMPARE_OP_LESS_OR_EQUAL && c != VK_COMPARE_OP_GREATER && c != VK_COMPARE_OP_GREATER_OR_EQUAL) return 0; }
     if (P.hs && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP ||
         S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP)) return 0;
     return 1;
