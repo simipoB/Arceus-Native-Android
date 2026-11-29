@@ -6012,11 +6012,11 @@ static int memo_mode(void) { static int v = -1; if (v < 0) { const char *e = get
     if (v == 2 && (getenv("DM_GOLDEN_REC") || sk_on())) { VLOG("pass memo: counting only (a golden recording and learnt stores need every pass)"); v = 1; }
     if (v) VLOG("pass memo: %s (DM_VK_PASS_MEMO=%s)", v == 2 ? "a draw that repeats the last write into the same colour subresource, with nothing else written to that image since, is left out"
                                                              : "counting draws that repeat (nothing is left out)", e); } return v; }
-typedef struct { uint64_t key, hash, frame, whole; uint8_t ok; } memo_ent;
+typedef struct { uint64_t key, hash, frame, whole, rest; uint8_t ok, miss; } memo_ent;   // (rest: present until which its draws are not hashed; miss: changes in a row)
 enum { MEMO_N = 4096 };
 static memo_ent g_memo_t[MEMO_N];
 static uint64_t g_memo_why[18];   // (not eligible, by reason: memo_draw's why)
-static uint64_t g_memo_frame, g_memo_cand, g_memo_rep, g_memo_cand_s, g_memo_rep_s, g_memo_ubytes, g_memo_skip, g_memo_inel;   // (_s: targets of 128 x 128 or less)
+static uint64_t g_memo_frame, g_memo_cand, g_memo_rep, g_memo_cand_s, g_memo_rep_s, g_memo_ubytes, g_memo_skip, g_memo_inel, g_memo_rested;   // (_s: targets of 128 x 128 or less)
 static uint64_t memo_fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; size_t i = 0;
     for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h ^= w; h *= 1099511628211ull; h ^= h >> 29; }
     for (; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
@@ -6099,18 +6099,22 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
     uint64_t f = atomic_load(&g_present_n);
     if (f != g_memo_frame) {
         if (f / 300 != g_memo_frame / 300 && g_memo_cand) {
-            VLOG("[memo] frames up to %llu: %llu draws into a lone colour target, %llu (%.1f %%) the same as the frame before into the same subresource; small targets (<= 128 px): %llu, %llu (%.1f %%) the same; left out %llu (%.1f a frame), not eligible %llu; %.1f KB of uniforms hashed a frame",
+            VLOG("[memo] frames up to %llu: %llu draws into a lone colour target, %llu (%.1f %%) the same as the frame before into the same subresource; small targets (<= 128 px): %llu, %llu (%.1f %%) the same; left out %llu (%.1f a frame), not eligible %llu, not hashed while backing off %llu; %.1f KB of uniforms hashed a frame",
                  (unsigned long long)f, (unsigned long long)g_memo_cand, (unsigned long long)g_memo_rep, 100.0 * g_memo_rep / g_memo_cand, (unsigned long long)g_memo_cand_s,
                  (unsigned long long)g_memo_rep_s, g_memo_cand_s ? 100.0 * g_memo_rep_s / g_memo_cand_s : 0.0, (unsigned long long)g_memo_skip, g_memo_skip / 300.0,
-                 (unsigned long long)g_memo_inel, g_memo_ubytes / 300.0 / 1024.0);
+                 (unsigned long long)g_memo_inel, (unsigned long long)g_memo_rested, g_memo_ubytes / 300.0 / 1024.0);
             { static const char *nm[18] = { "pass open", "clear", "blend", "logic op", "xfb", "capture", "indirect", "program", "vertex data", "index data",
                 "storage buffer", "storage buffer (uniform)", "storage image", "texel buffer", "uniform pointer", "deferred uniforms", "reads its target", "bytes a GPU fill or copy wrote, unknown to the CPU" };
               char t[600]; size_t o = 0; for (int i = 0; i < 18; i++) if (g_memo_why[i] && o < sizeof t - 40) o += (size_t)snprintf(t + o, sizeof t - o, " %s %llu;", nm[i], (unsigned long long)g_memo_why[i]);
               if (o) VLOG("[memo] not eligible because:%s", t); memset(g_memo_why, 0, sizeof g_memo_why); }
-            g_memo_cand = g_memo_rep = g_memo_cand_s = g_memo_rep_s = g_memo_ubytes = g_memo_skip = g_memo_inel = 0; }
+            g_memo_cand = g_memo_rep = g_memo_cand_s = g_memo_rep_s = g_memo_ubytes = g_memo_skip = g_memo_inel = g_memo_rested = 0; }
         g_memo_frame = f; }
     uint64_t key; vtex *x = memo_target(&key); if (!x || !S.prog) return 0;
     memo_ent *e = &g_memo_t[key % MEMO_N];
+    // Back-off: a subresource whose draw changed MEMO_MISS_MAX times in a row (a light that moves every frame, a dark interior's flicker) is not hashed for
+    //   8, 16, 32, then 64 presents; its draws run as they are. So scenes with nothing to leave out pay almost nothing. Its record is not valid meanwhile
+    enum { MEMO_MISS_MAX = 4 };
+    if (e->key == key && f < e->rest) { g_memo_cand++; g_memo_rested++; e->ok = 0; e->frame = f; return 0; }
     int open_here = P.open && !g_rt_stale;   // (a pass already open on these targets: an earlier draw of this frame wrote the subresource)
     int why = open_here ? 0 : pend_raw() ? 1 : (S.color.blend_en & 1) ? 2 : S.color.logic_op != NVN_LOGIC_OP_COPY ? 3 : (P_tf || S.tf_on) ? 4 : atomic_load(&g_cap) == 2 ? 5
             : (dw && (dw->ind || dw->mdi_cnt)) || (di && (di->ind || di->mdi_cnt)) ? 6 : -1;
@@ -6162,6 +6166,9 @@ static int memo_draw(const p_draw *dw, const p_draw_idx *di) {
     }
     uint32_t lv = R.rt.has_cview[0] && R.rt.cview[0].set_levels ? R.rt.cview[0].base_level : 0, w = x->w >> lv, ht = x->h >> lv; int small = w <= 128 && ht <= 128;
     int same = ok && e->ok && e->key == key && e->hash == h;
+    if (e->key != key) e->miss = 0;
+    else if (same) e->miss = 0;
+    else if (ok && e->ok && ++e->miss >= MEMO_MISS_MAX) { unsigned k = e->miss - MEMO_MISS_MAX; e->rest = f + (8u << (k < 3 ? k : 3)); if (e->miss > 60) e->miss = 60; }
     g_memo_cand++; g_memo_cand_s += small; if (!ok) { g_memo_inel++; if (why >= 0 && why < 18) g_memo_why[why]++; }
     if (same && e->frame + 1 == f) { g_memo_rep++; g_memo_rep_s += small; }
     if (same && e->whole == x->wg_whole && memo_mode() == 2) { g_memo_skip++; e->frame = f; return 1; }
