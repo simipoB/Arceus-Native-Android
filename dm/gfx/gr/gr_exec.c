@@ -168,7 +168,7 @@ static void resolve(const grc_copy *c) {
 typedef struct cache_ent { const gr_list *l; uint64_t serial, rt_key, state_key; gr_vk_cb *cb; struct cache_ent *next; } cache_ent;
 enum { CH = 4096 };
 static cache_ent *g_cache[CH];
-static uint64_t g_hits, g_misses, g_draws, g_inline_calls;
+static uint64_t g_hits, g_misses, g_draws, g_inline_calls, g_cache_drops;
 static int cacheable(const gr_list *l);
 static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only);
 
@@ -193,6 +193,7 @@ static void call(const gr_list *n, int depth, gr_vk_cb *into, int state_only) {
     gr_vk_cb *cb = gr_vk_secondary_begin(); if (!cb) return;
     walk(n, depth + 1, cb, 0);
     gr_vk_secondary_end(cb); gr_vk_execute(cb);
+    if (gr_vk_cb_volatile && gr_vk_cb_volatile(cb)) { if (g_ntransient < 4096) g_transient[g_ntransient++] = cb; else gr_vk_secondary_free(cb); return; }   // (it read the game's memory: this frame only)
     // (stale entries for this list, from an older recording, go now: their secondaries are freed once the frame that may use them is done; kept simple: freed here)
     cache_ent **pp = &g_cache[hb];
     while (*pp) { if ((*pp)->l == n && (*pp)->serial != n->serial) { cache_ent *d = *pp; *pp = d->next; gr_vk_secondary_free(d->cb); free(d); } else pp = &(*pp)->next; }
@@ -376,12 +377,15 @@ void gr_exec_submit(const gr_list *l) {
     if (!gr_vk_frame_begin || !gr_vk_draw) { static int once; if (!once++) LOG("[RED] DM_GR=2: no Vulkan side yet (gr_vk.c / nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw); return; }
     static int init; if (!init++) state_reset();
     gr_vk_frame_begin();
+    // a descriptor ID now holds something else (hle_nvn.c reg_note): every kept secondary may sample the old one, so all go
+    { extern uint64_t dm_nvn_reg_changes(void); static uint64_t seen; uint64_t ch = dm_nvn_reg_changes();
+      if (ch != seen) { seen = ch; for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_cache_drops++; } }
     P.open = 0; P.sec = NULL;
     walk(l, 0, NULL, 0);
     pass_end();
     gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
     g_ntransient = 0;
-    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline (totals)",
-        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
+    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline; cache emptied %llu times (descriptor IDs changed) (totals)",
+        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls, (unsigned long long)g_cache_drops);
 }

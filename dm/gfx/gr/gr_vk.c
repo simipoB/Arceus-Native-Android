@@ -12,6 +12,7 @@
 #include "game_profile.h"
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 static PFN_vkCmdExecuteCommands p_vkCmdExecuteCommands;
 static PFN_vkFreeDescriptorSets p_vkFreeDescriptorSets;
@@ -100,7 +101,25 @@ static int setup(void) {
     NLOG("[gr] the game renderer runs on the native renderer's device");
     return 1;
 }
-void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); }
+// Textures the CPU wrote since the last frame (hle_nvn.c tex_cpu_written): kept secondaries bind them without asking for them again, so each is brought up to date
+//   (the native renderer's own upload, nr_img_ready) at the start of the next frame. Copies of the objects: the game may reuse them
+static tex_t g_cpuw[512]; static int g_ncpuw, g_cpuw_lost; static pthread_mutex_t g_cpuw_mu = PTHREAD_MUTEX_INITIALIZER;
+void gr_note_cpu_written(const tex_t *t);
+void gr_note_cpu_written(const tex_t *t) {
+    if (!g_pool || !t) return;   // (before gr's first frame nothing is kept)
+    pthread_mutex_lock(&g_cpuw_mu);
+    int dup = 0; for (int i = 0; i < g_ncpuw && !dup; i++) dup = g_cpuw[i].mem == t->mem && g_cpuw[i].serial == t->serial;
+    if (!dup) { if (g_ncpuw < 512) g_cpuw[g_ncpuw++] = *t; else g_cpuw_lost = 1; }
+    pthread_mutex_unlock(&g_cpuw_mu);
+}
+static void cpuw_flush(void) {
+    pthread_mutex_lock(&g_cpuw_mu);
+    for (int i = 0; i < g_ncpuw; i++) { nr_img *x = nr_img_for(&g_cpuw[i]); if (x && x->img) nr_img_ready(x, &g_cpuw[i]); }
+    g_ncpuw = 0; int lost = g_cpuw_lost; g_cpuw_lost = 0;
+    pthread_mutex_unlock(&g_cpuw_mu);
+    if (lost) NRED_ONCE(207, "DM_GR=2: more than 512 textures written by the CPU in a frame: some may show old content in kept secondaries");
+}
+void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); cpuw_flush(); }
 void gr_vk_frame_end(void) { if (g_nr_sub) nr_sub_commit(); }
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
 
