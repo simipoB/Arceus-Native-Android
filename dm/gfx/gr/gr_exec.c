@@ -35,10 +35,11 @@ static void state_reset(void) {
 static struct {
     p_set_rt rt; int rt_set;          // the targets the lists set (pending until the pass begins)
     int open; gr_vk_cb *sec;          // a pass is open; the one-time secondary taking direct draws, if one is open
+    int sec_draws;                    // draws in it (a clear alone does not make nested lists walk into it: cached_call)
     uint64_t rt_key;                  // the open pass's targets (part of the cache key)
 } P;
 static gr_vk_cb *g_transient[4096]; static int g_ntransient;   // this frame's one-time secondaries, freed at frame end
-static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr_vk_execute(P.sec); if (g_ntransient < 4096) g_transient[g_ntransient++] = P.sec; else gr_vk_secondary_free(P.sec); P.sec = NULL; }
+static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr_vk_execute(P.sec); if (g_ntransient < 4096) g_transient[g_ntransient++] = P.sec; else gr_vk_secondary_free(P.sec); P.sec = NULL; P.sec_draws = 0; }
 static void pass_end(void) { if (!P.open) return; sec_flush(); gr_vk_pass_end(); P.open = 0; }
 static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step: the state hash runs at every nested call whose entry state changed)
     const uint8_t *b = p; size_t i = 0;
@@ -209,7 +210,7 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
-    gr_vk_draw(P.sec, &S, &B, dw, di); g_draws++;
+    gr_vk_draw(P.sec, &S, &B, dw, di); g_draws++; P.sec_draws++;
 }
 // A nested list run from a kept secondary when (list, serial, targets, entry state) match one; else recorded into a new one (kept unless it read the game's memory).
 //   key: the list (a gr_list, or an NVN command list's handle); walker: how to walk it
@@ -228,7 +229,7 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     //   thousands, each a command buffer of the driver's, none freed before the submission ends (S25+ 11-30: the process's mappings ran out inside it)
     // and while the pass already has its own secondary open (direct draws before this call): a kept one run here would end it, and the next direct draw would
     //   begin another, a command buffer for about every draw where the two alternate (S25+ 11-30: 7.4k alive, one draw each, in a load frame)
-    if ((gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || P.sec) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
+    if ((gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws)) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
     uint32_t hb = (uint32_t)(((uintptr_t)key >> 4) * 0x9e3779b97f4a7c15ull >> 52) & (CH - 1);
     cache_ent *e = g_cache[hb];
     while (e && !(e->l == key && e->serial == serial && e->rt_key == P.rt_key && e->state_key == sk)) e = e->next;
@@ -478,7 +479,7 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr lis
       if (pool_went) { for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_ncache = 0; g_cache_drops++; } }
     if (!(++g_sub_no & 31) || g_ncache > CACHE_MAX) cache_evict();
     g_built_sub = 0;
-    P.open = 0; P.sec = NULL;
+    P.open = 0; P.sec = NULL; P.sec_draws = 0;
     if (l) walk(l, 0, NULL, 0); else walk_nvn(nvn, 0, NULL, 0);
     pass_end();
     gr_vk_frame_end();
@@ -493,7 +494,7 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr lis
 void gr_exec_nvn_begin(void);
 void gr_exec_nvn_begin(void) {
     static int init; if (!init++) state_reset();
-    gr_vk_frame_begin(); P.open = 0; P.sec = NULL; g_dirty = 1;
+    gr_vk_frame_begin(); P.open = 0; P.sec = NULL; P.sec_draws = 0; g_dirty = 1;
 }
 void gr_exec_nvn(const uint8_t *handle);
 void gr_exec_nvn(const uint8_t *handle) { if (handle) walk_nvn(handle, 0, NULL, 0); }
