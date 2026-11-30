@@ -32,12 +32,47 @@ static struct {
     const p_set_rt *rt; p_set_rt rtc; tex_t ct[8], dt; int open;   // rtc / ct / dt: copies (the record's memory may be reused once its submission is in)
     uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples;
     VkImageView cv[8], dv;
+    // clears of whole targets before the pass begins: done by the pass's load (LOAD_OP_CLEAR), so a tiler neither reads the old content nor clears over it
+    uint8_t pc_on[8]; float pc_rgba[8][4]; VkImageAspectFlags pds_asp; float pd; uint32_t ps;
 } P;
 static VkCommandBuffer CB(void) { return g_nr_sub->cb; }
-static void pass_end(void) { if (!P.open) return; nrv.vkCmdEndRendering(CB()); nr_barrier_all(CB()); P.open = 0; }
+static int pass_begin(void);
+static VkClearColorValue clear_color(uint32_t fmt, const float rgba[4]);
+static int pend_any(void) { if (P.pds_asp) return 1; for (int i = 0; i < 8; i++) if (P.pc_on[i]) return 1; return 0; }
+static void pend_drop(void) { memset(P.pc_on, 0, sizeof P.pc_on); P.pds_asp = 0; }
+static void pass_end(void) {
+    if (!P.open) { if (!pend_any()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: a pass of their own)
+    nrv.vkCmdEndRendering(CB()); nr_barrier_all(CB()); P.open = 0;
+}
+// the size the pass will have (pass_begin: the smallest attachment), from the targets' textures and views, without making anything
+static void rt_size(uint32_t *w, uint32_t *h) {
+    const p_set_rt *rt = P.rt; *w = *h = 0xffffffffu; if (!rt) return;
+    int n = rt->n < 8 ? rt->n : 8;
+    for (int i = 0; i <= n; i++) {   // (i == n: the depth target)
+        const tex_t *t = i < n ? rt->color[i] : rt->depth; const view_t *v = i < n ? &rt->cview[i] : &rt->dview; int hv = i < n ? rt->has_cview[i] : rt->has_dview;
+        if (!t) continue; unsigned lv = hv && v->set_levels ? (unsigned)v->base_level : 0;
+        uint32_t tw = t->d.width >> lv ? t->d.width >> lv : 1, th = t->d.height >> lv ? t->d.height >> lv : 1;
+        if (tw < *w) *w = tw; if (th < *h) *h = th; }
+}
+static int clear_whole(void) {   // the scissor (if any) covers the whole target
+    if (!S.has_sc) return 1; uint32_t w, h; rt_size(&w, &h); if (w == 0xffffffffu) return 0;
+    return S.sc.x <= 0 && S.sc.y <= 0 && (long)S.sc.x + S.sc.w >= (long)w && (long)S.sc.y + S.sc.h >= (long)h;
+}
+static int g_pend_off = -1;
+static uint64_t g_merged;
+// a new render target setting equal to the open pass's: the same textures (storage, format, size) and views
+static int tex_same(const tex_t *a, const tex_t *b) { if (!a || !b) return a == b; return a->mem == b->mem && a->d.format == b->d.format && a->d.width == b->d.width && a->d.height == b->d.height && a->d.target == b->d.target; }
+static int rt_same(const p_set_rt *r) {
+    static int off = -1; if (off < 0) off = getenv("DM_NR_NOMERGE") != NULL; if (off) return 0;
+    const p_set_rt *o = &P.rtc; if (r->n != o->n || !tex_same(r->depth, o->depth) || r->has_dview != o->has_dview || (r->has_dview && memcmp(&r->dview, &o->dview, sizeof r->dview))) return 0;
+    for (int i = 0; i < r->n && i < 8; i++) {
+        if (!tex_same(r->color[i], o->color[i]) || r->has_cview[i] != o->has_cview[i]) return 0;
+        if (r->has_cview[i] && memcmp(&r->cview[i], &o->cview[i], sizeof r->cview[i])) return 0; }
+    return 1;
+}   // DM_NR_NOPEND: clears never folded into the pass's load (diagnosis)
 static void outside(void) { pass_end(); }   // (work that may not run inside a pass: copies, updates, compute; the barriers around it are nr_barrier_all)
 static uint64_t g_draws, g_skips;
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped", (unsigned long long)g_draws, (unsigned long long)g_skips); }
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -62,6 +97,7 @@ static int pass_begin(void) {
         // the pass's count ends at its last real target, as the pipelines' does (nr_shader.c pso_make: the last format set): the two must be equal without
         // dynamicRenderingUnusedAttachments, and Adreno draws nothing for a pipeline whose count differs (empty slots up to the game's 8 made it 8 against 5 or 6)
         P.ncolor = i + 1; ca[i].imageView = v; P.cv[i] = v; P.cfmt[i] = f; P.samples = x->samples;
+        if (P.pc_on[i]) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, P.pc_rgba[i]); }
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
     VkImageView dv = VK_NULL_HANDLE;
@@ -74,7 +110,10 @@ static int pass_begin(void) {
     if (P.layers == 0xffffffffu || !P.layers) P.layers = 1;
     da = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
     sa = da;
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { P.w, P.h } }, .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca,
+    if (P.pds_asp & VK_IMAGE_ASPECT_DEPTH_BIT) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = (VkClearDepthStencilValue){ P.pd, P.ps }; }
+    if (P.pds_asp & VK_IMAGE_ASPECT_STENCIL_BIT) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = (VkClearDepthStencilValue){ P.pd, P.ps }; }
+    pend_drop();
+    VkRenderingInfo ri ={ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { P.w, P.h } }, .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca,
                            .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     nrv.vkCmdBeginRendering(CB(), &ri);
     if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
@@ -479,18 +518,24 @@ static void op(uint32_t o, const void *a) {
     case OP_CLEAR_BUF: { const p_clear_buf *c = a; VkBuffer b; VkDeviceSize o2, l; if (!c->size) break;
         if (!nr_pool_buf(c->addr, &b, &o2, &l)) { NRED_ONCE(97, "a buffer fill outside the pools"); break; }
         outside(); nr_barrier_all(CB()); nrv.vkCmdFillBuffer(CB(), b, o2, (c->size + 3) & ~3ull, c->value); nr_barrier_all(CB()); break; }
-    case OP_SET_RT: { const p_set_rt *rt = a; pass_end(); P.rtc = *rt;
+    case OP_SET_RT: { const p_set_rt *rt = a;
+        if (P.open && rt_same(rt)) { g_merged++; break; }   // the same targets again: the pass stays open (no store, barrier and load in between)
+        pass_end(); P.rtc = *rt;
         for (int i = 0; i < 8; i++) if (i < rt->n && rt->color[i]) { P.ct[i] = *rt->color[i]; P.rtc.color[i] = &P.ct[i]; } else P.rtc.color[i] = NULL;
         if (rt->depth) { P.dt = *rt->depth; P.rtc.depth = &P.dt; }
         P.rt = &P.rtc; break; }
     case OP_CLEAR_COLOR: { const p_clear_color *c = a;
         if (getenv("DM_NR_LOGPASS")) NLOG("clear colour %d mask %#x (%g %g %g %g) on %s", c->index, c->mask, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3], P.open ? "the open pass" : "a pass to begin");
         if (c->index < 0 || c->index >= 8) break;
+        if (g_pend_off < 0) g_pend_off = getenv("DM_NR_NOPEND") != NULL;
+        if (!P.open && !g_pend_off && (c->mask & 0xf) == 0xf && clear_whole()) { P.pc_on[c->index] = 1; memcpy(P.pc_rgba[c->index], c->rgba, 16); break; }   // (done by the pass's load)
         if (!pass_begin() || c->index >= P.ncolor || !P.cfmt[c->index]) break;
         if ((c->mask & 0xf) != 0xf) NRED_ONCE(98, "a colour clear of some channels only: all cleared");
         VkClearValue v; v.color = clear_color(P.cfmt[c->index], c->rgba); clear_in_pass(c->index, &v, VK_IMAGE_ASPECT_COLOR_BIT); break; }
     case OP_CLEAR_DS: { const p_clear_ds *c = a; VkClearValue v; v.depthStencil = (VkClearDepthStencilValue){ c->depth, (uint32_t)c->stencil };
         VkImageAspectFlags asp = (c->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (c->stencil_mask ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        if (g_pend_off < 0) g_pend_off = getenv("DM_NR_NOPEND") != NULL;
+        if (asp && !P.open && !g_pend_off && clear_whole()) { P.pds_asp |= asp; if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) P.pd = c->depth; if (asp & VK_IMAGE_ASPECT_STENCIL_BIT) P.ps = (uint32_t)c->stencil; break; }
         if (asp) clear_in_pass(-1, &v, asp); break; }
     case OP_VIEWPORTS: { const p_viewports *b = a; for (int i = 0; i < b->n && b->first + i < 16; i++) memcpy(S.vp[b->first + i], b->v[i], 16); S.has_vp = 1; break; }
     case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
