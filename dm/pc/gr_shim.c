@@ -4,6 +4,7 @@
 //   golden_check.py native --players <this player's folder> compares its pictures with the old engine's, as for the native renderer.
 #include "nr.h"
 #include "golden_fmt.h"
+#include <stdlib.h>
 
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);
 int nr_golden_tex_fill(const golden_texi *h, const uint8_t *data, size_t n);
@@ -32,5 +33,7 @@ int mtl_wait(uint64_t fence, uint64_t timeout_ns) { return nr_wait(fence, timeou
 void mtl_finish(void) { nr_finish(); }
 uint64_t mtl_last_fence(void) { return nr_last_fence(); }
 uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) { return nr_present(t, period_s, crop); }
-int golden_be_shot(const tex_t *t, const int crop[4], const char *path) { return nr_golden_shot(t, crop, path); }
+int golden_be_shot(const tex_t *t, const int crop[4], const char *path) {   // (DM_SHOT_TID=<texture ID>: that registered texture instead, a local diagnosis)
+    const char *e = getenv("DM_SHOT_TID"); if (e) { static tex_t tt; view_t vv; int hv = 0; if (nr_treg(atoi(e), &tt, &vv, &hv)) return nr_golden_shot(&tt, NULL, path); }
+    return nr_golden_shot(t, crop, path); }
 int golden_be_tex_fill(const golden_texi *h, const uint8_t *data, size_t n) { return nr_golden_tex_fill(h, data, n); }

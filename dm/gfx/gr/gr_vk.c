@@ -165,6 +165,7 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     nrv.vkCmdBeginRendering(PRI(), &ri);
+    if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
     P.open = 1;
     return 1;
 }
@@ -195,7 +196,7 @@ static uint32_t ubo_word(gr_vk_cb *c, const gr_bindings *B, int st, int reg, int
     c->volatile_ = 1;   // (read from the game's memory now: its next frame may hold another value)
     return h;
 }
-static uint32_t g_draw_binst, g_dispatch_dim[3];
+static uint32_t g_draw_binst, g_dispatch_dim[3]; static int g_logdraw; static uint64_t g_ndraw;   // (DM_NR_LOGDRAW: the same lines as nr_exec.c logs, to compare a draw between the two)
 static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
     VkWriteDescriptorSet w[64]; VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64]; VkBufferView bv[64]; uint32_t nw = 0;
@@ -255,6 +256,9 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
             else if (h->skind == NS_ID) sid = h->sreg;
             VkSampler smp = VK_NULL_HANDLE;
             VkImageView v = nr_tex_view(tid, r, storage, &smp, sid);
+            if (g_logdraw) { tex_t tt; view_t vv; int hv = 0; int ok = tid && nr_treg(tid, &tt, &vv, &hv);
+                NLOG("   st %d %s: tid %d (%p) sid %d %s fmt %#x %ux%u target %d%s view fmt %#x, shader dim %d arr %d depth %d class %d", st, r->name, tid, ok ? (const void *)tt.mem : NULL, sid, v ? "view" : "DUMMY", ok ? tt.d.format : 0, ok ? tt.d.width : 0, ok ? tt.d.height : 0, ok ? tt.d.target : -1,
+                     ok && hv && vv.set_format ? "(view format set)" : "", ok && hv ? vv.format : 0, r->dim, r->arrayed, r->depth, r->sclass); }
             if (!v) v = nr_dummy_view(r, storage);
             if (!storage && !smp) smp = nr_dummy_samp();
             ii[nw] = (VkDescriptorImageInfo){ storage ? VK_NULL_HANDLE : smp, v, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
@@ -301,6 +305,7 @@ static VkRect2D scissor_rect(const gr_draw_state *S) {
 }
 int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {
     if (!c) return 0;
+    { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return 0; }   // (diagnosis, as nr_exec.c: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     if (mdi) { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); c->volatile_ = 1; if ((uint32_t)mdi_i >= n) return 0; }
@@ -336,12 +341,17 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) return 0;
+    { static int on = -1; if (on < 0) on = getenv("DM_NR_LOGDRAW") != NULL; g_logdraw = on; }
+    if (g_logdraw) for (int l = 0; l < 32; l++) if (k.attr[l].used) NLOG("   attr %d: vk fmt %u bind %u off %u inst %u div %u stride %u", l, k.attr[l].fmt, k.attr[l].bind, k.attr[l].off, k.attr[l].inst, k.attr[l].div, k.attr[l].bind < 16 ? k.stride[k.attr[l].bind] : 0);
+    if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_ndraw, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
+        dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
+    g_ndraw++;
     VkCommandBuffer cb = c->cb;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = cb_set(c, pr->dsl);
     if (set) { for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL); }
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; }
-    float dn = S->nvp > 0 ? S->dr[0][0] : 0, df = S->nvp > 0 ? S->dr[0][1] : 1;
+    float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
     if (!N.origin_ll) { v.y = vy + vh; v.height = -vh; }   // NVN's upper-left origin: NDC +1 on the first row (nr_exec.c)
     nrv.vkCmdSetViewport(cb, 0, 1, &v);
@@ -353,6 +363,9 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_vmask[1]);
     nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_wmask[1]);
     nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S->st_ref[1]);
+    if (getenv("DM_DYNLOG")) { NLOG("   dyn vp %g %g %g %g dr %g %g sc %d %d %u %u bias %d %g %g %g st %x/%x %x/%x %u/%u bc %g %g %g %g sop %u %u %u %u / %u %u %u %u dt %u dw %u dcmp %u st %u", v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bias_on, S->po.units, S->po.clamp, S->po.factor, S->st_vmask[0], S->st_vmask[1], S->st_wmask[0], S->st_wmask[1], S->st_ref[0], S->st_ref[1], S->blend_color[0], S->blend_color[1], S->blend_color[2], S->blend_color[3], k.sop[0][0], k.sop[0][1], k.sop[0][2], k.sop[0][3], k.sop[1][0], k.sop[1][1], k.sop[1][2], k.sop[1][3], k.dt, k.dw, k.dcmp, k.st);
+      for (int s2 = 0; s2 < 2; s2++) for (int q = 0; q < 16; q++) if (B->ubo[s2][q].addr) NLOG("   ubo %d %d %#llx %llu", s2, q, (unsigned long long)B->ubo[s2][q].addr, (unsigned long long)B->ubo[s2][q].size);
+      for (int q = 0; q < 16; q++) if (B->vbuf[q]) NLOG("   vb %d %#llx", q, (unsigned long long)B->vbuf[q]); }
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
         if (b < 16 && B->vbuf[b] && !nr_pool_buf(B->vbuf[b], &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; }
@@ -481,7 +494,9 @@ void gr_vk_copy_t2t(const p_copy_t2t *c) {
 }
 void gr_vk_clear_tex(const p_clear_tex *c) {
     if (!PRI()) return;
-    nr_img *x = nr_img_for(c->tex); if (!x || !x->img) return;
+    nr_img *x = nr_img_for(c->tex);
+    if (getenv("DM_NR_LOGPASS")) NLOG("clear texture %p fmt %#x %ux%u (%s)", c->tex ? (const void *)c->tex->mem : NULL, c->tex ? c->tex->d.format : 0, c->tex ? c->tex->d.width : 0, c->tex ? c->tex->d.height : 0, x && x->img ? "image" : "no image");
+    if (!x || !x->img) return;
     nr_img_gpu_write(x);
     uint32_t lvl = c->has_view && c->view.set_levels ? c->view.base_level : 0, lay = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     VkCommandBuffer cb = PRI(); nr_barrier_all(cb);

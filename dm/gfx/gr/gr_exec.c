@@ -25,6 +25,7 @@ static void state_reset(void) {
     S.poly = (poly_st){ NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0 };
     S.ds = (ds_st){ 0, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_FUNC_ALWAYS, 1, 1, 1, 1, 1, 1 };
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.line_width = 1;
+    for (int i = 0; i < 16; i++) S.dr[i][1] = 1;   // (depth range 0..1 until the game sets one, as NVN and nr_exec.c: left 0..0 it flattened every draw made before the first depth range)
 }
 
 // ---------- Passes ----------
