@@ -1,4 +1,4 @@
-// Native renderer: render passes and framebuffers in place of dynamic rendering (nr_rp_on). Owner: session 5d (game renderer); e4 owns the rest of dm/gfx/native.
+// Native renderer: render passes and framebuffers in place of dynamic rendering (nr_rp_on).
 //
 // Why: Adreno's vkCmdBeginRendering allocates a large block (calloc → mmap) on every pass: 11 % of the game renderer's thread on the S25+ (11-30 simpleperf), with
 // 163 passes a field frame. The older engine's Q_NO_DYNREN made the same switch on Adreno ("a third of the replay's CPU"). Passes here keep everything that
@@ -15,8 +15,11 @@
 //   view formats), so the image views (made and freed by nr_tex.c) can come and go without a framebuffer ever holding one.
 // On: DM_NR_RENDERPASS=1 / 0; unset: Adreno. Never without imageless framebuffers (the device's Vulkan 1.2 feature): dynamic rendering as before then.
 #include "nr.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+// (pipelines are made on other threads too, outside nr_shader.c's lock, while passes begin: both caches under one lock, the rare makes included)
+static pthread_mutex_t g_rpmu = PTHREAD_MUTEX_INITIALIZER;
 
 int nr_rp_on(void) {
     static int v = -1;
@@ -59,15 +62,17 @@ static VkRenderPass rp_make(const rp_key *k) {
     VkRenderPassCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = na, .pAttachments = na ? ad : NULL, .subpassCount = 1, .pSubpasses = &sp };
     VkRenderPass rp = VK_NULL_HANDLE;
     VkResult r = nrv.vkCreateRenderPass(N.dev, &ci, NULL, &rp);
-    if (r) { NLOG("[RED] render pass (colour %u %u %u %u x%u, depth %u, %u samples) not made (%d)", k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->ncolor, k->dfmt, k->samples, r); return VK_NULL_HANDLE; }
+    if (r) { NRED_ONCE(143, "render pass (colour %u %u %u %u x%u, depth %u, %u samples) not made (%d)", k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->ncolor, k->dfmt, k->samples, r); return VK_NULL_HANDLE; }
     return rp;
 }
 static VkRenderPass rp_get(const rp_key *k) {
     uint32_t h = hash_bytes(k, sizeof *k) % RPH;
-    for (rp_ent *e = g_rp[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) return e->rp;
-    VkRenderPass rp = rp_make(k); if (!rp) return VK_NULL_HANDLE;
-    rp_ent *e = calloc(1, sizeof *e); if (!e) return rp;
-    e->k = *k; e->rp = rp; e->next = g_rp[h]; g_rp[h] = e;
+    pthread_mutex_lock(&g_rpmu);
+    for (rp_ent *e = g_rp[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) { VkRenderPass rp = e->rp; pthread_mutex_unlock(&g_rpmu); return rp; }
+    VkRenderPass rp = rp_make(k);
+    rp_ent *e = rp ? calloc(1, sizeof *e) : NULL;
+    if (e) { e->k = *k; e->rp = rp; e->next = g_rp[h]; g_rp[h] = e; }
+    pthread_mutex_unlock(&g_rpmu);
     return rp;
 }
 static void key_shape(rp_key *k, const uint32_t *cfmt, uint32_t ncolor, uint32_t dfmt, uint32_t samples) {
@@ -91,7 +96,8 @@ static fb_ent *g_fb[FBH];
 static uint64_t g_nfb;
 static VkFramebuffer fb_get(const fb_key *k) {
     uint32_t h = hash_bytes(k, sizeof *k) % FBH;
-    for (fb_ent *e = g_fb[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) return e->fb;
+    pthread_mutex_lock(&g_rpmu);
+    for (fb_ent *e = g_fb[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) { VkFramebuffer fb = e->fb; pthread_mutex_unlock(&g_rpmu); return fb; }
     VkFramebufferAttachmentImageInfo ai[9]; VkFormat vf[9][2];
     for (uint32_t i = 0; i < k->na; i++) {
         const fb_att *a = &k->a[i]; vf[i][0] = (VkFormat)a->fmt; vf[i][1] = (VkFormat)a->vf1;
@@ -103,15 +109,18 @@ static VkFramebuffer fb_get(const fb_key *k) {
         .width = k->w, .height = k->h, .layers = k->layers };
     VkFramebuffer fb = VK_NULL_HANDLE;
     VkResult r = nrv.vkCreateFramebuffer(N.dev, &ci, NULL, &fb);
-    if (r) { NLOG("[RED] framebuffer %ux%u x%u (%u attachments) not made (%d)", k->w, k->h, k->layers, k->na, r); return VK_NULL_HANDLE; }
-    fb_ent *e = calloc(1, sizeof *e); if (!e) return fb;
-    e->k = *k; e->fb = fb; e->next = g_fb[h]; g_fb[h] = e;
-    if (++g_nfb % 500 == 0) NLOG("[nr] %llu framebuffers made", (unsigned long long)g_nfb);
+    if (r) { pthread_mutex_unlock(&g_rpmu); NRED_ONCE(142, "framebuffer %ux%u x%u (%u attachments) not made (%d)", k->w, k->h, k->layers, k->na, r); return VK_NULL_HANDLE; }
+    fb_ent *e = calloc(1, sizeof *e);
+    if (e) { e->k = *k; e->fb = fb; e->next = g_fb[h]; g_fb[h] = e; }
+    uint64_t n = ++g_nfb;
+    pthread_mutex_unlock(&g_rpmu);
+    if (n % 500 == 0) NLOG("[nr] %llu framebuffers made", (unsigned long long)n);
     return fb;
 }
 static void att_desc(fb_att *a, const nr_img *x, uint32_t fmt, uint32_t w, uint32_t h, uint32_t layers) {
     memset(a, 0, sizeof *a);
-    a->flags = x->cflags; a->usage = x->usage; a->w = w; a->h = h; a->layers = layers; a->fmt = fmt;
+    a->flags = x->cflags; a->w = w; a->h = h; a->layers = layers; a->fmt = fmt;
+    a->usage = nr_view_usage(x, (VkFormat)fmt);   // (a reinterpreting view has fewer usages: they must match, nr_tex.c)
     // the image's view formats as it was made (nr_tex.c): its format and twin when listed (fixed 2), else the view's format alone
     if (x->fixed == 2) { a->fmt = x->fmt; a->vf1 = x->twin; a->nvf = 2; }
     else a->nvf = 1;   // (no list: the view's own format, which must be among the framebuffer's, VUID-VkFramebufferCreateInfo-flags-03205)

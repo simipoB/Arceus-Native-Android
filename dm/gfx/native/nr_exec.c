@@ -116,6 +116,8 @@ static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img *
     uint32_t lvl = has_v && v->set_levels ? v->base_level : 0, lay = has_v && v->set_layers ? v->min_layer : 0, nl = has_v && v->set_layers && v->nlayers ? v->nlayers : 1;
     if (x->is3d) { lay = 0; nl = 1; }   // (a 3D target: its first slice; layered 3D rendering is not done yet)
     VkFormat f = nr_vkfmt(has_v && v->set_format ? v->format : t->d.format, NULL); if (!f || (x->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) f = x->fmt;
+    { static int ri = -1; if (ri < 0) ri = getenv("DM_NR_TEST_REINTERP") != NULL;   // (a test, off: colour targets drawn through their sRGB / linear twin view, so reinterpreting views reach the passes; the picture changes)
+      if (ri && x->aspect == VK_IMAGE_ASPECT_COLOR_BIT && x->twin != x->fmt && f == x->fmt) f = x->twin; }
     *w = x->w >> lvl; *h = x->h >> lvl; if (!*w) *w = 1; if (!*h) *h = 1; *layers = nl; *fmt = (uint32_t)f;
     return nr_view_get(x, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
 }
@@ -160,9 +162,10 @@ static int pass_begin(void) {
     VkRenderingInfo ri ={ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { P.w, P.h } }, .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca,
                            .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     nr_pass_ts_begin(CB(), P.w, P.h, P.cfmt[0], P.dfmt); P.draws0 = g_draws;
-    { nr_img *ax[9]; memcpy(ax, P.sx, sizeof ax); ax[8] = P.dx;
-      P.rp = nr_rp_on() && nr_rp_begin(CB(), &ri, P.cfmt, P.dfmt, P.samples, ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_INLINE); }
-    if (!P.rp) nrv.vkCmdBeginRendering(CB(), &ri);
+    P.rp = nr_rp_on();
+    if (P.rp) { nr_img *ax[9]; memcpy(ax, P.sx, sizeof ax); ax[8] = P.dx;   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
+        if (!nr_rp_begin(CB(), &ri, P.cfmt, P.dfmt, P.samples, ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(140, "a render pass could not begin: its draws left out"); nr_pass_ts_end(CB(), 0); return 0; } }
+    else nrv.vkCmdBeginRendering(CB(), &ri);
     if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
     P.open = 1;
     return 1;
@@ -339,7 +342,8 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1 };
     nr_img *nx[9] = { 0 }; uint32_t nz[9] = { 0 }; uint32_t ncf[8] = { 0 };
-    int tfrp = nr_rp_on() && nr_rp_begin(cb, &ri, ncf, 0, k.samples ? k.samples : 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE);   // (nr_rp.c: no attachments)
+    int tfrp = nr_rp_on();   // (nr_rp.c: no attachments)
+    if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, k.samples ? k.samples : 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(141, "a capture's render pass could not begin: left out"); return; }
     if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = nr_desc_alloc(pr->dsl);
