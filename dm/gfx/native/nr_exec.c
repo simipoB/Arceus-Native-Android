@@ -347,7 +347,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
     VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
     nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
-    nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    // (no stencil values: the capture pipeline has no stencil target, and setting them there is invalid, VUID 08608)
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0;
         if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
@@ -421,9 +421,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     int bias_on = S.poly.offset_en & (k.poly == 1 ? 2 : k.poly == 2 ? 1 : 4);
     nrv.vkCmdSetDepthBias(cb, bias_on ? S.po.units : 0, bias_on ? S.po.clamp : 0, bias_on ? S.po.factor : 0);
     nrv.vkCmdSetBlendConstants(cb, S.blend_color);
-    nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_vmask[1]);
-    nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_wmask[1]);
-    nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S.st_ref[1]);
+    if (nr_fmt_stencil((VkFormat)k.dfmt)) {   // (only with a stencil target: without one the pipeline's stencil state is ignored, and setting it is invalid, VUID 08608)
+        nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_vmask[1]);
+        nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_wmask[1]);
+        nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S.st_ref[1]); }
     // vertex buffers
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
