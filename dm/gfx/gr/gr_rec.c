@@ -1,0 +1,167 @@
+// The game renderer, stage 2 (DM_GR=2): the game's nn::gfx command functions recording into gr's own lists (gr_cl.h) instead of calling NVN. Each function takes
+//   the game's arguments as nn::gfx passes them (galar-re/ghidra-out/gfl-gfx-api.md, every NVN call site checked against the instructions) and records what the NVN
+//   backend would have done, with nn::gfx's enums turned into NVN's by the game's own helpers. Nothing here calls NVN.
+#include "gr_api.h"
+#include "gr_cl.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+
+// ---------- Lists ----------
+enum { CHUNK = 64 << 10 };
+static _Atomic uint64_t g_serial;
+#define OBJ_LIST(o) (*(gr_list **)((uint8_t *)(o) + 0xd8))
+#define OBJ_HANDLE(o) (*(uint64_t *)((uint8_t *)(o) + 0xc0))
+gr_list *gr_list_of(const void *o) { return (gr_list *)(uintptr_t)OBJ_HANDLE(o); }
+
+static uint8_t *chunk_new(void) { uint8_t *c = malloc(CHUNK); if (!c) abort(); return c; }
+// space for one record of size bytes (header included, rounded to 8); a new chunk when the current one is full (GRC_NEXT links them; chunks are kept for reuse)
+static void *put(gr_list *l, uint16_t op, uint32_t size) {
+    size = (size + 7) & ~7u;
+    if (l->cur + size + 16 > l->end) {
+        uint8_t *nx = *(uint8_t **)(l->end - 8);   // (a chunk's last 8 bytes: the next chunk kept from an earlier recording, or NULL)
+        if (!nx) { nx = chunk_new(); *(uint8_t **)(nx + CHUNK - 8) = NULL; *(uint8_t **)(l->end - 8) = nx; }
+        grc_hdr *h = (grc_hdr *)l->cur; h->op = GRC_NEXT; h->size = 16; memcpy(l->cur + 8, &nx, 8);
+        l->cur = nx; l->end = nx + CHUNK - 8;
+    }
+    grc_hdr *h = (grc_hdr *)l->cur; h->op = op; h->size = (uint16_t)size; l->cur += size; l->bytes += size; l->ncmd++;
+    return h + 1;
+}
+#define PUT(l, OP, T) ((T *)put((l), (OP), sizeof(grc_hdr) + sizeof(T)))
+static gr_list *rec(void *o) { gr_list *l = OBJ_LIST(o); return l && l->recording ? l : NULL; }
+
+// main+0x189cbf0: begin recording (the object's list is reused: its chunks stay; a new serial)
+void grl_begin(uint8_t *o) {
+    gr_list *l = OBJ_LIST(o);
+    if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; OBJ_LIST(o) = l; }
+    l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1;
+    l->serial = atomic_fetch_add(&g_serial, 1) + 1;
+    OBJ_HANDLE(o) = 0; o[0] = 2;
+}
+// main+0x189cc50: end recording; the handle word holds the list
+void grl_end(uint8_t *o) {
+    gr_list *l = OBJ_LIST(o); if (!l) return;
+    grc_hdr *h = (grc_hdr *)l->cur; h->op = GRC_END; h->size = 8;
+    l->recording = 0; OBJ_HANDLE(o) = (uint64_t)(uintptr_t)l; o[0] = 1;
+}
+// main+0x189cb20: finalize (the list and its chunks go)
+void grl_finalize(uint8_t *o, void *device) {
+    (void)device; gr_list *l = OBJ_LIST(o);
+    if (l) { uint8_t *c = l->first; while (c) { uint8_t *nx = *(uint8_t **)(c + CHUNK - 8); free(c); c = nx; } free(l); OBJ_LIST(o) = NULL; }
+    OBJ_HANDLE(o) = 0; o[0] = 0;
+}
+// main+0x189cb80 / +0x189cba0: the game's command / control memory: not needed (lists are host memory)
+void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c) { (void)o; (void)a; (void)b; (void)c; }
+// main+0x189df70: call another object's last recording
+void grl_call(void *o, const void *other) {
+    gr_list *l = rec(o); if (!l) return;
+    PUT(l, GRC_CALL, grc_call)->list = gr_list_of(other);
+}
+// main+0x18a2c20: queue ExecuteCommand (queue, command buffer object, fence): the frame's list runs; the fence follows the submission (gr_exec)
+void grl_execute(void *queue, const void *o, void *fence) {
+    (void)queue; (void)fence;
+    const gr_list *l = gr_list_of(o); if (l) gr_exec_submit(l);
+}
+
+// ---------- the game's enum translations (main+0x18a2330.. in its nn::gfx block) ----------
+#define PRIM(p)      GR_FN(0x18a2330, uint32_t (*)(uint32_t))(p)
+#define IDXTYPE(t)   GR_FN(0x18a2390, uint32_t (*)(uint32_t))(t)
+#define STAGE(s)     GR_FN(0x18a2340, uint32_t (*)(uint32_t))(s)
+#define STAGEBITS(s) GR_FN(0x18a2350, uint32_t (*)(uint32_t))(s)
+typedef struct { uint64_t addr, size; } gaddr;   // nn::gfx GpuAddress {value, reserved}; the game's address helper (+0x18a23b0) is a bare return of the value
+
+// ---------- Draws ----------
+void grl_draw(void *o, uint32_t prim, int32_t count, int32_t first) {                                            // +0x189ccb0
+    gr_list *l = rec(o); if (!l) return; grc_draw *d = PUT(l, GRC_DRAW, grc_draw);
+    d->prim = (int32_t)PRIM(prim); d->count = count; d->first = first; d->instances = 1; d->base_instance = 0; l->ndraw++;
+}
+void grl_draw_instanced(void *o, uint32_t prim, int32_t count, int32_t first, int32_t instances, int32_t base_instance) {   // +0x189cd00
+    gr_list *l = rec(o); if (!l) return; grc_draw *d = PUT(l, GRC_DRAW, grc_draw);
+    d->prim = (int32_t)PRIM(prim); d->count = count; d->first = first; d->instances = instances; d->base_instance = base_instance; l->ndraw++;
+}
+void grl_draw_indexed(void *o, uint32_t prim, uint32_t itype, const gaddr *ib, int32_t count, int32_t base_vertex) {     // +0x189cd70
+    gr_list *l = rec(o); if (!l) return; grc_draw_indexed *d = PUT(l, GRC_DRAW_INDEXED, grc_draw_indexed);
+    d->prim = (int32_t)PRIM(prim); d->itype = (int32_t)IDXTYPE(itype); d->ib = ib->addr; d->count = count; d->base_vertex = base_vertex; d->instances = 1; d->base_instance = 0; l->ndraw++;
+}
+void grl_draw_indexed_instanced(void *o, uint32_t prim, uint32_t itype, const gaddr *ib, int32_t count, int32_t base_vertex, int32_t instances, int32_t base_instance) {   // +0x189cdf0
+    gr_list *l = rec(o); if (!l) return; grc_draw_indexed *d = PUT(l, GRC_DRAW_INDEXED, grc_draw_indexed);
+    d->prim = (int32_t)PRIM(prim); d->itype = (int32_t)IDXTYPE(itype); d->ib = ib->addr; d->count = count; d->base_vertex = base_vertex; d->instances = instances; d->base_instance = base_instance; l->ndraw++;
+}
+void grl_dispatch(void *o, int32_t x, int32_t y, int32_t z) {                                                     // +0x189cc90
+    gr_list *l = rec(o); if (!l) return; grc_dispatch *d = PUT(l, GRC_DISPATCH, grc_dispatch); d->x = x; d->y = y; d->z = z;
+}
+
+// ---------- State (objects by pointer: their NVN structs are read at execution; layouts in gr_exec.c) ----------
+#define OBJREC(name, OP) void name(void *o, const void *obj) { gr_list *l = rec(o); if (l) PUT(l, OP, grc_obj)->obj = obj; }
+OBJREC(grl_set_rasterizer, GRC_RASTER)             // +0x189ce90
+OBJREC(grl_set_blend, GRC_BLEND)                   // +0x189cf90
+OBJREC(grl_set_depth_stencil, GRC_DEPTH_STENCIL)   // +0x189d040
+OBJREC(grl_set_vertex_state, GRC_VERTEX_STATE)     // +0x189d120
+OBJREC(grl_set_viewport_scissor, GRC_VIEWPORT_SCISSOR)   // +0x189d2e0
+// +0x189d180: shader (NULL unbinds the stages); the NVN program is the shader object's +8, its stages its own (+4) unless +1 bit0 says take the caller's
+void grl_set_shader(void *o, const uint8_t *sh, uint32_t stagebits) {
+    gr_list *l = rec(o); if (!l) return; grc_shader *s = PUT(l, GRC_SHADER, grc_shader);
+    if (!sh) { s->shader = NULL; s->stages = (int32_t)STAGEBITS(stagebits); return; }
+    s->shader = *(void *const *)(sh + 8); s->stages = (sh[1] & 1) ? (int32_t)STAGEBITS(stagebits) : *(const int32_t *)(sh + 4);
+}
+// +0x189d1e0: render targets (colour views' +8 = NVNtexture*, +0x10 = NVNtextureView*; kept as the view objects)
+void grl_set_render_targets(void *o, int32_t n, void *const *color, const void *depth) {
+    gr_list *l = rec(o); if (!l) return; grc_rt *r = PUT(l, GRC_RT, grc_rt);
+    memset(r, 0, sizeof *r); r->n = n < 8 ? n : 8; for (int i = 0; i < r->n; i++) r->color[i] = color ? color[i] : NULL; r->depth = depth;
+}
+// +0x189e060: viewports (nn::gfx ViewportStateInfo: x, y, w, h, min depth, max depth, 0x18 bytes each)
+void grl_set_viewports(void *o, int32_t first, int32_t n, const float *v) {
+    gr_list *l = rec(o); if (!l) return; grc_viewports *p = PUT(l, GRC_VIEWPORTS, grc_viewports);
+    p->first = first; p->n = n < 16 ? n : 16; for (int i = 0; i < p->n; i++) memcpy(p->v[i], v + 6 * i, 24);
+}
+// +0x189e130: scissors (ScissorStateInfo: int x, y, w, h at +0, 0x20 bytes each)
+void grl_set_scissors(void *o, int32_t first, int32_t n, const uint8_t *s) {
+    gr_list *l = rec(o); if (!l) return; grc_scissors *p = PUT(l, GRC_SCISSORS, grc_scissors);
+    p->first = first; p->n = n < 16 ? n : 16; for (int i = 0; i < p->n; i++) memcpy(p->r[i], s + 0x20 * i, 16);
+}
+
+// ---------- Resources ----------
+void grl_set_vertex_buffer(void *o, int32_t slot, const gaddr *a, uint64_t stride, uint64_t size) {               // +0x189d290
+    (void)stride; gr_list *l = rec(o); if (!l) return; grc_vbuf *v = PUT(l, GRC_VERTEX_BUFFER, grc_vbuf); v->slot = slot; v->addr = a->addr; v->size = size;
+}
+void grl_set_constant_buffer(void *o, int32_t slot, uint32_t stage, const gaddr *a, uint64_t size) {              // +0x189e310
+    gr_list *l = rec(o); if (!l) return; grc_buf *b = PUT(l, GRC_CONSTANT_BUFFER, grc_buf); b->slot = slot; b->stage = (int32_t)STAGE(stage); b->addr = a->addr; b->size = size;
+}
+void grl_set_constant_buffer_desc(void *o, int32_t slot, uint32_t stage, const gaddr *const *d) {                 // +0x189e1b0 (a descriptor slot: {address, size})
+    gr_list *l = rec(o); if (!l) return; grc_buf *b = PUT(l, GRC_CONSTANT_BUFFER, grc_buf); b->slot = slot; b->stage = (int32_t)STAGE(stage); b->addr = (*d)->addr; b->size = (*d)->size;
+}
+void grl_set_storage_buffer(void *o, int32_t slot, uint32_t stage, const gaddr *a, uint64_t size) {               // +0x189e380
+    gr_list *l = rec(o); if (!l) return; grc_buf *b = PUT(l, GRC_STORAGE_BUFFER, grc_buf); b->slot = slot; b->stage = (int32_t)STAGE(stage); b->addr = a->addr; b->size = size;
+}
+void grl_set_texture(void *o, int32_t slot, uint32_t stage, const uint32_t *tex, const uint32_t *samp) {          // +0x189e210 (descriptor-pool slot indices)
+    gr_list *l = rec(o); if (!l) return; grc_tex *t = PUT(l, GRC_TEXTURE, grc_tex); t->slot = slot; t->stage = (int32_t)STAGE(stage);
+    t->handle = (uint64_t)*tex | (uint64_t)*samp << 20;
+}
+void grl_set_texel_fetch(void *o, int32_t slot, uint32_t stage, const uint32_t *tex) {                            // +0x189e290
+    gr_list *l = rec(o); if (!l) return; grc_tex *t = PUT(l, GRC_TEXTURE, grc_tex); t->slot = slot; t->stage = (int32_t)STAGE(stage); t->handle = *tex;
+}
+void grl_set_pool(void *o, const void *pool) { gr_list *l = rec(o); if (l) PUT(l, GRC_POOL, grc_pool)->pool = pool; }   // +0x189dfb0
+
+// ---------- Clears, copies, sync ----------
+void grl_clear_color(void *o, const void *view, const float *rgba, const int32_t *range) {                        // +0x189dba0
+    gr_list *l = rec(o); if (!l) return; grc_clear_color *c = PUT(l, GRC_CLEAR_COLOR, grc_clear_color);
+    c->view = view; memcpy(c->rgba, rgba, 16); c->base_layer = range ? range[0] : 0; c->layers = range ? range[1] : -1;
+}
+// +0x189ddb0: (cb, view, depth in s0, stencil, mode 1 depth / 2 stencil / 3 both, range unused). The NVN backend also leaves a full scissor and depth-only targets
+//   bound: gr_exec does the same
+void grl_clear_depth_stencil(void *o, const void *view, float depth, int32_t stencil, int32_t mode) {
+    gr_list *l = rec(o); if (!l) return; grc_clear_ds *c = PUT(l, GRC_CLEAR_DS, grc_clear_ds); c->view = view; c->depth = depth; c->stencil = stencil; c->mode = mode;
+}
+void grl_copy_buffer(void *o, const uint8_t *dst, int64_t doff, const uint8_t *src, int64_t soff, uint64_t size) {   // +0x189d3f0 (buffer objects: +8 the NVNbuffer)
+    gr_list *l = rec(o); if (!l) return; grc_copy_buffer *c = PUT(l, GRC_COPY_BUFFER, grc_copy_buffer);
+    uint64_t (*addr)(void *) = GR_NVN(0x2614668, uint64_t (*)(void *));   // (nvnBufferGetAddress: a host query, not a command)
+    c->dst = addr(*(void *const *)(dst + 8)) + (uint64_t)doff; c->src = addr(*(void *const *)(src + 8)) + (uint64_t)soff; c->size = size;
+}
+void grl_flush_memory(void *o, uint32_t bits) { gr_list *l = rec(o); if (l) PUT(l, GRC_FLUSH, grc_bits)->bits = bits; }            // +0x189def0
+void grl_invalidate_memory(void *o, uint32_t bits) { gr_list *l = rec(o); if (l) PUT(l, GRC_INVALIDATE, grc_bits)->bits = bits; }  // +0x189df20
+void grl_write_timestamp(void *o, const gaddr *a) { gr_list *l = rec(o); if (l) PUT(l, GRC_TIMESTAMP, grc_timestamp)->addr = a->addr; }   // +0x189e000
+void grl_set_line_width(void *o, float w) { gr_list *l = rec(o); if (l) PUT(l, GRC_LINE_WIDTH, grc_line_width)->w = w; }           // +0x189e040
+void grl_resolve(void *o, const uint8_t *dst, int32_t a2, const void *a3, const uint8_t *src_view) {                 // +0x189ded0 (array index / region unused, as the NVN backend)
+    (void)a2; (void)a3; gr_list *l = rec(o); if (!l) return; grc_copy *c = PUT(l, GRC_RESOLVE, grc_copy);
+    c->dst = *(void *const *)(dst + 8); c->src = *(void *const *)(src_view + 8); c->flags = 0;
+}

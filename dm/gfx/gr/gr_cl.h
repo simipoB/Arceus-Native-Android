@@ -1,0 +1,65 @@
+// The game renderer, stage 2 (DM_GR=2): nn::gfx command lists of our own. The game's nn::gfx command functions (hooked) record typed commands here instead of
+//   calling NVN; gr_exec turns a submitted list into Vulkan (on the native renderer's device, images, pipelines and shaders). A list nested with CallCommandBuffer
+//   (the model renderer's static mesh lists, recorded once at area load and called ~840 times a frame) becomes a Vulkan secondary command buffer, kept per
+//   (list, recording serial, target formats) and reused while the list is unchanged.
+//
+// State objects (blend / rasterizer / depth-stencil / vertex state, shaders, views) are kept by pointer: nn::gfx objects stay alive while a list that uses them can
+//   run, and their NVN state structs are the host's own layout (dm/gfx/nvn/nvn_obj.h: hle_nvn filled them).
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+enum {
+    GRC_END,
+    GRC_CALL,            // a nested list (another command buffer object's last recording)
+    GRC_RT,              // render targets: n colour views + depth view (nn::gfx ColorTargetViewImpl / DepthStencilViewImpl pointers)
+    GRC_VIEWPORT_SCISSOR,// a ViewportScissorStateImpl
+    GRC_VIEWPORTS, GRC_SCISSORS,
+    GRC_RASTER, GRC_BLEND, GRC_DEPTH_STENCIL, GRC_VERTEX_STATE, GRC_SHADER,
+    GRC_VERTEX_BUFFER, GRC_CONSTANT_BUFFER, GRC_STORAGE_BUFFER, GRC_TEXTURE, GRC_IMAGE, GRC_POOL,
+    GRC_DRAW, GRC_DRAW_INDEXED, GRC_DRAW_INDEXED_INDIRECT, GRC_DISPATCH,
+    GRC_CLEAR_COLOR, GRC_CLEAR_DS, GRC_COPY_BUFFER, GRC_COPY_IMAGE, GRC_BUFFER_TO_IMAGE, GRC_IMAGE_TO_BUFFER, GRC_BLIT, GRC_RESOLVE,
+    GRC_FLUSH, GRC_INVALIDATE, GRC_TIMESTAMP, GRC_LINE_WIDTH,
+    GRC_NEXT,            // the list goes on in another chunk (payload: its address)
+    GRC_COUNT_
+};
+
+typedef struct { uint16_t op, size; } grc_hdr;   // size: bytes including the header, a multiple of 8
+
+// One recorded list: chunks of host memory, filled while the game records; frozen at end. The command buffer object's handle word (+0xc0) points at it
+typedef struct gr_list {
+    uint64_t serial;          // a new value at every recording: a cached secondary is valid while the serial it was made from is the list's
+    uint8_t *first, *cur, *end;   // the first chunk; the one being written; its end
+    uint32_t bytes, ncmd, ndraw;
+    uint8_t recording;
+} gr_list;
+
+// Payloads (immediately after the header)
+typedef struct { const struct gr_list *list; } grc_call;
+typedef struct { int32_t n; const void *color[8]; const void *depth; } grc_rt;
+typedef struct { const void *obj; } grc_obj;                                   // a state object / shader / viewport-scissor state, by pointer
+typedef struct { int32_t first, n; float v[16][6]; } grc_viewports;            // x, y, w, h, min depth, max depth
+typedef struct { int32_t first, n; int32_t r[16][4]; } grc_scissors;
+typedef struct { const void *shader; int32_t stages; } grc_shader;
+typedef struct { int32_t slot, pad; uint64_t addr, size; } grc_vbuf;
+typedef struct { int32_t slot, stage; uint64_t addr, size; } grc_buf;          // constant / storage buffer
+typedef struct { int32_t slot, stage; uint64_t handle; } grc_tex;             // texture handle as the host's NVN gives it: texture index | sampler index << 20 (texel fetch / image: sampler 0)
+typedef struct { const void *pool; } grc_pool;
+typedef struct { int32_t prim, count, first, instances, base_instance; } grc_draw;
+typedef struct { int32_t prim, itype, count, base_vertex, instances, base_instance; uint64_t ib; } grc_draw_indexed;
+typedef struct { int32_t prim, itype; uint64_t ib, args; } grc_draw_indirect;
+typedef struct { int32_t x, y, z; } grc_dispatch;
+typedef struct { const void *view; float rgba[4]; int32_t base_layer, layers; } grc_clear_color;
+typedef struct { const void *view; float depth; int32_t stencil, mode; } grc_clear_ds;
+typedef struct { uint32_t bits; } grc_bits;                                    // flush / invalidate: nn::gfx GPU access flags
+typedef struct { uint64_t addr; } grc_timestamp;
+typedef struct { float w; } grc_line_width;
+// copies keep the game's region structs whole (their layouts: galar-re/ghidra-out/gfl-gfx-api.md); gr_exec reads them
+typedef struct { const void *dst, *src; uint8_t region[64]; uint32_t flags; } grc_copy;
+typedef struct { uint64_t dst, src, size; } grc_copy_buffer;
+
+// Stages and enums in the records are NVN's (the game's own translation helpers turn nn::gfx's into them at record time), as the native renderer takes them.
+// A command buffer object keeps its gr_list at +0xd8 (nn::gfx's memory-callback word: zeroed when the object is initialized, used only by NVN's memory callback,
+//   which never runs once recording is ours); its handle word +0xc0 holds the list while recorded (0 while recording), as NVN's handle did
+gr_list *gr_list_of(const void *cmd_obj);
+void gr_exec_submit(const gr_list *l);             // gr_exec.c: run a frame's list (queue ExecuteCommand)
