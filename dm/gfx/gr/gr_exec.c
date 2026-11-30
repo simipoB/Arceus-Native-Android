@@ -396,6 +396,7 @@ static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER;
 static void submit_locked(const gr_list *l, const uint8_t *nvn);
 void gr_exec_submit(const gr_list *l) {
     if (!gr_vk_frame_begin || !gr_vk_draw) { static int once; if (!once++) LOG("[RED] DM_GR=2: no Vulkan side yet (gr_vk.c / nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw); return; }
+    { static int nx = -1; if (nx < 0) nx = getenv("DM_GR_NOEXEC") != NULL; if (nx) return; }   // (diagnosis: recorded through gr, never run: does a problem come from the recording or the execution?)
     pthread_mutex_lock(&g_submit_mu);
     { static int tids[8], nt; int me = (int)gettid(), seen = 0; for (int i = 0; i < nt; i++) seen |= tids[i] == me;   // (each thread that submits, once: is the frame's work submitted from more than one?)
       if (!seen && nt < 8) { tids[nt++] = me; LOG("[gr] submissions from thread %d (%d so far)", me, nt); } }

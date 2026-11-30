@@ -5,6 +5,7 @@
 #include "gr_cl.h"
 #include "../nvn/nvn_obj.h"
 #include "../../host/dm.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -130,6 +131,9 @@ void grl_execute(void *queue, const void *o, uint8_t *fence) {
     { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOG") != NULL; static _Atomic int n;   // (DM_GR_LOG: every submission's thread, list and fence, the first 400)
       if (lg && atomic_fetch_add(&n, 1) < 400) LOG("[gr] submit tid %d queue %p object %p list %p (%u commands, %u draws, recording %d) fence %p", (int)gettid(), queue, o, (const void *)l,
           l ? l->ncmd : 0, l ? l->ndraw : 0, l ? l->recording : -1, (void *)fence); }
+    { static int mp = -1; if (mp < 0) mp = getenv("DM_GR_MAPS") != NULL; static _Atomic int n;   // (DM_GR_MAPS: the process's mapping count every 600 submissions)
+      if (mp && atomic_fetch_add(&n, 1) % 600 == 0) { FILE *f = fopen("/proc/self/maps", "r"); int c = 0, ch; if (f) { while ((ch = getc_unlocked(f)) != EOF) c += ch == '\n'; fclose(f); }
+          LOG("[gr] mappings %d", c); } }
     if (l) gr_exec_submit(l);
     else { const uint8_t *h = gr_nvn_handle_of(o); if (h) gr_exec_submit_nvn(h); }
     // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
