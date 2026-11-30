@@ -14,6 +14,8 @@
 #include "../../host/dm.h"
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
 
 // ---------- State ----------
 static gr_draw_state S;
@@ -388,8 +390,19 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
     }
 }
 
+// Submissions come from more than one game thread (the renderer's, and others: a load submits from its own), and the executor's state, passes, cache and the
+//   native renderer's submission are one each: one submission at a time, as hle_nvn.c's sub_run (g_sub_mu)
+static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER;
+static void submit_locked(const gr_list *l);
 void gr_exec_submit(const gr_list *l) {
     if (!gr_vk_frame_begin || !gr_vk_draw) { static int once; if (!once++) LOG("[RED] DM_GR=2: no Vulkan side yet (gr_vk.c / nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw); return; }
+    pthread_mutex_lock(&g_submit_mu);
+    { static int tids[8], nt; int me = (int)gettid(), seen = 0; for (int i = 0; i < nt; i++) seen |= tids[i] == me;   // (each thread that submits, once: is the frame's work submitted from more than one?)
+      if (!seen && nt < 8) { tids[nt++] = me; LOG("[gr] submissions from thread %d (%d so far)", me, nt); } }
+    submit_locked(l);
+    pthread_mutex_unlock(&g_submit_mu);
+}
+static void submit_locked(const gr_list *l) {
     static int init; if (!init++) state_reset();
     gr_vk_frame_begin();
     // a descriptor ID now holds something else (hle_nvn.c reg_note): every kept secondary may sample the old one, so all go
