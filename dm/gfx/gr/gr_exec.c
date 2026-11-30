@@ -217,6 +217,10 @@ static void split_check(void) {
     if (g_splits == 1 || !(g_splits & 63)) LOG("[gr] a submission sent in parts (%llu parts so far): too many secondaries in one", (unsigned long long)g_splits);
 }
 static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
+    if (S.rast_discard) {   // a transform feedback capture: on the primary, in an empty pass of its own (the open pass ends); without capturing, nothing to do
+        if (!S.tf_on) return;
+        if (into) { static int once; if (!once++) LOG("[RED] DM_GR=2: a transform feedback capture inside a kept secondary: left out"); return; }
+        pass_end(); if (gr_vk_tf_draw) gr_vk_tf_draw(&S, &B, dw); g_draws++; return; }
     if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
@@ -365,6 +369,9 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_DEPTH_CLAMP: S.depth_clamp = ((const p_depth_clamp *)a)->on; break;
     case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)a)->on; break;
+    case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) S.tf[b->index] = *b; break; }
+    case OP_TF_STATE: { const p_tf_state *b = a;   // begin writes from each buffer's start; pause / resume keep the positions (as nr_exec.c: the game's control buffer is not used)
+        if (b->what == 0) { S.tf_on = 1; memset(S.tf_off, 0, sizeof S.tf_off); } else S.tf_on = b->what == 3; break; }
     case OP_SET_TEX_POOL: B.tex_pool = ((const p_set_pool *)a)->pool; break;
     case OP_SET_SAMP_POOL: B.samp_pool = ((const p_set_pool *)a)->pool; break;
     case OP_COPY_STRIDE: { const p_copy_stride *c = a; if (c->image) g_img_stride = *c; else g_row_stride = *c; break; }
@@ -381,7 +388,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
     case OP_COPY_T2T: if (!state_only && !into) { outside(); gr_vk_copy_t2t(a); } break;
     case OP_CLEAR_TEX: if (!state_only && !into) { outside(); gr_vk_clear_tex(a); } break;
-    default: if (!state_only && !into) { if (h->op != OP_TF_BIND && h->op != OP_TF_STATE) outside(); gr_vk_nvn_op(h, a); } break;   // (CPU-visible effects, transform feedback)
+    default: if (!state_only && !into) { outside(); gr_vk_nvn_op(h, a); } break;   // (CPU-visible effects)
     }
 }
 static void walk_nvn(const uint8_t *p, int depth, gr_vk_cb *into, int state_only) {

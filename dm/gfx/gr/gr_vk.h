@@ -14,6 +14,7 @@ typedef struct {
     float blend_color[4]; p_poly_offset po; int32_t depth_clamp, rast_discard;
     float vp[16][4], dr[16][2]; int32_t nvp; int32_t sc[16][4]; int32_t nsc;
     float line_width;
+    p_tf_bind tf[4]; uint64_t tf_off[4]; int32_t tf_on;   // transform feedback: the capture buffers, how far each is written, capturing (OP_TF_BIND / OP_TF_STATE)
 } gr_draw_state;
 
 // The resources bound per stage (0-4 graphics, 5 compute), as the shaders read them
@@ -42,6 +43,7 @@ __attribute__((weak)) void gr_vk_secondary_free(gr_vk_cb *cb);        // the nat
 // Work inside a secondary
 __attribute__((weak)) int  gr_vk_draw(gr_vk_cb *cb, const gr_draw_state *st, const gr_bindings *b, const p_draw *dw, const p_draw_idx *di);
 // Work outside passes (the open pass, if any, is ended first by gr_exec)
+__attribute__((weak)) void gr_vk_tf_draw(gr_draw_state *st, const gr_bindings *b, const p_draw *dw);   // a capture (rasterizer discard while capturing): moves st->tf_off on
 __attribute__((weak)) void gr_vk_dispatch(const gr_draw_state *st, const gr_bindings *b, const p_dispatch *d);
 __attribute__((weak)) void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t size);
 __attribute__((weak)) void gr_vk_copy_t2t(const p_copy_t2t *c);

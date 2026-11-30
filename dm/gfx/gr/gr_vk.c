@@ -387,7 +387,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     if (mdi) { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); c->volatile_ = 1; if ((uint32_t)mdi_i >= n) return 0; }
-    if (S->rast_discard) { NRED_ONCE(202, "DM_GR=2: a draw with rasterizer discard (transform feedback is not in the game renderer yet): left out"); return 0; }
+    if (S->rast_discard) return 0;   // (a capture goes through gr_vk_tf_draw, outside the pass: gr_exec.c draw_in; discard without capturing changes nothing)
     if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) return 0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
     nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); return 0; }
@@ -522,6 +522,62 @@ void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispat
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     nr_barrier_all(cb);
     (void)g_prim_owner;
+}
+// ---------- Transform feedback (nr_exec.c's tf_draw on gr's state): a draw with rasterizer discard while capturing (Legends: Arceus skins its characters so). The vertex
+// shader's capture variant stores its outputs into the bound buffers, in an empty pass of its own on the primary; each buffer's write position moves on ----------
+void gr_vk_tf_draw(gr_draw_state *S, const gr_bindings *B, const p_draw *dw) {
+    if (!PRI()) return;
+    if (!dw || dw->ind || dw->mdi_cnt || dw->instances > 1 || dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLE_FAN || dw->prim == NVN_DRAW_PRIMITIVE_QUADS) {
+        NRED_ONCE(210, "DM_GR=2: a transform feedback draw that is indexed, indirect, instanced or a fan / quad list: not captured"); return; }
+    if (dw->count <= 0) return;
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
+    nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0] || !pr->tf) { NRED_ONCE(211, "DM_GR=2: transform feedback with a vertex shader that has no capture variant: not captured"); return; }
+    nr_shader *vs = pr->sh[0];
+    VkBuffer tb[4] = {0}; VkDeviceSize to[4] = {0}, tr[4] = {0}; uint32_t pc[5] = { (uint32_t)dw->first, 0, 0, 0, 0 };
+    VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment ? N.props.limits.minStorageBufferOffsetAlignment : 256;
+    for (int b = 0; b < 4; b++) { if (!vs->tf_stride[b]) continue;
+        uint64_t n = (uint64_t)dw->count * vs->tf_stride[b], at = S->tf[b].addr + S->tf_off[b]; VkDeviceSize o;
+        if (!S->tf[b].addr || S->tf_off[b] + n > S->tf[b].size || !nr_pool_buf(at, &tb[b], &o, NULL)) { NRED_ONCE(212, "DM_GR=2: a transform feedback buffer unbound, too small or in no memory pool: not captured"); return; }
+        to[b] = o & ~(al - 1); tr[b] = o - to[b] + n; pc[1 + b] = (uint32_t)((o - to[b]) / 4); }
+    nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr; k.tfcap = 1; k.discard = 1; k.topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; k.samples = 1; k.depth_zero = (uint8_t)N.depth_zero;
+    k.cull = VK_CULL_MODE_NONE; k.dcmp = VK_COMPARE_OP_ALWAYS; k.sop[0][3] = k.sop[1][3] = VK_COMPARE_OP_ALWAYS; uint32_t vbm = 0;
+    for (int i = 0; i < vs->nin; i++) {
+        uint32_t loc = vs->in[i].location; if (loc >= 32) continue;
+        k.attr[loc].used = 1;
+        if ((int)loc < S->nattr && loc < 16) { va_st a; memcpy(&a, &S->attr[loc], 4);
+            VkFormat f = a.fmt ? vfmt_for((int)a.fmt, vs->in[i].sclass) : VK_FORMAT_UNDEFINED;
+            if (f && a.stream < 16) { k.attr[loc].fmt = f; k.attr[loc].off = a.offset; k.attr[loc].bind = (uint8_t)a.stream; k.attr[loc].inst = S->stream[a.stream].divisor != 0; k.attr[loc].div = S->stream[a.stream].divisor;
+                                      k.stride[a.stream] = S->stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
+        k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
+    }
+    VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
+    VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1 };
+    nr_img *nx[9] = { 0 }; uint32_t nz[9] = { 0 }; uint32_t ncf[8] = { 0 };
+    int tfrp = nr_rp_on();   // (nr_rp.c: no attachments)
+    if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(213, "DM_GR=2: a capture's render pass could not begin: left out"); return; }
+    if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
+    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDescriptorSet set = nr_desc_alloc(pr->dsl);
+    if (set) {
+        gr_vk_cb *tmp = calloc(1, sizeof *tmp);
+        if (tmp) { stage_writes(tmp, B, vs, 0, set); gr_vk_secondary_free(tmp); }   // (its scratch memory goes once this submission is done)
+        VkWriteDescriptorSet w[4]; VkDescriptorBufferInfo bi[4]; uint32_t nw = 0;
+        for (int b = 0; b < 4; b++) if (tb[b]) { bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
+            w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nw] }; nw++; }
+        if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
+        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+    }
+    nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+    VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
+    for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
+        VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0;
+        if (b < 16 && B->vbuf[b] && !nr_pool_buf(B->vbuf[b], &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
+        nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
+    nrv.vkCmdDraw(cb, (uint32_t)dw->count, 1, (uint32_t)dw->first, (uint32_t)dw->base_instance);
+    if (tfrp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb); nr_barrier_all(cb);
+    for (int b = 0; b < 4; b++) if (tb[b]) S->tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b];
 }
 void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t n) {
     VkBuffer sb, db; VkDeviceSize so, dO, sl, dl; if (!n || !PRI()) return;
