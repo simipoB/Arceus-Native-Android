@@ -175,8 +175,8 @@ void grl_copy_image(void *o, const void *dst, const int32_t *dsub, int32_t x, in
     memcpy(c->r0, dsub, 16); memcpy(c->r1, sreg, 36); c->x = x; c->y = y; c->z = z;
 }
 // +0x189d600 / +0x189d7e0: buffer → image / image → buffer (cb, the image or buffer destination, the source, a BufferTextureCopyRegion)
-void grl_buffer_to_image(void *o, const void *dst_tex, const void *src_buf, const int32_t *reg) { grc_copy *c = copy_rec(o, GRC_BUFFER_TO_IMAGE, dst_tex, src_buf); if (c) memcpy(c->r0, reg, 44); }
-void grl_image_to_buffer(void *o, const void *dst_buf, const void *src_tex, const int32_t *reg) { grc_copy *c = copy_rec(o, GRC_IMAGE_TO_BUFFER, dst_buf, src_tex); if (c) memcpy(c->r0, reg, 44); }
+void grl_buffer_to_image(void *o, const void *dst_tex, const void *src_buf, const int32_t *reg) { grc_copy *c = copy_rec(o, GRC_BUFFER_TO_IMAGE, dst_tex, src_buf); if (c) memcpy(c->r0, reg, 48); }
+void grl_image_to_buffer(void *o, const void *dst_buf, const void *src_tex, const int32_t *reg) { grc_copy *c = copy_rec(o, GRC_IMAGE_TO_BUFFER, dst_buf, src_tex); if (c) memcpy(c->r0, reg, 48); }
 // +0x189d9c0: blit (cb, dst texture, dst region, src texture, src region, flags: bit0 linear filter)
 void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, const int32_t *sreg, uint32_t flags) {
     grc_copy *c = copy_rec(o, GRC_BLIT, dst, src); if (!c) return; memcpy(c->r0, dreg, 36); memcpy(c->r1, sreg, 36); c->flags = flags & 1;

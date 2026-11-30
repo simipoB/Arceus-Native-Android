@@ -88,6 +88,53 @@ static void apply_vps(const uint8_t *v) {       // +0x10 viewport 0 (float x4), 
         for (int i = 0; i < m; i++) { memcpy(S.vp[1 + i], b + 16 * i, 16); memcpy(S.dr[1 + i], b + 16 * m + 8 * i, 8); memcpy(S.sc[1 + i], b + 24 * m + 16 * i, 16); } }
 }
 
+// ---------- Clears and copies outside passes (as nn::gfx's NVN backend did them: galar-re/ghidra-out/nvn-wrappers-dec.c) ----------
+// +0x189dba0 clear colour: the view's whole level (its layers, or the range given). Done as a pass of its own on that view whose load clears it; the targets the
+//   lists set stay as they were (nn::gfx's clear does not touch them)
+static void clear_color(const grc_clear_color *c) {
+    pass_end();
+    p_set_rt keep = P.rt; int keep_set = P.rt_set;
+    const void *v = c->view; set_rt_views(1, &v, NULL);
+    if (c->layers > 0) { P.rt.cview[0].set_layers = 1; P.rt.cview[0].min_layer = (uint16_t)c->base_layer; P.rt.cview[0].nlayers = (uint16_t)c->layers; P.rt.has_cview[0] = 1; }
+    p_clear_color cc = { 0, 0xf, { c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3] } };
+    if (gr_vk_pass_begin(&P.rt, &cc, 1, NULL)) gr_vk_pass_end();
+    P.rt = keep; P.rt_set = keep_set;
+}
+// +0x189d600 / +0x189d7e0 buffer <-> image. The region: [0] buffer offset, [1] row length (texels, 0 = the width), [2] image height (rows, 0 = tight), [3..8]
+//   x y z w h d, [9] level, [10] [11] first layer and count (z / depth for 2D-array and multisample-array targets, y / height for 1D arrays). Row stride = row length x
+//   bytes per element (over the block area for compressed formats), from the game's own format tables
+static void copy_buffer_image(const grc_copy *c, int to_buffer) {
+    const uint8_t *texobj = to_buffer ? c->src : c->dst, *bufobj = to_buffer ? c->dst : c->src;
+    const tex_t *t = *(const tex_t *const *)(texobj + 8); const int32_t *r = c->r0;
+    NVNcopyRegion rg = { r[3], r[4], r[5], r[6], r[7], r[8] };
+    int tg = t->d.target;
+    if (tg == 6 || tg == 4) { rg.zoffset = r[10]; rg.depth = r[11] < 2 ? 1 : r[11]; }
+    else if (tg == 3) { rg.yoffset = r[10]; rg.height = r[11] < 2 ? 1 : r[11]; }
+    int64_t row = 0, img = 0;
+    if (r[1] || r[2]) {
+        int fmt = (int)(GR_FN(0x18a26c0, uint32_t (*)(uint32_t))((uint32_t)t->d.format) >> 8);
+        int len = r[1] ? r[1] : r[6], bpe = (int)GR_FN(0x189c440, uint32_t (*)(int))(fmt);
+        row = (int64_t)len * bpe;
+        if (GR_FN(0x189c430, uint32_t (*)(int))(fmt) & 1) { int bw = (int)GR_FN(0x189c3d0, uint32_t (*)(int))(fmt), bh = (int)GR_FN(0x189c400, uint32_t (*)(int))(fmt); row = bw * bh ? row / (bw * bh) : 0; }
+    }
+    if (r[2]) img = (int64_t)r[2] * row;
+    uint64_t addr = GR_NVN(0x2614668, uint64_t (*)(void *))(*(void *const *)(bufobj + 8)) + (uint64_t)(int64_t)r[0];   // (nvnBufferGetAddress: a host query)
+    p_copy_b2t o; memset(&o, 0, sizeof o); o.src = addr; o.tex = t; o.has_view = 1; o.view.set_levels = 1; o.view.base_level = (uint8_t)r[9]; o.view.nlevels = 1; o.r = rg;
+    p_copy_stride rs = { row, 0 }, is = { img, 1 };
+    gr_vk_copy_b2t(&o, &rs, &is, to_buffer);
+}
+// +0x189ded0 resolve: a multisample colour view into a texture, whole (the NVN backend's Downsample: the copy carries DM_COPY_RESOLVE)
+static void resolve(const grc_copy *c) {
+    const uint8_t *dst = c->dst, *sv = c->src;
+    p_copy_t2t o; memset(&o, 0, sizeof o);
+    o.src = *(const tex_t *const *)(sv + 8); o.dst = *(const tex_t *const *)(dst + 8);
+    const view_t *v = *(const view_t *const *)(sv + 0x10); if (v) { o.sv = *v; o.has_sv = 1; }
+    if (!o.src || !o.dst) return;
+    o.sr = (NVNcopyRegion){ 0, 0, 0, (int)o.src->d.width, (int)o.src->d.height, 1 }; o.dr = (NVNcopyRegion){ 0, 0, 0, (int)o.dst->d.width, (int)o.dst->d.height, 1 };
+    o.flags = DM_COPY_RESOLVE;
+    gr_vk_copy_t2t(&o);
+}
+
 // ---------- The walk ----------
 typedef struct cache_ent { const gr_list *l; uint64_t serial, rt_key, state_key; gr_vk_cb *cb; struct cache_ent *next; } cache_ent;
 enum { CH = 4096 };
@@ -185,8 +232,11 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
             p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; pass_begin(&cd); } break;
         case GRC_COPY_BUFFER: if (!state_only && !into) { const grc_copy_buffer *c = a; outside(); gr_vk_copy_buffer(c->dst, c->src, c->size); } break;
         case GRC_TIMESTAMP: if (!state_only && !into) { outside(); gr_vk_timestamp(((const grc_timestamp *)a)->addr); } break;
-        case GRC_CLEAR_COLOR: case GRC_COPY_IMAGE: case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: case GRC_BLIT: case GRC_RESOLVE:
-            if (!state_only && !into) { outside(); static int red[GRC_COUNT_]; if (!red[h->op]++) LOG("[RED] DM_GR=2: command %d (clear / copy) is not done yet: left out", h->op); }
+        case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
+        case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: if (!state_only && !into) { outside(); copy_buffer_image(a, h->op == GRC_IMAGE_TO_BUFFER); } break;
+        case GRC_RESOLVE: if (!state_only && !into) { outside(); resolve(a); } break;
+        case GRC_COPY_IMAGE: case GRC_BLIT:
+            if (!state_only && !into) { outside(); static int red[GRC_COUNT_]; if (!red[h->op]++) LOG("[RED] DM_GR=2: command %d (image copy / blit) is not done yet: left out", h->op); }
             break;
         default: break;
         }
