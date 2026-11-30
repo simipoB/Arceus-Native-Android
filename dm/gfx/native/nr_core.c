@@ -108,6 +108,9 @@ static void init_once(void) {
     int dynr13 = N.props.apiVersion >= VK_API_VERSION_1_3;
     if (!dynr13) { if (has_ext(ep, ne, "VK_KHR_dynamic_rendering")) { dext[nde++] = "VK_KHR_dynamic_rendering"; dext[nde++] = "VK_KHR_depth_stencil_resolve"; dext[nde++] = "VK_KHR_create_renderpass2"; }
                    else NLOG("[RED] the device has neither Vulkan 1.3 nor VK_KHR_dynamic_rendering: this renderer needs one"); }
+#ifdef __ANDROID__
+    dext[nde++] = "VK_KHR_swapchain";
+#endif
     if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
     if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
@@ -210,6 +213,7 @@ enum { NSUB = 4, CHUNK = 32u << 20 };
 static nr_sub g_subs[NSUB]; static int g_subi;
 static uint64_t g_fence_next = 1, g_fence_done;
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_nr_qmu = PTHREAD_MUTEX_INITIALIZER;
 static void sub_make(nr_sub *s) {
     VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = N.qf };
     nrv.vkCreateCommandPool(N.dev, &pi, NULL, &s->pool);
@@ -290,7 +294,7 @@ uint64_t nr_sub_commit(void) {
     cbs[n++] = s->cb;
     nrv.vkResetFences(N.dev, 1, &s->fence);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
-    VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence);
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
     s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
     pthread_mutex_unlock(&g_smu);
@@ -323,6 +327,6 @@ void nr_once_end(VkCommandBuffer cb) {
     nr_barrier_all(cb); nrv.vkEndCommandBuffer(cb);
     nrv.vkResetFences(N.dev, 1, &g_once_fence);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
-    pthread_mutex_lock(&g_smu); nrv.vkQueueSubmit(N.q, 1, &si, g_once_fence); pthread_mutex_unlock(&g_smu);
+    pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueSubmit(N.q, 1, &si, g_once_fence); pthread_mutex_unlock(&g_nr_qmu);
     nrv.vkWaitForFences(N.dev, 1, &g_once_fence, VK_TRUE, UINT64_MAX);
 }
