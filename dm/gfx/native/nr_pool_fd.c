@@ -48,6 +48,7 @@ static int pp_hook(void *addr, int is_write, void *uc) { (void)is_write; (void)u
 // memfd), and mapping the fd from 0 shifted every pool by a page (the GPU read zeros). Found from the driver's own mapping of the memory: the /proc/self/maps line
 // holding it, when that line is the exported file (same inode), gives its file offset. Otherwise 0, as the Android drivers have it
 static off_t fd_offset(VkDeviceMemory m, int fd) {
+    static off_t known = -1; if (known >= 0) return known;   // (the same for every pool of a driver: found once; reading /proc/self/maps per pool cost the loader seconds)
     void *p = NULL; off_t o = 0; struct stat st;
     if (fstat(fd, &st) || nrv.vkMapMemory(N.dev, m, 0, VK_WHOLE_SIZE, 0, &p) || !p) return 0;
     FILE *mf = fopen("/proc/self/maps", "r"); char ln[512];
@@ -59,6 +60,7 @@ static off_t fd_offset(VkDeviceMemory m, int fd) {
     PFN_vkUnmapMemory um = (PFN_vkUnmapMemory)nrv.vkGetDeviceProcAddr(N.dev, "vkUnmapMemory"); if (um) um(N.dev, m);
     if (o & (getpagesize() - 1)) { NRED_ONCE(fdoff, "memory pools: the memory starts %#llx bytes into its file, not on a page: mapped from 0", (unsigned long long)o); o = 0; }
     else if (o) { static int said; if (!said++) NLOG("memory pools: the driver's memory starts %#llx bytes into the exported file (lavapipe): mapped from there", (unsigned long long)o); }
+    known = o;
     return o;
 }
 #endif
