@@ -230,7 +230,15 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     //   thousands, each a command buffer of the driver's, none freed before the submission ends (S25+ 11-30: the process's mappings ran out inside it)
     // and while the pass already has its own secondary open (direct draws before this call): a kept one run here would end it, and the next direct draw would
     //   begin another, a command buffer for about every draw where the two alternate (S25+ 11-30: 7.4k alive, one draw each, in a load frame)
-    if ((gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws)) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
+    // and a recording seen for the first time: most of the game's lists are recorded anew every frame, and a secondary made for each was ~0.5 ms of Adreno's
+    //   (S25+ 11-30 field: 929 made a submission, 418 ms); one is kept only for a recording called again (static meshes, lists kept across frames)
+    //   ... and more: a list is called under a new state each time (the per-object constants rotate through buffers every frame), so the whole key, recording,
+    //   targets and state, has to have been seen before (a table of recent key hashes): 827 made a submission even so, ~380 ms
+    int first = gl && gl->seen_serial != serial; if (gl) gl->seen_serial = serial;
+    if (!first) { static uint64_t seen[1 << 14];
+        uint64_t fk = hash(&sk, 8, hash(&P.rt_key, 8, hash(&serial, 8, (uint64_t)(uintptr_t)key * 0x9e3779b97f4a7c15ull))) | 1;
+        uint64_t *slot = &seen[fk >> 50]; if (*slot != fk) { *slot = fk; first = 1; } }
+    if ((gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws) || first) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
     uint32_t hb = (uint32_t)(((uintptr_t)key >> 4) * 0x9e3779b97f4a7c15ull >> 52) & (CH - 1);
     cache_ent *e = g_cache[hb];
     while (e && !(e->l == key && e->serial == serial && e->rt_key == P.rt_key && e->state_key == sk)) e = e->next;

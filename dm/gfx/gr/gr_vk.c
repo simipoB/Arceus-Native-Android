@@ -119,10 +119,14 @@ static void *cb_arena(gr_vk_cb *c, VkDeviceSize n, VkDeviceSize align, VkBuffer 
 }
 
 static gr_vk_cb *g_dead; static uint64_t g_frame_fence;
+enum { CB_KEEP = 2048 }; static VkCommandBuffer g_cb_free[CB_KEEP]; static int g_ncb_free;
 int gr_vk_live, gr_vk_dead_n;   // (secondaries alive, and of them waiting for the GPU: DM_GR_MAPS)
 static void cb_destroy(gr_vk_cb *c) {
     gr_vk_live--; gr_vk_dead_n--;
-    if (c->cb) nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb);   // (freed, not kept to begin again: a reused one, reset with RELEASE_RESOURCES, crashed Adreno at its first index buffer bind, S25+ 11-30)
+    // (kept and begun again, without a reset of its own: a begin resets it, the pool allowing that. Freed and made anew, each frame's several hundred went
+    //   through the kernel for their memory (S25+ 11-30 profile: 47 % of the CPU in ioctl, 13 % in mmap / munmap / madvise). A RELEASE_RESOURCES reset crashed
+    //   Adreno before, while draws could still go out without a descriptor set)
+    if (c->cb) { if (g_ncb_free < CB_KEEP) g_cb_free[g_ncb_free++] = c->cb; else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
     for (int i = 0; i < c->nsets; i++) p_vkFreeDescriptorSets(N.dev, c->sets[i].pool, 1, &c->sets[i].set);
     free(c->sets);
     for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; chunk_put(k); }
@@ -133,7 +137,7 @@ static void sweep_dead(void) {   // (the secondaries whose last submission the G
     gr_vk_cb **pp = &g_dead; int n = 0;
     while (*pp) { gr_vk_cb *c = *pp; if (nr_wait(c->fence, 0)) { *pp = c->next; cb_destroy(c); n++; } else pp = &c->next; }
     // (freed command buffers' memory stays with the pool at its high-water mark: Adreno kept four mappings for each of thousands after they went, S25+ 11-30)
-    static int since; since += n; if (since >= 256 && p_vkTrimCommandPool) { p_vkTrimCommandPool(N.dev, g_pool, 0); since = 0; }
+    (void)n;   // (no trim: what the pool keeps is what the kept command buffers above use again)
 }
 
 // ---------- Frame ----------
@@ -224,7 +228,8 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     gr_vk_cb *c = calloc(1, sizeof *c); if (!c) return NULL;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
-    if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
+    if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
+    else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
     gr_vk_live++;
     VkFormat cf[8]; for (int i = 0; i < 8; i++) cf[i] = (VkFormat)P.cfmt[i];
     VkCommandBufferInheritanceRenderingInfo ir = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachmentFormats = cf,
