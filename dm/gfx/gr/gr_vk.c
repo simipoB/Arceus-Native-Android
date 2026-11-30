@@ -21,7 +21,7 @@ static VkCommandPool g_pool;
 
 // ---------- Secondaries and what they own ----------
 typedef struct { VkDescriptorPool pool; VkDescriptorSet set; } gr_dset;
-typedef struct gr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize size, used; struct gr_chunk *next; } gr_chunk;
+typedef struct gr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize base, size, used; int own; struct gr_chunk *next; } gr_chunk;
 struct gr_vk_cb {
     VkCommandBuffer cb;
     gr_dset *sets; int nsets, capsets;
@@ -60,28 +60,57 @@ static VkDescriptorSet cb_set(gr_vk_cb *c, VkDescriptorSetLayout l) {
     }
     return VK_NULL_HANDLE;
 }
+// Arena chunks: 128 KB pieces of 16 MB allocations, kept on a free list when their secondary goes. One allocation per secondary made a mapping each (every
+//   mapped VkDeviceMemory is one in /proc/self/maps): thousands of one-frame secondaries in a load took the process past its mapping limit (S25+ 11-30: 7k → 58k
+//   mappings, then the allocator's map error abort). Larger requests keep an allocation of their own
+enum { ACHUNK = 128u << 10, ASLAB = 16u << 20 };
+#define ARENA_USAGE (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+#define ARENA_MEM (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+static pthread_mutex_t g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
+static gr_chunk *g_chunk_free; static int g_nslab;
+static gr_chunk *chunk_get(void) {
+    pthread_mutex_lock(&g_arena_mu);
+    if (!g_chunk_free) {
+        VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL;
+        VkBuffer buf = nr_buf_make(ASLAB, ARENA_USAGE, ARENA_MEM, &map, &mem);
+        gr_chunk *ks = buf && map ? calloc(ASLAB / ACHUNK, sizeof *ks) : NULL;
+        if (!ks) { pthread_mutex_unlock(&g_arena_mu); return NULL; }   // (the slab's own memory is never given back: chunks go round)
+        for (unsigned i = 0; i < ASLAB / ACHUNK; i++) { ks[i] = (gr_chunk){ .buf = buf, .mem = mem, .map = (uint8_t *)map + (size_t)i * ACHUNK, .base = (VkDeviceSize)i * ACHUNK, .size = ACHUNK };
+            ks[i].next = g_chunk_free; g_chunk_free = &ks[i]; }
+        if (!(g_nslab++ & 15)) NLOG("[gr] arena slabs %d (%d MB)", g_nslab, g_nslab * (ASLAB >> 20));
+    }
+    gr_chunk *k = g_chunk_free; g_chunk_free = k->next;
+    pthread_mutex_unlock(&g_arena_mu);
+    k->used = 0; k->next = NULL; return k;
+}
+static void chunk_put(gr_chunk *k) {
+    if (k->own) { nrv.vkDestroyBuffer(N.dev, k->buf, NULL); nrv.vkFreeMemory(N.dev, k->mem, NULL); free(k); return; }
+    pthread_mutex_lock(&g_arena_mu); k->next = g_chunk_free; g_chunk_free = k; pthread_mutex_unlock(&g_arena_mu);
+}
 static void *cb_arena(gr_vk_cb *c, VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *off) {
     if (!align) align = 16;
     gr_chunk *k = c->arena;
     if (!k || ((k->used + align - 1) & ~(align - 1)) + n > k->size) {
-        VkDeviceSize sz = n + align > (256u << 10) ? n + align : (256u << 10);
-        k = calloc(1, sizeof *k); if (!k) return NULL;
-        void *map = NULL;
-        k->buf = nr_buf_make(sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &map, &k->mem);
-        if (!k->buf || !map) { free(k); return NULL; }
-        k->map = map; k->size = sz; k->next = c->arena; c->arena = k;
+        if (n + align > ACHUNK) {
+            k = calloc(1, sizeof *k); if (!k) return NULL;
+            void *map = NULL; k->buf = nr_buf_make(n + align, ARENA_USAGE, ARENA_MEM, &map, &k->mem);
+            if (!k->buf || !map) { free(k); return NULL; }
+            k->map = map; k->size = n + align; k->own = 1;
+        } else if (!(k = chunk_get())) return NULL;
+        k->next = c->arena; c->arena = k;
     }
-    VkDeviceSize o = (k->used + align - 1) & ~(align - 1); k->used = o + n; *b = k->buf; *off = o;
+    VkDeviceSize o = (k->used + align - 1) & ~(align - 1); k->used = o + n; *b = k->buf; *off = k->base + o;
     return k->map + o;
 }
+// Freed secondaries' command buffers are begun again (the pool resets each one at its begin) rather than freed: the driver backs each with memory of its own
+static VkCommandBuffer g_cb_free[8192]; static int g_ncb_free;
 
 static gr_vk_cb *g_dead; static uint64_t g_frame_fence;
 static void cb_destroy(gr_vk_cb *c) {
-    if (c->cb) nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb);
+    if (c->cb) { if (g_ncb_free < (int)(sizeof g_cb_free / sizeof g_cb_free[0])) g_cb_free[g_ncb_free++] = c->cb; else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
     for (int i = 0; i < c->nsets; i++) p_vkFreeDescriptorSets(N.dev, c->sets[i].pool, 1, &c->sets[i].set);
     free(c->sets);
-    for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; nrv.vkDestroyBuffer(N.dev, k->buf, NULL); nrv.vkFreeMemory(N.dev, k->mem, NULL); free(k); }
+    for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; chunk_put(k); }
     free(c);
 }
 static void sweep_dead(void) {   // (the secondaries whose last submission the GPU has finished)
@@ -174,7 +203,8 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     gr_vk_cb *c = calloc(1, sizeof *c); if (!c) return NULL;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
-    if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
+    if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
+    else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
     VkFormat cf[8]; for (int i = 0; i < 8; i++) cf[i] = (VkFormat)P.cfmt[i];
     VkCommandBufferInheritanceRenderingInfo ir = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachmentFormats = cf,
         .depthAttachmentFormat = P.hd ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = P.hs ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED,

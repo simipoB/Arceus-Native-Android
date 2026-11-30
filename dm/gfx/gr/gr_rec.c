@@ -47,7 +47,27 @@ static void obj_set(const void *o, gr_list *l) {   // (l NULL: the object's list
 gr_list *gr_list_of(const void *o) { gr_list *l = (gr_list *)(uintptr_t)OBJ_HANDLE(o); return l && l->magic == GR_LIST_MAGIC ? l : NULL; }
 const uint8_t *gr_nvn_handle_of(const void *o) { uint64_t h = OBJ_HANDLE(o); return h && !gr_list_of(o) ? (const uint8_t *)(uintptr_t)h : NULL; }
 
-static uint8_t *chunk_new(void) { uint8_t *c = malloc(CHUNK); if (!c) abort(); return c; }
+// Chunks come from 4 MB mappings of our own, with a free list: a 64 KB malloc is past the allocator's largest small class on Android (its header added), so
+//   each would be a mapping of its own, and every mapping lengthens /proc/self/maps, which nr reads per memory pool the loader makes
+#include <sys/mman.h>
+enum { SLAB = 4 << 20 };
+static pthread_mutex_t g_chunk_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_chunk_free, *g_slab, *g_slab_end;
+static uint8_t *chunk_new(void) {
+    pthread_mutex_lock(&g_chunk_mu);
+    uint8_t *c = g_chunk_free;
+    if (c) g_chunk_free = *(uint8_t **)c;
+    else {
+        if (g_slab == g_slab_end) {
+            void *m = mmap(NULL, SLAB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (m == MAP_FAILED) abort();
+            g_slab = m; g_slab_end = g_slab + SLAB;
+        }
+        c = g_slab; g_slab += CHUNK;
+    }
+    pthread_mutex_unlock(&g_chunk_mu);
+    return c;
+}
+static void chunk_free(uint8_t *c) { pthread_mutex_lock(&g_chunk_mu); *(uint8_t **)c = g_chunk_free; g_chunk_free = c; pthread_mutex_unlock(&g_chunk_mu); }
 // space for one record of size bytes (header included, rounded to 8); a new chunk when the current one is full (GRC_NEXT links them; chunks are kept for reuse)
 static void *put(gr_list *l, uint16_t op, uint32_t size) {
     size = (size + 7) & ~7u;
@@ -111,7 +131,7 @@ void grl_end(uint8_t *o) {
 // main+0x189cb20: finalize (the list and its chunks go)
 void grl_finalize(uint8_t *o, void *device) {
     (void)device; gr_list *l = OBJ_LIST(o);
-    if (l) { uint8_t *c = l->first; while (c) { uint8_t *nx = *(uint8_t **)(c + CHUNK - 8); free(c); c = nx; } obj_set(o, NULL); free(l); }
+    if (l) { uint8_t *c = l->first; while (c) { uint8_t *nx = *(uint8_t **)(c + CHUNK - 8); chunk_free(c); c = nx; } obj_set(o, NULL); free(l); }
     OBJ_HANDLE(o) = 0; o[0] = 0;
 }
 // main+0x189cb80 / +0x189cba0: the game's command / control memory: not needed (lists are host memory)
