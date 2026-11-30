@@ -388,11 +388,13 @@ void nr_barrier_all(VkCommandBuffer cb) {
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 // ---------- A submission's pool resets off the render thread: a helper waits for its fence and resets its command and descriptor pools, so the next use of the
-// slot finds them ready (on Adreno vkResetCommandPool was ~8 % of the render thread). DM_NR_ASYNC_RESET=0: reset at the slot's next use, as before.
+// slot finds them ready. OFF by default (DM_NR_ASYNC_RESET=1 turns it on): on the S25+ (Adreno 830) it made the render thread SLOWER, Shield Route 4 replay thread
+// 8.47 s per 10 s with it against 7.54-7.62 without (alternating runs of one build, cool phone; the driver seems to give the freed memory back late or lock against
+// the recording), although vkResetCommandPool shows as ~8 % of the render thread in profiles. Kept for other drivers to try.
 // Slots are never destroyed and the pools are only touched between nr_sub_begin and nr_sub_commit, which wait for the helper first.
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;
 static int g_rring[NSUB], g_rst[NSUB]; static unsigned g_rhead, g_rtail;   // g_rst: 0 = reset at next use, 1 = queued for the helper, 2 = reset done
-static int areset_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ASYNC_RESET"); v = !(e && !strcmp(e, "0")); } return v; }
+static int areset_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ASYNC_RESET"); v = e && *e && strcmp(e, "0"); } return v; }
 static void pools_reset(nr_sub *s) {
     nrv.vkResetCommandPool(N.dev, s->pool, 0);
     for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
