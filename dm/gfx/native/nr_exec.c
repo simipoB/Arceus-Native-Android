@@ -55,11 +55,13 @@ static int pass_begin(void) {
     VkRenderingAttachmentInfo ca[8], da, sa; memset(ca, 0, sizeof ca);
     for (int i = 0; rt && i < rt->n && i < 8; i++) {
         ca[i] = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
-        P.ncolor = i + 1; P.cv[i] = VK_NULL_HANDLE;
+        P.cv[i] = VK_NULL_HANDLE;
         if (!rt->color[i]) continue;
         nr_img *x; uint32_t w, h, l, f; VkImageView v = att_view(rt->color[i], &rt->cview[i], rt->has_cview[i], &x, &w, &h, &l, &f);
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        ca[i].imageView = v; P.cv[i] = v; P.cfmt[i] = f; P.samples = x->samples;
+        // the pass's count ends at its last real target, as the pipelines' does (nr_shader.c pso_make: the last format set): the two must be equal without
+        // dynamicRenderingUnusedAttachments, and Adreno draws nothing for a pipeline whose count differs (empty slots up to the game's 8 made it 8 against 5 or 6)
+        P.ncolor = i + 1; ca[i].imageView = v; P.cv[i] = v; P.cfmt[i] = f; P.samples = x->samples;
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
     VkImageView dv = VK_NULL_HANDLE;
@@ -151,7 +153,8 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                     VkDeviceSize cap = r->kind == SPV_RES_UBO ? N.props.limits.maxUniformBufferRange : N.props.limits.maxStorageBufferRange, want = left;
                     if (r->kind == SPV_RES_UBO && want > 65536) want = 65536; if (want > cap) want = cap;
                     VkDeviceSize al = r->kind == SPV_RES_UBO ? N.props.limits.minUniformBufferOffsetAlignment : N.props.limits.minStorageBufferOffsetAlignment;
-                    if (!al || po % al == 0) { b = pb; o = po; n = want; }
+                    static int snap = -1; if (snap < 0) snap = getenv("DM_NR_UBO_SNAP") != NULL;   // (debug: uniform blocks always copied, never bound in the pool)
+                    if ((!al || po % al == 0) && !(snap && r->kind == SPV_RES_UBO)) { b = pb; o = po; n = want; }
                     else if (r->kind == SPV_RES_UBO || !h->rw) {   // misaligned: a snapshot of the memory now (what the GPU wrote earlier in this submission is not in it)
                         VkDeviceSize m = r->kind == SPV_RES_UBO ? want : (size && size < want ? size : want); if (m > (1u << 20)) m = 1u << 20;
                         uint8_t *dd = nr_arena(m, al, &b, &o); if (dd) { memcpy(dd, (const void *)(uintptr_t)addr, m); n = m; } else { b = N.zero_buf; o = 0; n = 65536; }
@@ -214,7 +217,12 @@ static VkFormat vfmt_for(int nvn_fmt, int cls) {
 }
 static VkCompareOp cmp_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkCompareOp)(nvn - 1) : VK_COMPARE_OP_ALWAYS; }
 static VkStencilOp sop_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkStencilOp)(nvn - 1) : VK_STENCIL_OP_KEEP; }
-static nr_prog *cur_prog(void) { if (S.prog_dirty) { S.prog = nr_prog_get(S.bst); S.prog_dirty = 0; } return S.prog; }
+// a draw's program: the graphics stages only. A compute program the game left bound must not join it: its bindings start at 0 like the vertex stage's, which made
+// layouts with the same binding twice (and vertex resources marked compute-only), invalid Vulkan that lavapipe let through
+static nr_prog *cur_prog(void) {
+    if (S.prog_dirty) { const prog_t *g[6]; memcpy(g, S.bst, sizeof g); g[5] = NULL; S.prog = nr_prog_get(g); S.prog_dirty = 0; }
+    return S.prog;
+}
 
 // ---------- Transform feedback: a draw with rasterizer discard while capturing (Legends: Arceus / Z-A skin their characters so): the vertex shader's capture
 // variant stores its outputs into the bound buffers (spv_tf_variant), in an empty pass of its own; each buffer's write position moves on by what was captured ----------
@@ -318,7 +326,8 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     // dynamic state
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S.has_vp) { vx = S.vp[0][0]; vy = S.vp[0][1]; vw = S.vp[0][2]; vh = S.vp[0][3]; }
     VkViewport v = { vx, vy, vw, vh, S.dr[0] < 0 ? 0 : S.dr[0] > 1 ? 1 : S.dr[0], S.dr[1] < 0 ? 0 : S.dr[1] > 1 ? 1 : S.dr[1] };
-    if (!N.origin_ll) { v.y = vy + vh; v.height = -vh; }   // NVN's upper-left origin: NDC +1 on the first row
+    { static int nf = -1; if (nf < 0) nf = getenv("DM_NR_NOFLIP") != NULL;   // (debug: the viewport unflipped, to see whether a driver drops flipped draws)
+      if (!N.origin_ll && !nf) { v.y = vy + vh; v.height = -vh; } }   // NVN's upper-left origin: NDC +1 on the first row
     nrv.vkCmdSetViewport(cb, 0, 1, &v);
     VkRect2D sc = scissor_rect(); if (!sc.extent.width || !sc.extent.height) return;
     nrv.vkCmdSetScissor(cb, 0, 1, &sc);

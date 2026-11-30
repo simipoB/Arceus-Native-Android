@@ -79,7 +79,14 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     if (!N.dev || !front_metal_layer) return nr_last_fence();
     void *win = front_metal_layer(); if (!win) return nr_last_fence();
     nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return nr_last_fence();
-    int srgb = x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B8G8R8A8_SRGB;
+    {   // debug (DM_NR_SHOT=N): the presented texture as a PNG every N presents, six at most, next to the pipeline cache (what the phone really draws)
+        static long every = -1; static int taken; if (every < 0) { const char *e = getenv("DM_NR_SHOT"); every = e ? atol(e) : 0; }
+        const char *pc = getenv("DM_VK_PCACHE");
+        if (every > 0 && taken < 6 && g_presents % (uint64_t)every == 0 && pc && strrchr(pc, '/')) {
+            char p[1200]; snprintf(p, sizeof p, "%.*s/nr-shot-%llu.png", (int)(strrchr(pc, '/') - pc), pc, (unsigned long long)g_presents); taken++;
+            NLOG("shot %s: %d", p, nr_golden_shot(t, crop, p)); }
+    }
+    int srgb =x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B8G8R8A8_SRGB;
     pthread_mutex_lock(&g_wmu);
     if (W.sc && (W.win != win || W.srgb != srgb)) swap_job(0, NULL, 0);
     if (!W.sc && !swap_job(1, win, srgb)) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
