@@ -1,7 +1,7 @@
-// The game renderer, stage 1: host versions of the game's own graphics functions (main+0x189c000.., Game Freak's thin API over NVN), each doing exactly what the
+// The game renderer, stage 1: host versions of the game's own graphics functions (main+0x189c000.., Nintendo's nn::gfx 7.3.2, its NVN backend), each doing exactly what the
 //   game's did (decompiled, galar-re/ghidra-out/nvn-wrappers-dec.c), through the game's NVN slots. Names: what each does; the comment gives the game's address.
 //
-// The command buffer object (0x170 bytes; callers index arrays of them by the buffered-frame index): +0 state (2 recording, 1 recorded), +8 the owner (its first
+// The command buffer object (nn::gfx CommandBufferImpl at +0 of Game Freak's 0x170-byte object; callers index arrays of them by the buffered-frame index): +0 state (2 recording, 1 recorded), +8 the device (its first
 //   word is the NVN device), +0xb8 the NVNcommandBuffer, +0xc0 the command handle of the last recording (0 = none), +0x168 a pending-barrier flag (callers)
 #include "gr_api.h"
 

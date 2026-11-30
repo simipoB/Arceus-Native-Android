@@ -10,7 +10,7 @@ import os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# (host function, Shield main offset, Sword shift). The block main+0x189c000.. (Game Freak's thin graphics API over NVN) is 0x90 earlier in Sword
+# (host function, Shield main offset, Sword shift). The block main+0x189c000.. (Nintendo's nn::gfx 7.3.2: its NVN backend) is 0x90 earlier in Sword
 G = -0x90
 HOOKS = [
     ('gr_buffer_range',           0x189c8e0, G),
