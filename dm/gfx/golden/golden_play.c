@@ -120,6 +120,13 @@ static int in_family(const char *title) {   // this engine build runs the games 
     return 0;
 }
 
+static uint8_t *g_last_subm;
+static void subm_replay(const uint8_t *d) {   // one recorded submission through the backend, waited for
+    golden_subm s; memcpy(&s, d, sizeof s); const uint64_t *h = (const uint64_t *)(d + sizeof s);
+    mtl_sub_begin(); mtl_sub_index(h, (int)s.n);
+    for (uint32_t k = 0; k < s.n; k++) { mtl_exec_rest(h + k + 1, (int)(s.n - k - 1)); mtl_exec((const uint8_t *)(uintptr_t)h[k]); }
+    mtl_exec_rest(NULL, 0); mtl_sub_commit(); mtl_finish();
+}
 int main(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *keep = NULL; int info = 0;
     for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--info")) info = 1; else if (!strcmp(argv[i], "--quiet")) g_quiet = 1; else if (!strcmp(argv[i], "--keep") && i + 1 < argc) keep = argv[++i]; else if (!in) in = argv[i]; else if (!out) out = argv[i]; }
@@ -172,15 +179,20 @@ int main(int argc, char **argv) {
                 free(s); break; }
             case GC_TEXI: { d = inflate_chunk(c); if (d && c->h.raw >= sizeof(golden_texi)) { golden_texi h; memcpy(&h, d, sizeof h); golden_be_tex_fill(&h, d + sizeof h, c->h.raw - sizeof h); } break; }
             case GC_PROL: { d = inflate_chunk(c); if (d) { mtl_sub_begin(); mtl_exec(d); mtl_sub_commit(); mtl_finish(); } break; }
-            case GC_SUBM: { d = inflate_chunk(c); if (!d) break; golden_subm s; memcpy(&s, d, sizeof s); const uint64_t *h = (const uint64_t *)(d + sizeof s);
+            case GC_SUBM: { d = inflate_chunk(c); if (!d) break; golden_subm s; memcpy(&s, d, sizeof s);
                 if (sizeof s + 8 * (uint64_t)s.n > c->h.raw) break;
-                mtl_sub_begin(); mtl_sub_index(h, (int)s.n);
-                for (uint32_t k = 0; k < s.n; k++) { mtl_exec_rest(h + k + 1, (int)(s.n - k - 1)); mtl_exec((const uint8_t *)(uintptr_t)h[k]); }
-                mtl_exec_rest(NULL, 0); mtl_sub_commit(); mtl_finish(); nsubs++; break; }
+                subm_replay(d); nsubs++;
+                if (getenv("DM_GOLDEN_REPEAT")) { free(g_last_subm); g_last_subm = d; d = NULL; }   // (kept for the repeats at the present)
+                break; }
             case GC_PRES: { golden_pres p; if (c->h.raw < sizeof p) break; d = inflate_chunk(c); if (!d) break; memcpy(&p, d, sizeof p);
                 const tex_t *t = p.tex_addr ? (const tex_t *)(uintptr_t)p.tex_addr : &p.t;
                 if (t->magic != p.t.magic || t->serial != p.t.serial) t = &p.t;   // (the object changed after the present: its copy)
                 mtl_finish();
+                // DM_GOLDEN_REPEAT=N (diagnosis): the frame's last submission replayed N more times, each as a new frame after this present (the native renderer's
+                //   learnt store skipping needs frames before it: nr_exec.c), then the picture
+                { const char *r = getenv("DM_GOLDEN_REPEAT"); extern void nr_golden_frame_mark(const tex_t *t) __attribute__((weak));
+                  for (int k = 0; r && g_last_subm && k < atoi(r); k++) { if (nr_golden_frame_mark) nr_golden_frame_mark(t); subm_replay(g_last_subm); }
+                  mtl_finish(); }
                 if (golden_be_shot(t, p.crop, out)) { rc = 0; if (!g_quiet) PLOG("%d submissions replayed, %d shaders; picture %s", nsubs, nsh, out); }
                 else PLOG("the presented texture has no image: no picture");
                 break; }

@@ -321,7 +321,7 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     if (!tid || !nr_treg(tid, &t, &v, &hv)) return VK_NULL_HANDLE;
     nr_img *x = nr_img_for(&t); if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, &t);
-    if (storage) nr_img_gpu_write(x);
+    if (storage) { nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);   // (store bookkeeping, nr_exec.c)
     int fmt_n = hv && v.set_format ? v.format : t.d.format;
     uint8_t fsw[4]; VkFormat f = nr_vkfmt(fmt_n, fsw);
     if (!fmt_class_same(x->fmt, f)) f = x->fmt;

@@ -1683,7 +1683,9 @@ static void host_start(void) {
     setenv("DM_AUTO_FPS", "30", 1);
     // Faster rendering (DM_NVN_ASYNC, the replay on its own thread) is off for this game whatever env.txt says: with it the game crashed at loading screens
     //   (Arceus-Native-Android#3: a Galaxy S23 FE and another phone, a game object found overwritten in the game's own code; gone with it off)
-    if (getenv("DM_NVN_ASYNC")) { unsetenv("DM_NVN_ASYNC"); fprintf(stderr, "boot: Faster rendering is off for Legends: Arceus (it crashed the game at loading screens)\n"); }
+    //   Under the native renderer (DM_RENDERER=native) the setting is kept: the crash was seen with the older engine; hle_nvn.c rq_on takes only an explicit 1 there
+    { const char *rr = getenv("DM_RENDERER"); if (rr && !strcmp(rr, "native")) { const char *x = getenv("DM_NVN_ASYNC"); if (x) fprintf(stderr, "boot: Faster rendering kept for Legends: Arceus under the native renderer (DM_NVN_ASYNC=%s, testing)\n", x); } else
+    if (getenv("DM_NVN_ASYNC")) { unsetenv("DM_NVN_ASYNC"); fprintf(stderr, "boot: Faster rendering is off for Legends: Arceus (it crashed the game at loading screens)\n"); } }
     { const char *f = getenv("DM_FPS_TARGET"); if (f && atoi(f) >= 60) setenv("DM_PRESENT_INTERVAL", "display", 0); }
 #endif   // the profile's android_op_mode (env.txt DM_OPMODE wins)
 #endif   // real sound output (AAudio, compat/aaudio_unit.c); env.txt can set 0

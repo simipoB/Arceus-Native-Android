@@ -1117,7 +1117,9 @@ static int rq_on(void) { static int v = -1; if (v < 0) { const char *e = getenv(
     int autoon = !(e && *e) && nvn_vk_quirk_default && nvn_vk_quirk_default(Q_NVN_ASYNC) > 0;
     v = autoon || (e && *e && strcmp(e, "off") && strcmp(e, "0"));
 #if DM_GAME_ENG_NVN_ASYNC_NEVER   // (profile engine_quirks nvn_async_never, Legends: Arceus: the game crashed at loading screens with it, Arceus-Native-Android#3; android_main.c drops the setting too.
-    v = 0; autoon = 0;            //   Q_NVN_ASYNC's default is off for it already; this also refuses the player's own setting: a crash workaround, not a GPU rule)
+    { const char *rr = getenv("DM_RENDERER"); int nat = rr && !strcmp(rr, "native"), expl = e && !strcmp(e, "1");
+      if (!(nat && expl)) { v = 0; autoon = 0; } }   // (under the native renderer an explicit DM_NVN_ASYNC=1 is kept, for testing; Auto stays off)
+    //   Q_NVN_ASYNC's default is off for it already; this also refuses the player's own setting: a crash workaround, not a GPU rule)
 #endif
     if (nvn_vk_quirk_note) nvn_vk_quirk_note(Q_NVN_ASYNC, v, e && *e);
     LOG("[nvn] the replay %s (DM_NVN_ASYNC %s)", v ? "runs on its own thread" : "runs on the game's thread", e && *e ? e : autoon ? "Auto: on for this GPU" : "Auto: off for this GPU"); } return v; }

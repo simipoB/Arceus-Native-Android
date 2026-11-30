@@ -100,6 +100,7 @@ typedef struct {
     nr_chunk *arena;
     VkDescriptorPool dp[64]; int ndp, dpi;
     VkCommandBuffer cb0, pre0, spare[64]; int nspare, spi;   // split submissions (nr_sub_split): the first pair, and further command buffers from the same pool
+    VkQueryPool pq; int npq, pq_open; struct { uint32_t w, h, cf, df, draws; } pl[256];   // DM_NR_PASSGPU: a timestamp pair around each pass, and what the pass was
     VkQueryPool qp; int qon;   // GPU time: a timestamp at the start and the end of the submission (DM_NR_GPUTIME, on by default)
     nr_cpu_write *cw; int ncw, capcw;   // event writes done by the CPU once the GPU has passed this submission (add mode, memory outside pools)
 } nr_sub;
@@ -111,7 +112,10 @@ void nr_barrier_all(VkCommandBuffer cb);
 VkCommandBuffer nr_once_begin(void);   // a one-off command buffer (outside any submission), submitted and waited for by nr_once_end
 void nr_once_end(VkCommandBuffer cb);
 void nr_sub_begin(void);
-void nr_sub_split(void);   // what is recorded so far goes to the GPU now (no fence): the GPU starts while the rest of the submission is translated
+void nr_sub_split(void);
+void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df);   // DM_NR_PASSGPU: around each pass (nr_exec.c)
+void nr_pass_ts_end(VkCommandBuffer cb, uint32_t draws);
+void nr_exec_frame_end(void);       // nr_present: the frame's passes are numbered from 0 again   // what is recorded so far goes to the GPU now (no fence): the GPU starts while the rest of the submission is translated
 uint64_t nr_sub_commit(void);
 int nr_wait(uint64_t fence, uint64_t timeout_ns);
 void nr_finish(void);
@@ -130,9 +134,12 @@ typedef struct nr_img {
     uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
     VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
     int gpu, uploaded;
+    int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
     nr_view *views; int nviews;
     struct nr_img *next;
 } nr_img;
+void nr_img_read(nr_img *x);        // nr_exec.c: x's content is used (sampled, copied, loaded, shown): the pass that drew it must keep its store
+void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, storage): as a read (it may be partial), and no pass is its writer now
 nr_img *nr_img_for(const tex_t *t);            // the image of a texture object (made on first use; NULL: the format or shape has no Vulkan image)
 void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image
 void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: content from the game's memory where it comes from there
@@ -206,5 +213,6 @@ void nr_set_depth_zero(int on);
 void nr_set_tex_pool_n(int n);
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]);
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr_golden.c: the texture as a PNG (golden_play; DM_NR_SHOT on the phone)
+int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
 extern pthread_mutex_t g_nr_qmu;   // the queue: submissions and presents from different threads

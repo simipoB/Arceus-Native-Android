@@ -239,7 +239,9 @@ static void sub_make(nr_sub *s) {
 }
 static float g_gpu_ms[300]; static int g_gpu_n; static double g_gpu_last = -1;
 static int fcmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
+static void pass_time(nr_sub *s);
 static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a line with its spread
+    pass_time(s);
     if (!s->qp || !s->qon) return; s->qon = 0;
     uint64_t t[2]; if (nrv.vkGetQueryPoolResults(N.dev, s->qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
     double ms = (double)(t[1] - t[0]) * N.props.limits.timestampPeriod / 1e6; if (ms < 0 || ms > 10000) return;
@@ -247,6 +249,36 @@ static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a li
     if (g_gpu_n == 300) { float c[300]; memcpy(c, g_gpu_ms, sizeof c); qsort(c, 300, sizeof *c, fcmp); NLOG("gpu time per submission: p50 %.2f / p95 %.2f / max %.2f ms (300)", c[150], c[285], c[299]); g_gpu_n = 0; }
 }
 double nr_gpu_last_ms(void) { return g_gpu_last; }
+// ---------- DM_NR_PASSGPU=1: each pass's GPU time, summed by its place in the submission; every 300 submissions the costliest passes ----------
+static int passgpu_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PASSGPU"); v = e && strcmp(e, "0") && N.props.limits.timestampPeriod > 0; } return v; }
+static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static int g_pt_subs;
+void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df) {
+    nr_sub *s = g_nr_sub; if (!s || !passgpu_on()) return;
+    if (!s->pq) { VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 512 }; if (nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->pq)) return; }
+    if (s->npq == 0) nrv.vkCmdResetQueryPool(cb, s->pq, 0, 512);
+    if (s->npq >= 256) return;
+    s->pl[s->npq].w = w; s->pl[s->npq].h = h; s->pl[s->npq].cf = cf; s->pl[s->npq].df = df;
+    nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2); s->pq_open = 1;
+}
+void nr_pass_ts_end(VkCommandBuffer cb, uint32_t draws) {
+    nr_sub *s = g_nr_sub; if (!s || !s->pq || !s->pq_open || s->npq >= 256) return;
+    nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2 + 1); s->pl[s->npq].draws = draws; s->npq++; s->pq_open = 0;
+}
+static int ptcmp(const void *a, const void *b) { double x = g_pt[*(const int *)a].sum, y = g_pt[*(const int *)b].sum; return x < y ? 1 : x > y ? -1 : 0; }
+static void pass_time(nr_sub *s) {
+    if (!s->pq || !s->npq) return;
+    uint64_t t[512]; int n = s->npq; s->npq = 0;
+    if (nrv.vkGetQueryPoolResults(N.dev, s->pq, 0, (uint32_t)n * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
+    for (int i = 0; i < n; i++) { double ms = (double)(t[2 * i + 1] - t[2 * i]) * N.props.limits.timestampPeriod / 1e6; if (ms < 0 || ms > 1000) continue;
+        g_pt[i].sum += ms; g_pt[i].n++; g_pt[i].w = s->pl[i].w; g_pt[i].h = s->pl[i].h; g_pt[i].cf = s->pl[i].cf; g_pt[i].df = s->pl[i].df; g_pt[i].draws = s->pl[i].draws; }
+    if (++g_pt_subs < 300) return;
+    int idx[256], m = 0; double all = 0; for (int i = 0; i < 256; i++) if (g_pt[i].n) { idx[m++] = i; all += g_pt[i].sum / g_pt_subs; }
+    qsort(idx, (size_t)m, sizeof *idx, ptcmp);
+    NLOG("pass GPU times over %d submissions: %d passes, %.2f ms a submission in passes; the costliest:", g_pt_subs, m, all);
+    for (int k = 0; k < m && k < 12; k++) { int i = idx[k];
+        NLOG("   pass %3d: %.2f ms (%ux%u colour %u depth %u, %u draws)", i, g_pt[i].sum / g_pt_subs, g_pt[i].w, g_pt[i].h, g_pt[i].cf, g_pt[i].df, g_pt[i].draws); }
+    memset(g_pt, 0, sizeof g_pt); g_pt_subs = 0;
+}
 static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its events, then it is free
     gpu_time(s);
     for (int i = 0; i < s->ncw; i++) { nr_cpu_write *w = &s->cw[i];

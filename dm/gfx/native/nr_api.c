@@ -78,7 +78,8 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     (void)period_s; g_presents++;
     if (!N.dev || !front_metal_layer) return nr_last_fence();
     void *win = front_metal_layer(); if (!win) return nr_last_fence();
-    nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return nr_last_fence();
+    nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { nr_exec_frame_end(); return nr_last_fence(); }
+    nr_img_read(x); nr_exec_frame_end();   // (shown: its pass keeps its store; the next frame's passes are numbered from 0)
     {   // debug (DM_NR_SHOT=N): the presented texture as a PNG every N presents, six at most, next to the pipeline cache (what the phone really draws)
         static long every = -1; static int taken; if (every < 0) { const char *e = getenv("DM_NR_SHOT"); every = e ? atol(e) : 0; }
         const char *pc = getenv("DM_VK_PCACHE");
@@ -111,6 +112,7 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { cx, cy, 0 }, { cx + cw, cy + ch, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
     if (N.origin_ll) { bl.dstOffsets[0].y = oy + dh; bl.dstOffsets[1].y = oy; }   // (row 0 of a lower-left texture is the bottom of the picture)
     nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, W.img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+    nr_ovl_draw(cb, W.img[idx], W.fmt, W.ext);   // the touch controls over the picture (nr_ovl.c)
     ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
     nrv.vkEndCommandBuffer(cb);
@@ -154,7 +156,7 @@ const char *nr_gpu_name(void) { return N.dev ? N.props.deviceName : "?"; }
 // a texture's texels read by the CPU (nvnTextureReadTexels): copied out once the GPU has finished what it was doing
 void nr_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb || !N.dev) return;
-    nr_img *x = nr_img_for(t); if (!x || !x->img) return;
+    nr_img *x = nr_img_for(t); if (!x || !x->img) return; nr_img_read(x);
     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh; int nz = r->depth ? r->depth : 1;
     VkDeviceSize n = wb * hb * nz; void *m; VkDeviceMemory mem;
     VkBuffer b = nr_buf_make(n ? n : 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &mem);
