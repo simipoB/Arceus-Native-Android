@@ -1485,6 +1485,11 @@ static void *log_mirror(void *p) {
         //   that many seconds after the start. A release app cannot be signalled from adb, so this is the way to make one on purpose. Unset: nothing
         { static int at = -2; if (at == -2) { const char *e = getenv("DM_TEST_CRASH"); at = e && atoi(e) > 0 ? atoi(e) : -1; }
           if (at > 0 && (n + 1) * 5 >= at) { fprintf(stderr, "[RED] DM_TEST_CRASH: crashing on purpose now (a test of the crash path)\n"); fflush(stderr); *(volatile int *)16 = 1; } }
+        // DM_STATE_DUMP_AT=<seconds>: what each guest thread waits on, written once at that time (the freeze report's dump, crash_dump_now), for a game that keeps
+        //   showing frames but makes no progress (a load that never ends): a release app cannot be stopped and looked at otherwise. Unset: nothing
+        { static int at = -2; if (at == -2) { const char *e = getenv("DM_STATE_DUMP_AT"); at = e && atoi(e) > 0 ? atoi(e) : -1; }
+          extern void crash_dump_now(const char *why) __attribute__((weak));
+          if (at > 0 && (n + 1) * 5 >= at && crash_dump_now) { at = -1; fprintf(stderr, "[dm] DM_STATE_DUMP_AT: what each thread waits on follows\n"); crash_dump_now("DM_STATE_DUMP_AT"); } }
         if (n % 6 == 0) fprintf(stderr, "[mem] app %ld MB resident (%ld MB swapped), phone %ld MB available of %ld MB; heat %s\n", kb_of("/proc/self/status", "VmRSS:") / 1024,
                                 kb_of("/proc/self/status", "VmSwap:") / 1024, kb_of("/proc/meminfo", "MemAvailable:") / 1024, kb_of("/proc/meminfo", "MemTotal:") / 1024, thermal_text(th, sizeof th));
         // A freeze report: no frame shown for two of these 5 s looks (5 to 10 s) while the game is in the foreground with its window: what each guest thread waits on is
