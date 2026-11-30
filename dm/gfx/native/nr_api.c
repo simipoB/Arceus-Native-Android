@@ -1,5 +1,6 @@
 // Native renderer: the rest of the backend API (see nr.h): window state set by the game's NVN device, and presenting the game's window texture on the screen
 #include "nr.h"
+#include "nvn_tex.h"
 #include <stdlib.h>
 #include <string.h>
 #ifdef __ANDROID__
@@ -118,4 +119,42 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     pthread_mutex_unlock(&g_wmu);
     if (g_presents == 1 || g_presents % 1800 == 0) NLOG("present %llu (%ux%u texture on a %ux%u window)", (unsigned long long)g_presents, x->w, x->h, W.ext.width, W.ext.height);
     return nr_last_fence();
+}
+
+// ---------- The rest of the backend API the game layer (hle_nvn.c) calls ----------
+void nr_pool_add_ex(const void *mem, uint64_t size, int flags) { (void)flags; nr_pool_add(mem, size); }   // (every pool is GPU-visible here)
+void nr_pool_flags(const void *mem, int flags) { (void)mem; (void)flags; }
+void nr_alias_drop_pool(const void *pool) { (void)pool; }
+int nr_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) { (void)len; VkBuffer b; VkDeviceSize o; if (!nr_pool_buf(addr, &b, &o, NULL)) return 0; if (buf) *buf = NULL; if (off) *off = o; return 1; }
+int nr_fps_target(void) { const char *e = getenv("DM_FPS_TARGET"); return e && atoi(e) == 60 ? 60 : 30; }   // (Sword / Shield and the other games run at 30; DM_FPS_TARGET=60 asks for 60)
+int nr_display_hz(void) { return 60; }
+int nr_has_window(void) { return front_metal_layer && front_metal_layer() != NULL; }
+int nr_link_active(void) { return 0; }   // (no display link: the game layer paces by its own clock)
+int nr_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void)timeout_ns; return 0; }
+uint32_t nr_present_qos(void) { return 0; }
+void nr_present_wait(uint64_t ticket) { (void)ticket; }   // (nr_present hands each frame to the queue before it returns)
+double nr_presented_time(uint64_t n) { (void)n; return 0; }
+void nr_drain(void) { nr_finish(); }
+void nr_prog_release(prog_t *p) { (void)p; }
+void nr_set_frame(uint64_t f) { (void)f; }
+void nr_ub_present(double iv_ms) { (void)iv_ms; }
+void nr_xv_window_tex(uint64_t serial) { (void)serial; }
+void nr_tex_preupload(const tex_t *t) { (void)t; }
+double nr_gpu_ms(uint64_t f) { (void)f; return -1; }
+void nr_early_init(void) { nr_init(); }
+const char *nr_gpu_name(void) { return N.dev ? N.props.deviceName : "?"; }
+// a texture's texels read by the CPU (nvnTextureReadTexels): copied out once the GPU has finished what it was doing
+void nr_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb || !N.dev) return;
+    nr_img *x = nr_img_for(t); if (!x || !x->img) return;
+    size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh; int nz = r->depth ? r->depth : 1;
+    VkDeviceSize n = wb * hb * nz; void *m; VkDeviceMemory mem;
+    VkBuffer b = nr_buf_make(n ? n : 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &mem);
+    nr_finish();
+    VkCommandBuffer cb = nr_once_begin();
+    VkBufferImageCopy rg = { .imageSubresource = { x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : x->aspect, level, x->is3d ? 0 : layer0 + (uint32_t)r->zoffset, x->is3d ? 1 : (uint32_t)nz },
+        .imageOffset = { r->xoffset, r->yoffset, x->is3d ? r->zoffset : 0 }, .imageExtent = { (uint32_t)r->width, (uint32_t)r->height, x->is3d ? (uint32_t)nz : 1 } };
+    nr_barrier_all(cb); nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &rg); nr_once_end(cb);
+    for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (const uint8_t *)m + ((size_t)z * hb + y) * wb, wb);
+    nrv.vkDestroyBuffer(N.dev, b, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
 }

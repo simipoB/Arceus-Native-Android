@@ -123,18 +123,34 @@ nr_img *nr_img_for(const tex_t *t) {
 void nr_img_each(void (*fn)(nr_img *x, void *u), void *u) { for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) fn(x, u); }
 void nr_img_gpu_write(nr_img *x) { if (x) { x->gpu = 1; x->uploaded = 1; } }
 
+static nr_img *img_find(const tex_t *t);
 // CPU textures: textures whose content the CPU wrote (packaged textures, WriteTexels) are uploaded from the game's memory
 enum { CPUW_HASH = 4096 };
 static uint64_t *g_cpuw; static int g_ncpuw, g_ccpuw;
 void nr_tex_cpu_written(const tex_t *t) {
     if (!t) return; uint64_t serial = t->serial;
     pthread_mutex_lock(&g_tmu);
-    for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) { pthread_mutex_unlock(&g_tmu); return; }
+    for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) { pthread_mutex_unlock(&g_tmu); nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; } return; }
     if (g_ncpuw == g_ccpuw) { g_ccpuw = g_ccpuw ? 2 * g_ccpuw : 256; g_cpuw = realloc(g_cpuw, g_ccpuw * sizeof *g_cpuw); }
     g_cpuw[g_ncpuw++] = serial; pthread_mutex_unlock(&g_tmu);
+    nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; }   // (written again by the CPU: uploaded again at its next use)
 }
 static int cpu_written(uint64_t serial) { for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) return 1; return 0; }
-void nr_tex_init(const tex_t *t) { (void)t; }
+// a texture object initialized over storage that may already have an image (the game streams textures into memory it used before): the image's content is
+// taken again from memory at its next use where it comes from there (packaged / linear textures), and is no longer counted as the GPU's
+static nr_img *img_find(const tex_t *t) {
+    if (!t || !t->mem) return NULL;
+    VkFormat f = nr_vkfmt(t->d.format, NULL); nr_img *x;
+    pthread_mutex_lock(&g_tmu);
+    for (x = g_imgs[img_hash(t->mem)]; x; x = x->next) if (x->mem == t->mem && same_shape(&x->d, &t->d) && fmt_class_same(x->fmt, f)) break;
+    pthread_mutex_unlock(&g_tmu);
+    return x;
+}
+void nr_tex_init(const tex_t *t) {
+    nr_img *x = img_find(t); if (!x || x->bview) return;
+    int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
+    if (t->has_layout || linear) { x->uploaded = 0; x->gpu = 0; }
+}
 void nr_tex_release(tex_t *t) { (void)t; }   // (images stay with their storage: freed with the pool, not yet)
 
 void nr_img_ready(nr_img *x, const tex_t *t) {
