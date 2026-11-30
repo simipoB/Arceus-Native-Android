@@ -11,7 +11,19 @@ import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # (host function, Shield main offset, Sword shift). The block main+0x189c000.. (Game Freak's thin graphics API over NVN) is 0x90 earlier in Sword
+G = -0x90
 HOOKS = [
+    ('gr_buffer_range',           0x189c8e0, G),
+    ('gr_cmd_begin',              0x189cbf0, G),
+    ('gr_cmd_end',                0x189cc50, G),
+    ('gr_draw_indexed',           0x189cd70, G),
+    ('gr_draw_indexed_instanced', 0x189cdf0, G),
+    ('gr_bind_vertex_layout',     0x189d120, G),
+    ('gr_bind_vertex_buffer',     0x189d290, G),
+    ('gr_barrier',                0x189def0, G),
+    ('gr_cmd_call',               0x189df70, G),
+    ('gr_set_pool',               0x189dfb0, G),
+    ('gr_bind_uniform_buffer',    0x189e1b0, G),
 ]
 
 def check(b, off):

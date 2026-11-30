@@ -12,9 +12,12 @@ extern uint8_t *g_gr_main;
 extern int g_gr_game;
 void gr_set_main(uint8_t *base, int game);
 
-// An NVN function as the game calls it: the pointer the game keeps in its slot at main+<Shield offset> (the NVN function table the game fetched by name at start;
-//   the slots are data, at the same offsets in both builds). Typed at the call: GR_NVN(0x2614918, void (*)(void *, int))(cb, 3)
-#define GR_NVN(slot, type) ((type)(*(void *const *)(void *)(g_gr_main + (slot))))
+// An NVN function as the game calls it: main+<got> is a GOT entry holding the address of the game's slot for that function (the NVN table the game fetched by name at
+//   start), and the slot holds the function (ADRP / LDR X8, [X8, #got] / LDR Xn, [X8]: checked in main+0x189cd70). The GOT entries are data, at the same offsets in
+//   both builds (checked: slots.py). Typed at the call: GR_NVN(0x2614918, void (*)(void *, int))(cb, 3)
+#define GR_NVN(got, type) ((type)(**(void *const *const *)(void *)(g_gr_main + (got))))
+// A function of the game's own graphics block (main+0x189c000.., 0x90 earlier in Sword), called as it is (its small translation helpers)
+#define GR_FN(off, type) ((type)(void *)(g_gr_main + (off) - (g_gr_game == 2 ? 0x90 : 0)))
 
 // The game's current buffered-frame index (*(int *)*(main+0x2615500)): its per-frame objects are arrays indexed by it (command buffer objects 0x170 bytes apart)
 static inline int gr_frame_index(void) { return **(int *const *)(void *)(g_gr_main + 0x2615500); }
