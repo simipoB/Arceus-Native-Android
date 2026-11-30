@@ -1,6 +1,15 @@
 // Native renderer: the Vulkan device, the game's memory pools as buffers, submissions and their scratch memory (see nr.h)
 #define _GNU_SOURCE 1
 #include "nr.h"
+#include <stdatomic.h>
+#include "game_profile.h"   // (DM_GAME_RENDER_COND)
+#ifdef DM_GAME_RENDER_COND
+#define NR_RENDER_COND DM_GAME_RENDER_COND
+#else
+#define NR_RENDER_COND 0
+#endif
+enum { RQ_PER = 64, RQ_END = RQ_PER - 1 };   // (counter report queries per submission: nr_report_counter)
+static int rts_on(void);
 #include "../tex/nvn_fmt_vk.h"
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -111,6 +120,7 @@ static void init_once(void) {
                    else NLOG("[RED] the device has neither Vulkan 1.3 nor VK_KHR_dynamic_rendering: this renderer needs one"); }
 #ifdef __ANDROID__
     dext[nde++] = "VK_KHR_swapchain";
+    if ((N.dtiming = has_ext(ep, ne, "VK_GOOGLE_display_timing"))) dext[nde++] = "VK_GOOGLE_display_timing";
 #endif
     if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host") && !getenv("DM_NR_NO_HOST_IMPORT"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
@@ -138,6 +148,7 @@ static void init_once(void) {
     if (N.custom_border) CHAIN(fcb);
     if (N.divisor) CHAIN(fvd);
     nrv.vkGetPhysicalDeviceFeatures2(N.pd, &f2);
+    N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
     N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
@@ -234,24 +245,105 @@ static void sub_make(nr_sub *s) {
     VkCommandBuffer cbs[2]; VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 };
     nrv.vkAllocateCommandBuffers(N.dev, &ai, cbs); s->cb = s->cb0 = cbs[0]; s->pre = s->pre0 = cbs[1];
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; nrv.vkCreateFence(N.dev, &fi, NULL, &s->fence);
+    if (rts_on()) { VkQueryPoolCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = RQ_PER }; if (nrv.vkCreateQueryPool(N.dev, &ri, NULL, &s->rq)) s->rq = VK_NULL_HANDLE; }
     { const char *e = getenv("DM_NR_GPUTIME"); if (!(e && !strcmp(e, "0")) && N.props.limits.timestampPeriod > 0) {
-        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 }; nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->qp); } }
+        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 128 }; nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->qp); } }
 }
 static float g_gpu_ms[300]; static int g_gpu_n; static double g_gpu_last = -1;
 static int fcmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
+static void pass_time(nr_sub *s);
+// ---------- The GPU time of each game frame (mtl_gpu_ms: the game layer's frame pacing and render scale read it) ----------
+enum { GRING = 64 };
+static struct { _Atomic uint64_t frame; _Atomic int pending; _Atomic uint64_t ns; } g_fr[GRING];
+static _Atomic uint64_t g_cur_frame;
+void nr_set_frame(uint64_t f) { atomic_store(&g_cur_frame, f); }
+uint64_t nr_cur_frame(void) { return atomic_load(&g_cur_frame); }
+void nr_frame_gpu_pending(uint64_t f, int d) {
+    unsigned k = f % GRING;
+    if (d > 0 && atomic_load(&g_fr[k].frame) != f) { atomic_store(&g_fr[k].frame, f); atomic_store(&g_fr[k].ns, 0); atomic_store(&g_fr[k].pending, 0); }
+    if (atomic_load(&g_fr[k].frame) == f) atomic_fetch_add(&g_fr[k].pending, d);
+}
+static void nr_frame_gpu_add(uint64_t f, double ms) { unsigned k = f % GRING; if (atomic_load(&g_fr[k].frame) == f) atomic_fetch_add(&g_fr[k].ns, (uint64_t)(ms * 1e6)); }
+double nr_gpu_ms(uint64_t f) {   // -1 while the frame is unknown or not finished, as the older engine answers
+    unsigned k = f % GRING; if (atomic_load(&g_fr[k].frame) != f || atomic_load(&g_fr[k].pending) > 0 || !atomic_load(&g_fr[k].ns)) return -1;
+    return atomic_load(&g_fr[k].ns) / 1e6;
+}
 static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a line with its spread
+    pass_time(s);
     if (!s->qp || !s->qon) return; s->qon = 0;
-    uint64_t t[2]; if (nrv.vkGetQueryPoolResults(N.dev, s->qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
-    double ms = (double)(t[1] - t[0]) * N.props.limits.timestampPeriod / 1e6; if (ms < 0 || ms > 10000) return;
+    uint64_t t[128]; int n = s->nq; if (n < 1 || n > 64) return;
+    if (nrv.vkGetQueryPoolResults(N.dev, s->qp, 0, (uint32_t)n * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
+    double ms = 0; for (int i = 0; i < n; i++) ms += (double)(t[2 * i + 1] - t[2 * i]) * N.props.limits.timestampPeriod / 1e6;   // (the parts' own times: not the gaps where the GPU waited for the next part)
+    if (ms < 0 || ms > 10000) return;
+    nr_frame_gpu_add(s->frame, ms);
     g_gpu_last = ms; g_gpu_ms[g_gpu_n++] = (float)ms;
     if (g_gpu_n == 300) { float c[300]; memcpy(c, g_gpu_ms, sizeof c); qsort(c, 300, sizeof *c, fcmp); NLOG("gpu time per submission: p50 %.2f / p95 %.2f / max %.2f ms (300)", c[150], c[285], c[299]); g_gpu_n = 0; }
 }
 double nr_gpu_last_ms(void) { return g_gpu_last; }
+// ---------- DM_NR_PASSGPU=1: each pass's GPU time, summed by its place in the submission; every 300 submissions the costliest passes ----------
+static int passgpu_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PASSGPU"); v = e && strcmp(e, "0") && N.props.limits.timestampPeriod > 0; } return v; }
+static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static int g_pt_subs;
+void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df) {
+    nr_sub *s = g_nr_sub; if (!s || !passgpu_on()) return;
+    if (!s->pq) { VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 512 }; if (nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->pq)) return; }
+    if (s->npq == 0) nrv.vkCmdResetQueryPool(cb, s->pq, 0, 512);
+    if (s->npq >= 256) return;
+    s->pl[s->npq].w = w; s->pl[s->npq].h = h; s->pl[s->npq].cf = cf; s->pl[s->npq].df = df;
+    nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2); s->pq_open = 1;
+}
+void nr_pass_ts_end(VkCommandBuffer cb, uint32_t draws) {
+    nr_sub *s = g_nr_sub; if (!s || !s->pq || !s->pq_open || s->npq >= 256) return;
+    nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2 + 1); s->pl[s->npq].draws = draws; s->npq++; s->pq_open = 0;
+}
+static int ptcmp(const void *a, const void *b) { double x = g_pt[*(const int *)a].sum, y = g_pt[*(const int *)b].sum; return x < y ? 1 : x > y ? -1 : 0; }
+static void pass_time(nr_sub *s) {
+    if (!s->pq || !s->npq) return;
+    uint64_t t[512]; int n = s->npq; s->npq = 0;
+    if (nrv.vkGetQueryPoolResults(N.dev, s->pq, 0, (uint32_t)n * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
+    for (int i = 0; i < n; i++) { double ms = (double)(t[2 * i + 1] - t[2 * i]) * N.props.limits.timestampPeriod / 1e6; if (ms < 0 || ms > 1000) continue;
+        g_pt[i].sum += ms; g_pt[i].n++; g_pt[i].w = s->pl[i].w; g_pt[i].h = s->pl[i].h; g_pt[i].cf = s->pl[i].cf; g_pt[i].df = s->pl[i].df; g_pt[i].draws = s->pl[i].draws; }
+    if (++g_pt_subs < 300) return;
+    int idx[256], m = 0; double all = 0; for (int i = 0; i < 256; i++) if (g_pt[i].n) { idx[m++] = i; all += g_pt[i].sum / g_pt_subs; }
+    qsort(idx, (size_t)m, sizeof *idx, ptcmp);
+    NLOG("pass GPU times over %d submissions: %d passes, %.2f ms a submission in passes; the costliest:", g_pt_subs, m, all);
+    for (int k = 0; k < m && k < 12; k++) { int i = idx[k];
+        NLOG("   pass %3d: %.2f ms (%ux%u colour %u depth %u, %u draws)", i, g_pt[i].sum / g_pt_subs, g_pt[i].w, g_pt[i].h, g_pt[i].cf, g_pt[i].df, g_pt[i].draws); }
+    memset(g_pt, 0, sizeof g_pt); g_pt_subs = 0;
+}
+// ---------- Counter reports with the GPU's own time, as the older engine writes them (nvn_vk.c report_ts_*): Game Freak's engines time their GPU work by the reports
+// around it and lower their own 3D render scale when it runs long (Legends: Arceus up to 0.8 x 0.7, Sword / Shield 0.8). A report's time is the submission's completion
+// less the GPU time from the report to the submission's end, on the guest's 19.2 MHz clock (614.4 MHz with DM_GPU_TS=614). DM_NR_REPORT_TS=0: the CPU's time at completion
+
+uint64_t guest_ns(void) __attribute__((weak)); int dm_gpu_ts614(void) __attribute__((weak));
+static uint64_t g_rt_last;
+static int rts_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_REPORT_TS"); v = !(e && !strcmp(e, "0")) && N.props.limits.timestampPeriod > 0; } return v; }
+static uint64_t guest_ticks(void) {
+    uint64_t g = guest_ns ? guest_ns() : 0; if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+    return dm_gpu_ts614 && dm_gpu_ts614() ? g * 384 / 625 : g * 12 / 625;
+}
+void nr_report_counter(void *addr, uint32_t type, int in_pass) {
+    nr_sub *s = g_nr_sub; uint32_t q = 0;
+    if (s && s->rq && s->nrq < RQ_END) { q = (uint32_t)++s->nrq; if (in_pass) s->rq_pend++; else nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->rq, q - 1); }
+    nr_cpu_write_at_end(addr, 2, (type & 0xffffu) | q << 16);
+}
+void nr_report_flush(VkCommandBuffer cb) {   // (never inside a pass: on a tiler a timestamp there can take the pass out of tile memory)
+    nr_sub *s = g_nr_sub; if (!s || !s->rq) return;
+    for (; s->rq_pend; s->rq_pend--) nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->rq, (uint32_t)(s->nrq - s->rq_pend));
+}
+static uint64_t report_time(nr_sub *s, uint32_t q, uint64_t now) {
+    uint64_t t[2];
+    if (nrv.vkGetQueryPoolResults(N.dev, s->rq, q - 1, 1, 8, &t[0], 8, VK_QUERY_RESULT_64_BIT) || nrv.vkGetQueryPoolResults(N.dev, s->rq, RQ_END, 1, 8, &t[1], 8, VK_QUERY_RESULT_64_BIT) || t[1] < t[0]) return now;
+    uint64_t back = (uint64_t)((double)(t[1] - t[0]) * N.props.limits.timestampPeriod * (dm_gpu_ts614 && dm_gpu_ts614() ? 384.0 : 12.0) / 625.0);
+    return back < now ? now - back : now;
+}
 static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its events, then it is free
-    gpu_time(s);
+    gpu_time(s); nr_frame_gpu_pending(s->frame, -1);
     for (int i = 0; i < s->ncw; i++) { nr_cpu_write *w = &s->cw[i];
         if (w->mode == 1) __atomic_fetch_add((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST);
-        else if (w->mode == 2) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t r[2] = { 0, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec }; memcpy(w->ptr, r, 16); }
+        else if (w->mode == 2) {   // a counter report: occlusion counts are not measured (reported as visible, as the older engine does); timestamps on the guest's clock
+            uint32_t type = w->value & 0xffffu, q = w->value >> 16; uint64_t t = guest_ticks();
+            if (q && s->rq) t = report_time(s, q, t); if (t < g_rt_last) t = g_rt_last; g_rt_last = t;
+            uint64_t r[2] = { type == 1 /* SAMPLES_PASSED */ ? 0xffffu : (type == 0 || type == 0x10) && !NR_RENDER_COND ? t : 0, t }; memcpy(w->ptr, r, 16); }
         else __atomic_store_n((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST); }
     s->ncw = 0; s->busy = 0; if (s->value > g_fence_done) g_fence_done = s->value;
 }
@@ -295,6 +387,40 @@ void nr_barrier_all(VkCommandBuffer cb) {
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
+// ---------- A submission's pool resets off the render thread: a helper waits for its fence and resets its command and descriptor pools, so the next use of the
+// slot finds them ready. OFF by default (DM_NR_ASYNC_RESET=1 turns it on): on the S25+ (Adreno 830) it made the render thread SLOWER, Shield Route 4 replay thread
+// 8.47 s per 10 s with it against 7.54-7.62 without (alternating runs of one build, cool phone; the driver seems to give the freed memory back late or lock against
+// the recording), although vkResetCommandPool shows as ~8 % of the render thread in profiles. Kept for other drivers to try.
+// Slots are never destroyed and the pools are only touched between nr_sub_begin and nr_sub_commit, which wait for the helper first.
+static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;
+static int g_rring[NSUB], g_rst[NSUB]; static unsigned g_rhead, g_rtail;   // g_rst: 0 = reset at next use, 1 = queued for the helper, 2 = reset done
+static int areset_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ASYNC_RESET"); v = e && *e && strcmp(e, "0"); } return v; }
+static void pools_reset(nr_sub *s) {
+    nrv.vkResetCommandPool(N.dev, s->pool, 0);
+    for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
+}
+static void *reset_main(void *a) {
+    (void)a; pthread_mutex_lock(&g_rmu);
+    for (;;) {
+        while (g_rhead == g_rtail) pthread_cond_wait(&g_rcv, &g_rmu);
+        int i = g_rring[g_rhead % NSUB]; pthread_mutex_unlock(&g_rmu);
+        VkResult r = nrv.vkWaitForFences(N.dev, 1, &g_subs[i].fence, VK_TRUE, UINT64_MAX);   // (fences complete in submission order: the queue's head is the next to finish)
+        if (r == VK_SUCCESS) pools_reset(&g_subs[i]);
+        pthread_mutex_lock(&g_rmu); g_rst[i] = r == VK_SUCCESS ? 2 : 0; g_rhead++; pthread_cond_broadcast(&g_rcv);
+    }
+    return NULL;
+}
+static void reset_queue(nr_sub *s) {   // (at commit, under g_smu: a slot is queued at most once until its next nr_sub_begin, so the ring of NSUB never overflows)
+    static int started, ok; int i = (int)(s - g_subs);
+    if (!started) { started = 1; pthread_t t; ok = !pthread_create(&t, NULL, reset_main, NULL); if (ok) pthread_detach(t); NLOG("pool resets on a helper thread%s", ok ? "" : ": [RED] thread not started, on the render thread"); }
+    if (!ok) return;
+    pthread_mutex_lock(&g_rmu); g_rst[i] = 1; g_rring[g_rtail++ % NSUB] = i; pthread_cond_signal(&g_rcv); pthread_mutex_unlock(&g_rmu);
+}
+static void reset_take(nr_sub *s) {   // at the slot's next use: wait for the helper if it is still on it, or reset here
+    int i = (int)(s - g_subs), done = 0;
+    pthread_mutex_lock(&g_rmu); while (g_rst[i] == 1) pthread_cond_wait(&g_rcv, &g_rmu); done = g_rst[i] == 2; g_rst[i] = 0; pthread_mutex_unlock(&g_rmu);
+    if (!done) pools_reset(s);
+}
 void nr_sub_begin(void) {
     nr_init(); if (!N.dev) return;
 #ifndef __ANDROID__
@@ -304,13 +430,14 @@ void nr_sub_begin(void) {
     nr_sub *s = &g_subs[g_subi]; g_subi = (g_subi + 1) % NSUB;
     if (!s->pool) sub_make(s);
     sub_poll(s, UINT64_MAX);
-    nrv.vkResetCommandPool(N.dev, s->pool, 0);
-    for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
+    reset_take(s);
     s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0;
     for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi);
-    if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 2); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); }
+    s->frame = nr_cur_frame(); nr_frame_gpu_pending(s->frame, 1);
+    if (s->rq) { nrv.vkCmdResetQueryPool(s->cb, s->rq, 0, RQ_PER); s->nrq = s->rq_pend = 0; }
+    if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 128); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); s->nq = 0; }
     g_nr_sub = s;
 }
 static VkCommandBuffer sub_spare(nr_sub *s) {
@@ -325,6 +452,7 @@ void nr_sub_split(void) {
     nr_sub *s = g_nr_sub; if (!s) return;
     if (s->spi + 2 > 64) return;
     VkCommandBuffer ncb = sub_spare(s), npre = sub_spare(s); if (!ncb || !npre) return;
+    int ts = s->qp && s->nq < 63; if (ts) { nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2 + 1); s->nq++; }
     nrv.vkEndCommandBuffer(s->cb);
     VkCommandBuffer cbs[2]; uint32_t n = 0;
     if (s->pre_used) { nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre); cbs[n++] = s->pre; }
@@ -335,12 +463,14 @@ void nr_sub_split(void) {
     s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi);
+    if (ts) nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2);
 }
 uint64_t nr_sub_splits(void) { return g_splits; }
 uint64_t nr_sub_commit(void) {
     nr_sub *s = g_nr_sub; if (!s) return g_fence_next - 1;
     nr_exec_flush();
-    if (s->qp) { nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qp, 1); s->qon = 1; }
+    if (s->rq && s->nrq) { nr_report_flush(s->cb); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->rq, RQ_END); }
+    if (s->qp && s->nq < 64) { nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2 + 1); s->nq++; s->qon = 1; }
     nrv.vkEndCommandBuffer(s->cb);
     VkCommandBuffer cbs[2]; uint32_t n = 0;
     if (s->pre_used) { nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre); cbs[n++] = s->pre; }
@@ -350,6 +480,7 @@ uint64_t nr_sub_commit(void) {
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
     s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
+    if (!r && areset_on()) reset_queue(s);   // (a failed submit never signals its fence: reset at the next use instead)
     pthread_mutex_unlock(&g_smu);
     return s->value;
 }

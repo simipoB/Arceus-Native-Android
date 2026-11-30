@@ -26,6 +26,7 @@ void nr_debug_img_stats(void);
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path) {
     nr_finish(); nr_debug_img_stats();
     nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return 0;
+    nr_img_read(x);
     NLOG("golden: shot of %p (%ux%u, format %d, gpu %d)", (const void *)x->mem, x->w, x->h, x->fmt, x->gpu);
     int32_t cx = 0, cy = 0; uint32_t w = x->w, h = x->h;
     if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; w = (uint32_t)crop[2]; h = (uint32_t)crop[3]; }
@@ -132,3 +133,6 @@ static void img_stats(nr_img *x, void *u) {
     nrv.vkDestroyBuffer(N.dev, rb, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
 }
 void nr_debug_img_stats(void) { if (getenv("DM_NR_IMGSTATS")) nr_img_each(img_stats, NULL); }
+
+// golden_play DM_GOLDEN_REPEAT: a present between repeated frames, as nr_present marks it (the shown texture read; the next frame's passes numbered from 0)
+void nr_golden_frame_mark(const tex_t *t) { nr_img *x = nr_img_for(t); if (x) nr_img_read(x); nr_exec_frame_end(); }

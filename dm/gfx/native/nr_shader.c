@@ -131,6 +131,9 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     if (st == 0 || st == 4) patch(&code, &ns, spv_init_outputs);   // (vertex, tess eval)
     spv_io_masks(code, ns / 4, &s->in_mask, &s->out_mask);
     if (st == 1) spv_frag_outputs(code, ns / 4, s->out_cls);
+    if (st == 1) {   // DM_NR_FS_RELAXED=1 / 2 (a test, off): fragment float math 16 bits would not break marked RelaxedPrecision (Adreno and Mali run it at about twice the rate)
+        static int lv = -1; if (lv < 0) { const char *e = getenv("DM_NR_FS_RELAXED"); lv = e ? atoi(e) : 0; if (lv) NLOG("fragment shaders: RelaxedPrecision level %d (DM_NR_FS_RELAXED)", lv); }
+        if (lv > 0) { size_t nw; unsigned nr = 0; uint32_t *rc = spv_relaxed(code, ns / 4, lv, &nw, &nr); if (rc) { free(code); code = rc; ns = nw * 4; } } }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ns, .pCode = code };
     if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &s->mod)) { NLOG("[RED] shader %s: module not made", hex); free(code); free(s); return NULL; }
     if (st == 0 && (s->tf_stride[0] | s->tf_stride[1] | s->tf_stride[2] | s->tf_stride[3])) {   // transform feedback: the capture variant
@@ -288,10 +291,21 @@ static VkPipeline pso_make(const nr_pkey *k) {
 typedef struct pent { nr_pkey k; VkPipeline p; struct pent *next; } pent;
 enum { PHASH = 8192 };
 static pent *g_ps[PHASH];
-static uint32_t key_hash(const void *k, size_t n) { const uint8_t *b = k; uint32_t h = 2166136261u; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; } return h; }
+_Static_assert(sizeof(nr_pkey) % 8 == 0, "nr_pkey is hashed 8 bytes at a time");
+static uint32_t key_hash(const nr_pkey *k) {   // (8 bytes a step: the key is ~720 bytes and hashed on every draw)
+    const uint64_t *w = (const uint64_t *)k; uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof *k / 8; i++) { h ^= w[i]; h *= 0x100000001b3ull; h ^= h >> 29; }
+    return (uint32_t)(h ^ h >> 32);
+}
 static uint64_t g_npso;
+static VkPipeline nr_pso_find(const nr_pkey *k);
+static __thread nr_pkey t_lastk; static __thread VkPipeline t_lastp; static __thread int t_last_ok;   // (the last pipeline this thread got: most draws repeat the state before them)
 VkPipeline nr_pso_get(const nr_pkey *k) {
-    uint32_t h = key_hash(k, sizeof *k) % PHASH;
+    if (t_last_ok && !memcmp(&t_lastk, k, sizeof *k)) return t_lastp;
+    VkPipeline r = nr_pso_find(k); t_lastk = *k; t_lastp = r; t_last_ok = 1; return r;
+}
+static VkPipeline nr_pso_find(const nr_pkey *k) {
+    uint32_t h = key_hash(k) % PHASH;
     pthread_mutex_lock(&g_shmu);
     for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) { pthread_mutex_unlock(&g_shmu); return e->p; }
     pthread_mutex_unlock(&g_shmu);
