@@ -5,6 +5,7 @@
 // The record context ctx (on the caller's stack, set up by main+0x2a9cc04): +0x10 the NVNcommandBuffer; +0x2b8 index size, +0x2c0 the index buffer's ring entry
 //   (16 bytes, cached), +0x2d0 NVN index type, +0x2d8 its GPU address, +0x358 the current primitive.
 #include "gr.h"
+#include "gr_cl.h"
 #include <string.h>
 
 #define CTX_CB(ctx) (*(void **)((uint8_t *)(ctx) + 0x10))
@@ -28,6 +29,7 @@ void arc_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const ui
 
 // main+0x2aaa8b0: the only draw executor (every draw and dispatch of the renderer). d: the DrawCall (+0x58 index buffer, +0x60 index bits, +0x64 the NVN primitive,
 //   +0x68 point size, +0x6c line width, +0x70 count, +0x74 instances, +0x78 first vertex / base vertex, +0x7c first index, +0x80 base instance, +0x84.. dispatch, +0x90 compute)
+static uint64_t arc_index_address(const uint8_t *d, uint8_t *ctx, const uint8_t *ib);
 void arc_draw(const uint8_t *d, uint8_t *ctx) {
     void *cb = CTX_CB(ctx);
     if (d[0x90]) { GR_GFN(0x42f0d18, void (*)(void *, uint32_t, uint32_t, uint32_t))(cb, *(const uint32_t *)(d + 0x84), *(const uint32_t *)(d + 0x88), *(const uint32_t *)(d + 0x8c)); return; }
@@ -43,7 +45,15 @@ void arc_draw(const uint8_t *d, uint8_t *ctx) {
         else GR_GFN(0x42f0cb0, void (*)(void *, uint32_t, uint32_t, uint32_t))(cb, *(const uint32_t *)(ctx + 0x358), v0, count);
         return;
     }
-    // the index buffer's entry for this frame: its ring index (the device's frame counter, +0x98 → +0x138, modulo the ring's count at +0xa0; a mask for 1 or 2), resolved by main+0x2ac0470
+    uint64_t addr = arc_index_address(d, ctx, ib);
+    uint32_t p = *(const uint32_t *)(ctx + 0x358), t = *(const uint32_t *)(ctx + 0x2d0);
+    if (inst >= 2) GR_GFN(0x42f0cd0, void (*)(void *, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))(cb, p, t, count, addr, v0, *(const uint32_t *)(d + 0x80), inst);
+    else if (v0) GR_GFN(0x42f0cc0, void (*)(void *, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))(cb, p, t, count, addr, v0);
+    else GR_GFN(0x42f0cb8, void (*)(void *, uint32_t, uint32_t, uint32_t, uint64_t))(cb, p, t, count, addr);
+}
+// the index buffer's entry for this frame: its ring index (the device's frame counter, +0x98 → +0x138, modulo the ring's count at +0xa0; a mask for 1 or 2), resolved by
+//   main+0x2ac0470, cached in ctx as the game does (+0x2c0 the entry, +0x2d8 its address, +0x2d0 the NVN index type, +0x2b8 the index size); the first index's address
+static uint64_t arc_index_address(const uint8_t *d, uint8_t *ctx, const uint8_t *ib) {
     uint64_t fc = *(const uint64_t *)(*(const uint8_t *const *)(ib + 0x98) + 0x138); uint32_t rn = *(const uint32_t *)(ib + 0xa0);
     uint64_t ri = rn <= 2 ? fc & (uint64_t)(uint32_t)(rn - 1) : fc % rn;
     const uint8_t *e = GR_FN(0x2ac0470, const uint8_t *(*)(int64_t, const void *))((int64_t)(int32_t)ri, ib + 0x58);
@@ -57,9 +67,42 @@ void arc_draw(const uint8_t *d, uint8_t *ctx) {
         *(uint32_t *)(ctx + 0x2b8) = bits >> 3;
     }
     uint32_t first = *(const uint32_t *)(d + 0x7c);
-    uint64_t addr = *(const uint64_t *)(ctx + 0x2d8) + (uint64_t)*(const uint32_t *)(ctx + 0x2b8) * first;
-    uint32_t p = *(const uint32_t *)(ctx + 0x358), t = *(const uint32_t *)(ctx + 0x2d0);
-    if (inst >= 2) GR_GFN(0x42f0cd0, void (*)(void *, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))(cb, p, t, count, addr, v0, *(const uint32_t *)(d + 0x80), inst);
-    else if (v0) GR_GFN(0x42f0cc0, void (*)(void *, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))(cb, p, t, count, addr, v0);
-    else GR_GFN(0x42f0cb8, void (*)(void *, uint32_t, uint32_t, uint32_t, uint64_t))(cb, p, t, count, addr);
+    return *(const uint64_t *)(ctx + 0x2d8) + (uint64_t)*(const uint32_t *)(ctx + 0x2b8) * first;
+}
+
+// ---------- Stage 2 (DM_GR=2): the same functions recording gr's own commands into the list the command buffer records into (gr_rec.c gr_nvn_put); a command buffer
+//   that is not recording into gr goes through the stage 1 version. The values are what the NVN calls above would have recorded (hle_nvn.c), so gr runs the same
+//   draws; line width and point size are left out as the host's NVN leaves them (the shader gives the point size) ----------
+void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload);
+void arcl_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *buf) {
+    if (!buf[0] || !bits) return;
+    const uint8_t *obj = *(const uint8_t *const *)(buf + 8); void *nb = *(void *const *)(obj + 0x20);
+    for (uint32_t bit = 1; bit <= bits; bit <<= 1) {
+        if (!(bits & bit)) continue;
+        uint32_t st = arc_stage(bit); void *cb = CTX_CB(ctx); uint64_t a = *(const uint64_t *)(obj + 0x40);
+        uint64_t n = GR_GFN(0x42f04a0, uint64_t (*)(void *))(nb);   // (nvnBufferGetSize: the host's own buffer, a query)
+        grc_buf *g = gr_nvn_put(cb, GRC_CONSTANT_BUFFER, sizeof *g);
+        if (g) *g = (grc_buf){ slot, (int32_t)st, a, n };
+        else GR_GFN(0x42f0c18, void (*)(void *, uint32_t, int32_t, uint64_t, uint64_t))(cb, st, slot, a, n);
+        if (bit == 0x80000000u) break;
+    }
+}
+void arcl_draw(const uint8_t *d, uint8_t *ctx) {
+    void *cb = CTX_CB(ctx);
+    if (d[0x90]) {
+        grc_dispatch *g = gr_nvn_put(cb, GRC_DISPATCH, sizeof *g); if (!g) { arc_draw(d, ctx); return; }
+        *g = (grc_dispatch){ *(const int32_t *)(d + 0x84), *(const int32_t *)(d + 0x88), *(const int32_t *)(d + 0x8c) }; return; }
+    uint32_t prim = *(const uint32_t *)(d + 0x64);
+    const uint8_t *ib = *(const uint8_t *const *)(d + 0x58);
+    uint32_t count = *(const uint32_t *)(d + 0x70), inst = *(const uint32_t *)(d + 0x74), v0 = *(const uint32_t *)(d + 0x78), bi = *(const uint32_t *)(d + 0x80);
+    if (!ib) {
+        grc_draw *g = gr_nvn_put(cb, GRC_DRAW, sizeof *g); if (!g) { arc_draw(d, ctx); return; }
+        *(uint32_t *)(ctx + 0x358) = prim;
+        *g = inst >= 2 ? (grc_draw){ (int32_t)prim, (int32_t)count, (int32_t)v0, (int32_t)inst, (int32_t)bi } : (grc_draw){ (int32_t)prim, (int32_t)count, (int32_t)v0, 1, 0 };
+        return; }
+    grc_draw_indexed *g = gr_nvn_put(cb, GRC_DRAW_INDEXED, sizeof *g); if (!g) { arc_draw(d, ctx); return; }
+    *(uint32_t *)(ctx + 0x358) = prim;
+    uint64_t addr = arc_index_address(d, ctx, ib);
+    int32_t t = *(const int32_t *)(ctx + 0x2d0);
+    *g = inst >= 2 ? (grc_draw_indexed){ (int32_t)prim, t, (int32_t)count, (int32_t)v0, (int32_t)inst, (int32_t)bi, addr } : (grc_draw_indexed){ (int32_t)prim, t, (int32_t)count, (int32_t)v0, 1, 0, addr };
 }

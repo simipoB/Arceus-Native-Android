@@ -14,6 +14,7 @@ typedef struct { uint64_t off; int64_t sword_d; uint32_t check; void *fn; const 
 typedef struct { int mode, game; gr_hook_t h; } gr_hook_m;   // (game: 1 Sword / Shield 1.3.2 (Sword by the shift), 3 Legends: Arceus 1.1.1)
 // stage 1, Legends: Arceus (gr_api_arc.c)
 void arc_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *buf); void arc_draw(const uint8_t *d, uint8_t *ctx);
+void arcl_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *buf); void arcl_draw(const uint8_t *d, uint8_t *ctx);   // (stage 2)
 // stage 2 (gr_rec.c)
 void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c); void grl_finalize(uint8_t *o, void *device); void grl_begin(uint8_t *o); void grl_end(uint8_t *o);
 void grl_dispatch(void *o, int32_t x, int32_t y, int32_t z); void grl_draw(void *o, uint32_t prim, int32_t count, int32_t first);

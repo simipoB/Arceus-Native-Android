@@ -52,3 +52,5 @@
     { 2, 1, { 0x189d9c0, -144, 0x74d1cadd, (void *)grl_blit, "grl_blit" } },
     { 1, 3, { 0x2a9cd4c, 0, 0xd5e6301e, (void *)arc_bind_uniform_buffer, "arc_bind_uniform_buffer" } },
     { 1, 3, { 0x2aaa8b0, 0, 0x3661be24, (void *)arc_draw, "arc_draw" } },
+    { 2, 3, { 0x2a9cd4c, 0, 0xd5e6301e, (void *)arcl_bind_uniform_buffer, "arcl_bind_uniform_buffer" } },
+    { 2, 3, { 0x2aaa8b0, 0, 0x3661be24, (void *)arcl_draw, "arcl_draw" } },
