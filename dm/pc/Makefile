@@ -56,7 +56,20 @@ $(OUT)/libnr.a: $(NROBJ) $(NRHELP) $(MOOBJ)
 $(OUT)/golden_play_native: $(OUT)/obj/golden_play.o $(OUT)/libnr.a
 	$(CC) -o $@ $^ $(LIBS)
 native: $(OUT)/golden_play_native
+# golden_play_gr: the same player through the game renderer's executor (dm/gfx/gr: gr_exec.c, gr_vk.c) on the native renderer (gr_shim.c in place of nr_shim.c)
+#   bash build.sh gr
+GR = ../gfx/gr
+GRSRC = $(GR)/gr_exec.c $(GR)/gr_vk.c
+GROBJ = $(patsubst %.c,$(OUT)/grobj/%.o,$(notdir $(GRSRC))) $(OUT)/grobj/gr_shim.o
+NRNOSHIM = $(filter-out $(OUT)/nobj/nr_shim.o,$(NROBJ))
+$(OUT)/grobj/%.o: $(GR)/%.c $(GEN) $(wildcard $(GR)/*.h) $(NR)/nr.h
+	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -I$(NR) -I$(GR) -c $< -o $@
+$(OUT)/grobj/gr_shim.o: gr_shim.c $(GEN) $(NR)/nr.h
+	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -I$(NR) -c $< -o $@
+$(OUT)/golden_play_gr: $(OUT)/obj/golden_play.o $(GROBJ) $(NRNOSHIM) $(NRHELP) $(MOOBJ)
+	$(CC) -o $@ $^ $(LIBS)
+gr: $(OUT)/golden_play_gr
 clean:
 	rm -rf $(OUT)
 -include $(wildcard $(OUT)/obj/*.d $(OUT)/nobj/*.d)
-.PHONY: all clean native
+.PHONY: all clean native gr
