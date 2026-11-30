@@ -101,6 +101,7 @@ typedef struct {
     VkDescriptorPool dp[64]; int ndp, dpi;
     VkCommandBuffer cb0, pre0, spare[64]; int nspare, spi;   // split submissions (nr_sub_split): the first pair, and further command buffers from the same pool
     VkQueryPool pq; int npq, pq_open; struct { uint32_t w, h, cf, df, draws; } pl[256];   // DM_NR_PASSGPU: a timestamp pair around each pass, and what the pass was
+    VkQueryPool rq; int nrq, rq_pend;   // counter reports' GPU timestamps (nr_report_counter): one per report, the last query ends the submission
     VkQueryPool qp; int qon, nq; uint64_t frame;   // GPU time: a timestamp pair around each part of the submission (nr_sub_split), summed; the game's frame it belongs to   // GPU time: a timestamp at the start and the end of the submission (DM_NR_GPUTIME, on by default)
     nr_cpu_write *cw; int ncw, capcw;   // event writes done by the CPU once the GPU has passed this submission (add mode, memory outside pools)
 } nr_sub;
@@ -123,6 +124,8 @@ void nr_finish(void);
 uint64_t nr_last_fence(void);
 uint64_t nr_next_fence(void);   // the fence value the submission being recorded will get
 void nr_cpu_write_at_end(void *ptr, uint32_t mode, uint32_t value);
+void nr_report_counter(void *addr, uint32_t type, int in_pass);   // a counter report {value, timestamp}: the GPU's time where it was recorded (inside a pass: when it ends)
+void nr_report_flush(VkCommandBuffer cb);                         // a pass ended: the timestamps of the reports recorded in it
 void nr_init(void);
 
 // ---------- Images (nr_tex.c) ----------

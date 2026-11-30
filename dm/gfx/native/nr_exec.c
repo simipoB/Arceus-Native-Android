@@ -48,7 +48,7 @@ static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need; }
 static int g_pidx; static uint64_t g_st_skipped, g_st_late;
 static void pass_end(void) {
     if (!P.open) { if (!pend_any()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: a pass of their own)
-    nrv.vkCmdEndRendering(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0)); nr_barrier_all(CB()); P.open = 0;
+    nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0)); nr_barrier_all(CB()); P.open = 0;
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
         x->wr_p = P.pidx + 1; x->wr_s = (uint8_t)s; x->wr_skipped = P.skip[s];
         if (P.pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[P.pidx][s]; uint32_t f = s == 8 ? P.dfmt : P.cfmt[s];
@@ -552,7 +552,7 @@ static void op(uint32_t o, const void *a) {
     switch (o) {
     case OP_SIGNAL_EVENT: { uint64_t pv; uint32_t mode, v; memcpy(&pv, a, 8); memcpy(&mode, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
         nr_cpu_write_at_end((void *)(uintptr_t)pv, mode == NVN_EVENT_SIGNAL_MODE_ADD ? 1 : 0, v); break; }
-    case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); nr_cpu_write_at_end((void *)(uintptr_t)ad, 2, 0); break; }
+    case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); break; }
     case OP_RESET_COUNTER: break;
     case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); if (s) { s->fence = nr_next_fence(); s->fenced = 1; } break; }
     case OP_COPY_B2B: { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); copy_b2b(s, d, n); break; }

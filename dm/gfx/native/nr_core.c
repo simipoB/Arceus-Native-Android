@@ -2,6 +2,14 @@
 #define _GNU_SOURCE 1
 #include "nr.h"
 #include <stdatomic.h>
+#include "game_profile.h"   // (DM_GAME_RENDER_COND)
+#ifdef DM_GAME_RENDER_COND
+#define NR_RENDER_COND DM_GAME_RENDER_COND
+#else
+#define NR_RENDER_COND 0
+#endif
+enum { RQ_PER = 64, RQ_END = RQ_PER - 1 };   // (counter report queries per submission: nr_report_counter)
+static int rts_on(void);
 #include "../tex/nvn_fmt_vk.h"
 #include <dlfcn.h>
 #include <stdarg.h>
@@ -235,6 +243,7 @@ static void sub_make(nr_sub *s) {
     VkCommandBuffer cbs[2]; VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 };
     nrv.vkAllocateCommandBuffers(N.dev, &ai, cbs); s->cb = s->cb0 = cbs[0]; s->pre = s->pre0 = cbs[1];
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; nrv.vkCreateFence(N.dev, &fi, NULL, &s->fence);
+    if (rts_on()) { VkQueryPoolCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = RQ_PER }; if (nrv.vkCreateQueryPool(N.dev, &ri, NULL, &s->rq)) s->rq = VK_NULL_HANDLE; }
     { const char *e = getenv("DM_NR_GPUTIME"); if (!(e && !strcmp(e, "0")) && N.props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 128 }; nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->qp); } }
 }
@@ -299,11 +308,40 @@ static void pass_time(nr_sub *s) {
         NLOG("   pass %3d: %.2f ms (%ux%u colour %u depth %u, %u draws)", i, g_pt[i].sum / g_pt_subs, g_pt[i].w, g_pt[i].h, g_pt[i].cf, g_pt[i].df, g_pt[i].draws); }
     memset(g_pt, 0, sizeof g_pt); g_pt_subs = 0;
 }
+// ---------- Counter reports with the GPU's own time, as the older engine writes them (nvn_vk.c report_ts_*): Game Freak's engines time their GPU work by the reports
+// around it and lower their own 3D render scale when it runs long (Legends: Arceus up to 0.8 x 0.7, Sword / Shield 0.8). A report's time is the submission's completion
+// less the GPU time from the report to the submission's end, on the guest's 19.2 MHz clock (614.4 MHz with DM_GPU_TS=614). DM_NR_REPORT_TS=0: the CPU's time at completion
+
+uint64_t guest_ns(void) __attribute__((weak)); int dm_gpu_ts614(void) __attribute__((weak));
+static uint64_t g_rt_last;
+static int rts_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_REPORT_TS"); v = !(e && !strcmp(e, "0")) && N.props.limits.timestampPeriod > 0; } return v; }
+static uint64_t guest_ticks(void) {
+    uint64_t g = guest_ns ? guest_ns() : 0; if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+    return dm_gpu_ts614 && dm_gpu_ts614() ? g * 384 / 625 : g * 12 / 625;
+}
+void nr_report_counter(void *addr, uint32_t type, int in_pass) {
+    nr_sub *s = g_nr_sub; uint32_t q = 0;
+    if (s && s->rq && s->nrq < RQ_END) { q = (uint32_t)++s->nrq; if (in_pass) s->rq_pend++; else nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->rq, q - 1); }
+    nr_cpu_write_at_end(addr, 2, (type & 0xffffu) | q << 16);
+}
+void nr_report_flush(VkCommandBuffer cb) {   // (never inside a pass: on a tiler a timestamp there can take the pass out of tile memory)
+    nr_sub *s = g_nr_sub; if (!s || !s->rq) return;
+    for (; s->rq_pend; s->rq_pend--) nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->rq, (uint32_t)(s->nrq - s->rq_pend));
+}
+static uint64_t report_time(nr_sub *s, uint32_t q, uint64_t now) {
+    uint64_t t[2];
+    if (nrv.vkGetQueryPoolResults(N.dev, s->rq, q - 1, 1, 8, &t[0], 8, VK_QUERY_RESULT_64_BIT) || nrv.vkGetQueryPoolResults(N.dev, s->rq, RQ_END, 1, 8, &t[1], 8, VK_QUERY_RESULT_64_BIT) || t[1] < t[0]) return now;
+    uint64_t back = (uint64_t)((double)(t[1] - t[0]) * N.props.limits.timestampPeriod * (dm_gpu_ts614 && dm_gpu_ts614() ? 384.0 : 12.0) / 625.0);
+    return back < now ? now - back : now;
+}
 static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its events, then it is free
     gpu_time(s); nr_frame_gpu_pending(s->frame, -1);
     for (int i = 0; i < s->ncw; i++) { nr_cpu_write *w = &s->cw[i];
         if (w->mode == 1) __atomic_fetch_add((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST);
-        else if (w->mode == 2) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t r[2] = { 0, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec }; memcpy(w->ptr, r, 16); }
+        else if (w->mode == 2) {   // a counter report: occlusion counts are not measured (reported as visible, as the older engine does); timestamps on the guest's clock
+            uint32_t type = w->value & 0xffffu, q = w->value >> 16; uint64_t t = guest_ticks();
+            if (q && s->rq) t = report_time(s, q, t); if (t < g_rt_last) t = g_rt_last; g_rt_last = t;
+            uint64_t r[2] = { type == 1 /* SAMPLES_PASSED */ ? 0xffffu : (type == 0 || type == 0x10) && !NR_RENDER_COND ? t : 0, t }; memcpy(w->ptr, r, 16); }
         else __atomic_store_n((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST); }
     s->ncw = 0; s->busy = 0; if (s->value > g_fence_done) g_fence_done = s->value;
 }
@@ -363,6 +401,7 @@ void nr_sub_begin(void) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi);
     s->frame = nr_cur_frame(); nr_frame_gpu_pending(s->frame, 1);
+    if (s->rq) { nrv.vkCmdResetQueryPool(s->cb, s->rq, 0, RQ_PER); s->nrq = s->rq_pend = 0; }
     if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 128); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); s->nq = 0; }
     g_nr_sub = s;
 }
@@ -395,6 +434,7 @@ uint64_t nr_sub_splits(void) { return g_splits; }
 uint64_t nr_sub_commit(void) {
     nr_sub *s = g_nr_sub; if (!s) return g_fence_next - 1;
     nr_exec_flush();
+    if (s->rq && s->nrq) { nr_report_flush(s->cb); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->rq, RQ_END); }
     if (s->qp && s->nq < 64) { nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2 + 1); s->nq++; s->qon = 1; }
     nrv.vkEndCommandBuffer(s->cb);
     VkCommandBuffer cbs[2]; uint32_t n = 0;
