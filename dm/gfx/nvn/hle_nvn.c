@@ -1944,6 +1944,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
+    { extern uint64_t gr_draws_total(void) __attribute__((weak)); if (gr_draws_total) dr += gr_draws_total(); }   // (the game renderer's draws too, DM_GR=2: they reach no backend counter)
     ld_present(dr - prev_draw);   // (the load detector: this present's draws)
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);

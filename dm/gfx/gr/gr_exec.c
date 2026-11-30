@@ -435,3 +435,6 @@ void gr_exec_nvn_end(void) {
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",
         (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
 }
+// the draws gr made so far (hle_nvn.c's load detector counts them with the renderer's: a frame of the game renderer is not a loading screen)
+uint64_t gr_draws_total(void);
+uint64_t gr_draws_total(void) { return g_draws; }
