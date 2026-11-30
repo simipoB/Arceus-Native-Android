@@ -90,9 +90,11 @@ void grl_call(void *o, const void *other) {
     PUT(l, GRC_CALL, grc_call)->list = gr_list_of(other);
 }
 // main+0x18a2c20: queue ExecuteCommand (queue, command buffer object, fence): the frame's list runs; the fence follows the submission (gr_exec)
-void grl_execute(void *queue, const void *o, void *fence) {
-    (void)queue; (void)fence;
+void grl_execute(void *queue, const void *o, uint8_t *fence) {
     const gr_list *l = gr_list_of(o); if (l) gr_exec_submit(l);
+    // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
+    //   queue fence takes the last submission's fence, which is gr's (a sync object, not a draw)
+    if (fence) { *(void **)(fence + 8) = fence + 0x10; GR_NVN(0x2614a70, void (*)(void *, void *, int, int))(*(void **)((uint8_t *)queue + 8), fence + 0x10, 0, 1); }
 }
 
 // ---------- the game's enum translations (main+0x18a2330.. in its nn::gfx block) ----------

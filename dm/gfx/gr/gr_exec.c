@@ -42,6 +42,8 @@ static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step
     for (; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
     return h;
 }
+// the NVN barrier bits an nn::gfx flush / invalidate stands for (as its NVN backend: +0x189def0 / +0x189df20)
+static uint32_t barrier_bits(int op, uint32_t f) { return op == GRC_FLUSH ? ((f & 0x49c0) ? 1u : 0u) : (((f >> 6) & 0x48) | ((f & 0x4020) ? 0x10u : 0) | ((f & 0x2050) ? 0x20u : 0)); }
 static int g_dirty = 1;   // the state changed since the state hash was last taken
 static uint64_t g_sk;
 static int pass_begin(const p_clear_ds *cds) {
@@ -214,6 +216,7 @@ static int cacheable_walk(const gr_list *l) {
         case GRC_NEXT: { const uint8_t *nx; memcpy(&nx, h + 1, 8); p = nx; continue; }
         case GRC_RT: case GRC_CLEAR_COLOR: case GRC_CLEAR_DS: case GRC_COPY_BUFFER: case GRC_COPY_IMAGE: case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER:
         case GRC_BLIT: case GRC_RESOLVE: case GRC_DISPATCH: case GRC_TIMESTAMP: return 0;
+        case GRC_FLUSH: case GRC_INVALIDATE: if (barrier_bits(h->op, ((const grc_bits *)(h + 1))->bits)) return 0; break;   // (a barrier ends the pass: not inside a secondary)
         case GRC_CALL: { const grc_call *c = (const void *)(h + 1); if (c->list && !cacheable(c->list)) return 0; break; }
         case GRC_NVN: { op_hdr oh; memcpy(&oh, h + 1, sizeof oh);
             if (oh.op == OP_CALL) { uint64_t n; memcpy(&n, (const uint8_t *)(h + 1) + sizeof oh, 8); if (n && !nvn_list_cacheable((const uint8_t *)(uintptr_t)n, 0)) return 0; }
@@ -287,7 +290,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
         if (!P.open && !pass_begin(NULL)) break;
         if (!P.sec && !(P.sec = gr_vk_secondary_begin())) break;
         gr_vk_clear(P.sec, &S, h->op == OP_CLEAR_COLOR ? a : NULL, h->op == OP_CLEAR_DS ? a : NULL); } break;
-    case OP_BARRIER: if (!state_only && !into && !P.open) gr_vk_barrier((uint32_t)*(const int32_t *)a); break;
+    case OP_BARRIER: if (!state_only && !into) { uint32_t bits = (uint32_t)*(const int32_t *)a; if (bits) { if (P.open) pass_end(); else gr_vk_barrier(bits); } } break;
     case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
     case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
     case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
@@ -349,9 +352,9 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_DRAW_INDEXED: if (!state_only) { const grc_draw_indexed *d = a;
             p_draw_idx di = { d->prim, d->itype, d->count, d->base_vertex, d->base_instance, d->instances, d->ib, 0, 0, 0, 0 }; draw_in(into, NULL, &di); } break;
         case GRC_DISPATCH: if (!state_only && !into) { const grc_dispatch *d = a; outside(); p_dispatch pd = { d->x, d->y, d->z, 0, 0 }; gr_vk_dispatch(&S, &B, &pd); } break;
-        case GRC_FLUSH: case GRC_INVALIDATE: if (!state_only && !into && !P.open) {   // (inside a pass the pass's own dependencies order the work; at its end the native renderer barriers everything)
-            uint32_t f = ((const grc_bits *)a)->bits, bits = h->op == GRC_FLUSH ? ((f & 0x49c0) ? 1u : 0u) : (((f >> 6) & 0x48) | ((f & 0x4020) ? 0x10u : 0) | ((f & 0x2050) ? 0x20u : 0));
-            if (bits) gr_vk_barrier(bits); } break;
+        case GRC_FLUSH: case GRC_INVALIDATE: if (!state_only && !into) {   // (a barrier ends the open pass, so what follows sees its writes, as the native renderer does; outside a pass, a barrier)
+            uint32_t bits = barrier_bits(h->op, ((const grc_bits *)a)->bits);
+            if (bits) { if (P.open) pass_end(); else gr_vk_barrier(bits); } } break;
         case GRC_CLEAR_DS: if (!state_only && !into) { const grc_clear_ds *c = a;   // as the NVN backend: depth-only targets, a full scissor, then the clear (as the pass's load)
             set_rt_views(0, NULL, c->view); S.sc[0][0] = S.sc[0][1] = 0; S.sc[0][2] = S.sc[0][3] = 0x7fffffff; S.nsc = S.nsc < 1 ? 1 : S.nsc;
             p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; pass_begin(&cd); } break;

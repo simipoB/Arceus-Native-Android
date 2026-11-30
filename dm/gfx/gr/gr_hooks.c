@@ -3,6 +3,8 @@
 #include "gr.h"
 #include "gr_api.h"
 #include <stdlib.h>
+#include <string.h>
+#include "../../host/dm.h"
 
 uint8_t *g_gr_main;
 int g_gr_game;
@@ -29,7 +31,7 @@ void grl_invalidate_memory(void *o, uint32_t bits); void grl_write_timestamp(voi
 void grl_resolve(void *o, const uint8_t *dst, int32_t a2, const void *a3, const uint8_t *src_view); void grl_call(void *o, const void *other);
 void grl_copy_image(void *o, const void *dst, const int32_t *dsub, int32_t x, int32_t y, int32_t z, const void *src, const int32_t *sreg);
 void grl_buffer_to_image(void *o, const void *dst_tex, const void *src_buf, const int32_t *reg); void grl_image_to_buffer(void *o, const void *dst_buf, const void *src_tex, const int32_t *reg);
-void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, const int32_t *sreg, uint32_t flags); void grl_execute(void *queue, const void *o, void *fence);
+void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, const int32_t *sreg, uint32_t flags); void grl_execute(void *queue, const void *o, uint8_t *fence);
 
 static const gr_hook_m k_hooks[] = {
 #include "gr_hooks.inc"
@@ -38,6 +40,8 @@ const gr_hook_t *gr_hook_table(int *n);
 const gr_hook_t *gr_hook_table(int *n) {
     static gr_hook_t sel[sizeof k_hooks / sizeof k_hooks[0] + 1]; int k = 0;
     const char *e = getenv("DM_GR"); int mode = e ? atoi(e) : 0;
+    if (mode == 2) { const char *r = getenv("DM_RENDERER");   // (gr draws on the native renderer's device: the old engine would show none of it)
+        if (!r || strcmp(r, "native")) { LOG("[RED] DM_GR=2 needs DM_RENDERER=native (the game renderer draws on the native renderer): not applied"); *n = 0; return NULL; } }
     for (unsigned i = 0; i < sizeof k_hooks / sizeof k_hooks[0]; i++) if (k_hooks[i].mode == mode) sel[k++] = k_hooks[i].h;
     *n = k; return sel;
 }
