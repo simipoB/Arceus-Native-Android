@@ -16,6 +16,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <unistd.h>
 
 // ---------- State ----------
@@ -464,10 +465,22 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn);
 void gr_exec_submit(const gr_list *l) {
     if (!gr_vk_frame_begin || !gr_vk_draw) { static int once; if (!once++) LOG("[RED] DM_GR=2: no Vulkan side yet (gr_vk.c / nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw); return; }
     { static int nx = -1; if (nx < 0) nx = getenv("DM_GR_NOEXEC") != NULL; if (nx) return; }   // (diagnosis: recorded through gr, never run: does a problem come from the recording or the execution?)
+    struct timespec t0, t1, t2; clock_gettime(CLOCK_MONOTONIC, &t0);
     pthread_mutex_lock(&g_submit_mu);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     { static int tids[8], nt; int me = (int)gettid(), seen = 0; for (int i = 0; i < nt; i++) seen |= tids[i] == me;   // (each thread that submits, once: is the frame's work submitted from more than one?)
       if (!seen && nt < 8) { tids[nt++] = me; LOG("[gr] submissions from thread %d (%d so far)", me, nt); } }
+    uint64_t d0 = g_draws, b0 = g_misses;
     submit_locked(l, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+    {   // (where a frame's time goes in gr: recording and running the lists, and waiting for another thread's submission; each 300 submissions)
+        static uint64_t ns_run, ns_wait, nd, nb, ns_max; static int n;
+        uint64_t run = (uint64_t)(t2.tv_sec - t1.tv_sec) * 1000000000ull + (uint64_t)(t2.tv_nsec - t1.tv_nsec), wait = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+        ns_run += run; ns_wait += wait; nd += g_draws - d0; nb += g_misses - b0; if (run > ns_max) ns_max = run;
+        if (++n == 60) { LOG("[gr] last 60 submissions: %.2f ms each in gr (longest %.1f), %.2f ms waiting for another's, %llu draws and %llu secondaries made each",
+                              ns_run / 60e6, ns_max / 1e6, ns_wait / 60e6, (unsigned long long)(nd / 60), (unsigned long long)(nb / 60));
+            n = 0; ns_run = ns_wait = nd = nb = ns_max = 0; }
+    }
     pthread_mutex_unlock(&g_submit_mu);
 }
 static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr list, or an NVN command list: SiGfx's own, submitted through an nn::gfx object)
