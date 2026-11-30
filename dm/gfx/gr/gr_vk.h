@@ -36,6 +36,7 @@ __attribute__((weak)) void gr_vk_pass_end(void);
 __attribute__((weak)) gr_vk_cb *gr_vk_secondary_begin(void);            // inherits the open pass's formats
 __attribute__((weak)) void gr_vk_secondary_end(gr_vk_cb *cb);
 __attribute__((weak)) void gr_vk_execute(gr_vk_cb *cb);                // into the open pass
+__attribute__((weak)) int  gr_vk_cb_uses(const gr_vk_cb *cb, int kind, int id);   // it bound descriptor ID id (kind 0 texture, 1 sampler), or may have (a filter)
 __attribute__((weak)) int  gr_vk_cb_volatile(const gr_vk_cb *cb);      // it read the game's memory while recorded: good for this frame only
 __attribute__((weak)) void gr_vk_secondary_free(gr_vk_cb *cb);        // the native renderer frees it once the GPU has finished every submission that used it
 // Work inside a secondary

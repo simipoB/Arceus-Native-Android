@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 // ---------- State ----------
@@ -436,6 +437,24 @@ static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER;
 //   secondary may hold it (a load frees pools, and makes new ones at the same addresses): the cache empties at the next submission (S25+ 11-30: crashes in the
 //   driver's vkCmdExecuteCommands and vkCmdDrawIndexed during the first field load)
 static uint64_t g_pool_gen;
+// Descriptor IDs whose content changed (hle_nvn.c reg_note), the last 1024: a kept secondary that bound one of them goes at the next submission, the others stay.
+//   Emptying the whole cache at every change re-recorded everything ~70 times in 300 field frames while textures streamed (S25+ 11-30: 430 ms frames)
+static struct { int kind, id; } g_chg[1024]; static _Atomic uint64_t g_nchg; static pthread_mutex_t g_chg_mu = PTHREAD_MUTEX_INITIALIZER;
+void gr_note_reg_change(int kind, int id);
+void gr_note_reg_change(int kind, int id) { pthread_mutex_lock(&g_chg_mu); uint64_t n = atomic_load(&g_nchg); g_chg[n & 1023].kind = kind; g_chg[n & 1023].id = id; atomic_store(&g_nchg, n + 1); pthread_mutex_unlock(&g_chg_mu); }
+static uint64_t g_chg_dropped;
+static void cache_drop_changed(void) {   // (under g_submit_mu)
+    static uint64_t seen; uint64_t n = atomic_load(&g_nchg); if (n == seen) return;
+    pthread_mutex_lock(&g_chg_mu);
+    int all = n - seen > 1024 || !gr_vk_cb_uses;
+    for (int i = 0; i < CH; i++) { cache_ent **pp = &g_cache[i];
+        while (*pp) { cache_ent *d = *pp; int hit = all;
+            for (uint64_t k = seen; !hit && k < n; k++) hit = gr_vk_cb_uses(d->cb, g_chg[k & 1023].kind, g_chg[k & 1023].id);
+            if (hit) { *pp = d->next; gr_vk_secondary_free(d->cb); free(d); g_ncache--; g_chg_dropped++; } else pp = &d->next; } }
+    pthread_mutex_unlock(&g_chg_mu);
+    if (all) g_cache_drops++;
+    seen = n;
+}
 void gr_pool_del_begin(void);
 void gr_pool_del_begin(void) { pthread_mutex_lock(&g_submit_mu); g_pool_gen++; }
 void gr_pool_del_end(void);
@@ -453,10 +472,10 @@ void gr_exec_submit(const gr_list *l) {
 static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr list, or an NVN command list: SiGfx's own, submitted through an nn::gfx object)
     static int init; if (!init++) state_reset();
     gr_vk_frame_begin();
-    // a descriptor ID now holds something else (hle_nvn.c reg_note): every kept secondary may sample the old one, so all go
-    { extern uint64_t dm_nvn_reg_changes(void) __attribute__((weak)); static uint64_t seen; uint64_t ch = dm_nvn_reg_changes ? dm_nvn_reg_changes() : 0;
+    {   // a descriptor ID now holds something else (hle_nvn.c reg_note): the kept secondaries that bound it go (cache_drop_changed); a pool gone: all go
       static uint64_t pseen; int pool_went = g_pool_gen != pseen; pseen = g_pool_gen;   // (a pool went: as a descriptor change)
-      if (ch != seen || pool_went) { seen = ch; for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_ncache = 0; g_cache_drops++; } }
+      cache_drop_changed();
+      if (pool_went) { for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_ncache = 0; g_cache_drops++; } }
     if (!(++g_sub_no & 31) || g_ncache > CACHE_MAX) cache_evict();
     g_built_sub = 0;
     P.open = 0; P.sec = NULL;
@@ -465,8 +484,8 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr lis
     gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
     g_ntransient = 0;
-    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline; cache emptied %llu times (descriptor IDs changed) (totals); %d kept now",
-        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls, (unsigned long long)g_cache_drops, g_ncache);
+    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline; cache emptied %llu times, %llu dropped for a changed descriptor ID (totals); %d kept now",
+        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls, (unsigned long long)g_cache_drops, (unsigned long long)g_chg_dropped, g_ncache);
 }
 
 // ---------- NVN command lists as a submission (the PC golden player, golden_play_gr: a recording's NVN lists run through gr's executor and gr_vk, to check

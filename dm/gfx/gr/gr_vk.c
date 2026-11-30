@@ -29,11 +29,16 @@ struct gr_vk_cb {
     gr_dset *sets; int nsets, capsets;
     gr_chunk *arena;
     int volatile_;            // read the game's memory at record time: not to be kept past its frame
+    uint64_t ids[4];          // the texture and sampler descriptor IDs it bound, as a 256-bit filter (gr_vk_cb_uses: kept until one of them changes)
     uint64_t fence;           // freed once this submission is done (set at free)
     struct gr_vk_cb *next;
 };
 int gr_vk_cb_volatile(const gr_vk_cb *cb);
 int gr_vk_cb_volatile(const gr_vk_cb *cb) { return cb && cb->volatile_; }
+static unsigned id_bit(int kind, int id) { return (unsigned)(((uint64_t)(uint32_t)id * 2 + (unsigned)kind) * 0x9e3779b97f4a7c15ull >> 56); }
+static void cb_id(gr_vk_cb *c, int kind, int id) { if (id) { unsigned b = id_bit(kind, id); c->ids[b >> 6] |= 1ull << (b & 63); } }
+int gr_vk_cb_uses(const gr_vk_cb *cb, int kind, int id);
+int gr_vk_cb_uses(const gr_vk_cb *cb, int kind, int id) { unsigned b = id_bit(kind, id); return cb && (cb->ids[b >> 6] >> (b & 63) & 1); }
 
 static VkDescriptorPool g_dpools[256]; static int g_ndpool;
 static VkDescriptorPool dpool_new(void) {
@@ -313,6 +318,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
             else if (h->skind == NS_UBO) sid = (int)(ubo_word(c, B, st, h->sreg, h->soff) >> 20);
             else if (h->skind == NS_ID) sid = h->sreg;
             VkSampler smp = VK_NULL_HANDLE;
+            cb_id(c, 0, tid); cb_id(c, 1, sid);
             VkImageView v = nr_tex_view(tid, r, storage, &smp, sid);
             if (g_logdraw) { tex_t tt; view_t vv; int hv = 0; int ok = tid && nr_treg(tid, &tt, &vv, &hv);
                 NLOG("   st %d %s: tid %d (%p) sid %d %s fmt %#x %ux%u target %d%s view fmt %#x, shader dim %d arr %d depth %d class %d", st, r->name, tid, ok ? (const void *)tt.mem : NULL, sid, v ? "view" : "DUMMY", ok ? tt.d.format : 0, ok ? tt.d.width : 0, ok ? tt.d.height : 0, ok ? tt.d.target : -1,
@@ -324,7 +330,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
         case SPV_RES_SAMP: ii[nw] = (VkDescriptorImageInfo){ nr_dummy_samp(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
         case SPV_RES_TBUF: case SPV_RES_IBUF: {
             int tid = r->kind == SPV_RES_IBUF ? (h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0) : (h->reg < 128 ? (int)(B->tex[st][h->reg] & 0xfffff) : 0);
-            bv[nw] = nr_tex_bview(tid, r->sclass); w[nw].pTexelBufferView = &bv[nw]; nw++; break;
+            cb_id(c, 0, tid); bv[nw] = nr_tex_bview(tid, r->sclass); w[nw].pTexelBufferView = &bv[nw]; nw++; break;
         }
         }
     }

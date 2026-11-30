@@ -352,7 +352,8 @@ static void reg_note(int kind, int id, const void *obj, const void *v, size_t vn
     pthread_mutex_lock(&mu);
     if (id >= cap[kind]) { int nc = id * 2 + 1024; uint64_t *nl = realloc(last[kind], sizeof *nl * (size_t)nc); if (!nl) { pthread_mutex_unlock(&mu); return; }
         memset(nl + cap[kind], 0, sizeof *nl * (size_t)(nc - cap[kind])); last[kind] = nl; cap[kind] = nc; }
-    if (last[kind][id] != k) { last[kind][id] = k; atomic_fetch_add_explicit(&g_reg_changes, 1, memory_order_relaxed); }
+    extern void gr_note_reg_change(int kind, int id) __attribute__((weak));   // (which ID: gr drops only the secondaries that used it)
+    if (last[kind][id] != k) { last[kind][id] = k; atomic_fetch_add_explicit(&g_reg_changes, 1, memory_order_relaxed); if (gr_note_reg_change) gr_note_reg_change(kind, id); }
     pthread_mutex_unlock(&mu);
 }
 // A texture the CPU wrote: the renderer uploads it again where it is next bound; the game renderer (DM_GR=2) is told too, since secondaries it keeps bind it
