@@ -432,9 +432,10 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     int bias_on = S->poly.offset_en & (k.poly == 1 ? 2 : k.poly == 2 ? 1 : 4);
     nrv.vkCmdSetDepthBias(cb, bias_on ? S->po.units : 0, bias_on ? S->po.clamp : 0, bias_on ? S->po.factor : 0);
     nrv.vkCmdSetBlendConstants(cb, S->blend_color);
-    nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_vmask[1]);
-    nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_wmask[1]);
-    nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S->st_ref[1]);
+    if (nr_fmt_stencil((VkFormat)k.dfmt)) {   // (only with a stencil target, as nr_exec.c: setting them without one is invalid, VUID 08608)
+        nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_vmask[1]);
+        nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_wmask[1]);
+        nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S->st_ref[1]); }
     if (getenv("DM_DYNLOG")) { NLOG("   dyn vp %g %g %g %g dr %g %g sc %d %d %u %u bias %d %g %g %g st %x/%x %x/%x %u/%u bc %g %g %g %g sop %u %u %u %u / %u %u %u %u dt %u dw %u dcmp %u st %u", v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bias_on, S->po.units, S->po.clamp, S->po.factor, S->st_vmask[0], S->st_vmask[1], S->st_wmask[0], S->st_wmask[1], S->st_ref[0], S->st_ref[1], S->blend_color[0], S->blend_color[1], S->blend_color[2], S->blend_color[3], k.sop[0][0], k.sop[0][1], k.sop[0][2], k.sop[0][3], k.sop[1][0], k.sop[1][1], k.sop[1][2], k.sop[1][3], k.dt, k.dw, k.dcmp, k.st);
       for (int s2 = 0; s2 < 2; s2++) for (int q = 0; q < 16; q++) if (B->ubo[s2][q].addr) NLOG("   ubo %d %d %#llx %llu", s2, q, (unsigned long long)B->ubo[s2][q].addr, (unsigned long long)B->ubo[s2][q].size);
       for (int q = 0; q < 16; q++) if (B->vbuf[q]) NLOG("   vb %d %#llx", q, (unsigned long long)B->vbuf[q]); }
