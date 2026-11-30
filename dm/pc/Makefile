@@ -39,7 +39,24 @@ $(OUT)/synth/%.spv: ../gfx/golden/synth/%
 	@mkdir -p $(dir $@); $(GLSLC) --target-env=vulkan1.0 -o $@ $<
 $(OUT)/golden_synth: $(OUT)/obj/golden_synth.o $(OUT)/libnvnvk.a $(SYNTH_SH)
 	$(CC) -o $@ $(OUT)/obj/golden_synth.o $(OUT)/libnvnvk.a $(LIBS)
+# The native renderer (dm/gfx/native, a separate backend over the same mtl_* API): libnr.a and golden_play_native, the same player drawing through it.
+#   bash build.sh native        (not part of 'all': the old engine's tools build whatever state dm/gfx/native is in)
+# Until dm/gfx/native/nr_api.c exists, nr_stub.c stands in for it (builds, draws nothing).
+NR = ../gfx/native
+NRSRC = $(wildcard $(NR)/*.c) $(if $(wildcard $(NR)/nr_api.c),,nr_stub.c)
+NROBJ = $(patsubst %.c,$(OUT)/nobj/%.o,$(notdir $(NRSRC)))
+NRHELP = $(filter-out $(OUT)/obj/nvn_vk.o $(OUT)/obj/golden_rec.o,$(LIBOBJ))
+# (NRHELP: nvn_spv, nvn_tex, nvn_dirty, framecap_zip, tex/, pc_host; nothing in them needs the old engine)
+$(OUT)/nobj/%.o: $(NR)/%.c $(GEN)
+	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -I$(NR) -c $< -o $@
+$(OUT)/nobj/nr_stub.o: nr_stub.c $(GEN)
+	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/libnr.a: $(NROBJ) $(NRHELP) $(MOOBJ)
+	rm -f $@; ar rcs $@ $^
+$(OUT)/golden_play_native: $(OUT)/obj/golden_play.o $(OUT)/libnr.a
+	$(CC) -o $@ $^ $(LIBS)
+native: $(OUT)/golden_play_native
 clean:
 	rm -rf $(OUT)
--include $(wildcard $(OUT)/obj/*.d)
-.PHONY: all clean
+-include $(wildcard $(OUT)/obj/*.d $(OUT)/nobj/*.d)
+.PHONY: all clean native

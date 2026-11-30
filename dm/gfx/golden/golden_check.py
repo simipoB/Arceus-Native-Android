@@ -4,6 +4,10 @@
   golden_check.py run <folder> [--out DIR] [--threshold N] [--max-diff PCT] [--players DIR] [--only NAME...]
         PASS / FAIL / NEW (no expected picture yet) / ERROR per recording; exit 0 when all pass, 1 when any fails or is new, 2 on errors.
         Writes <out>/<name>.png (this run's picture) and, when they differ, <out>/<name>.diff.png (differing pixels red, the rest dimmed).
+  golden_check.py native <folder> [--out DIR] [--threshold N] [--max-diff PCT] [--players DIR] [--only NAME...] [--reuse-old]
+        The native renderer (dm/gfx/native; bash dm/pc/build.sh native): each recording through golden_play_native and through golden_play, one line each:
+        PASS / FAIL (native against the old engine's picture, within the tolerance), NOPIC (no picture), ERROR; the native picture against <name>.phone.png
+        and the old engine's against it are printed beside. Writes <out>/<name>.native.png, .old.png, .native-diff.png. Exit 0 when all pass.
   golden_check.py accept <folder> [--out DIR] [NAME...]
         This run's pictures become the expected ones: <folder>/<name>.expected.png (all of them, or the named ones).
   golden_check.py synth [--out DIR] [--title ID] [--players DIR]
@@ -121,9 +125,9 @@ def meta(path):
         if fl & 1: body = zlib.decompress(body)
     return dict(l.split('=', 1) for l in body.decode('utf-8', 'replace').splitlines() if '=' in l)
 
-def player_for(engine, players):
-    p = os.path.join(players, f'pc-{engine}', 'golden_play')
-    if not os.path.exists(p): raise FileNotFoundError(f'no player for engine {engine}: {p} (bash dm/pc/build.sh GAME={engine})')
+def player_for(engine, players, name='golden_play'):
+    p = os.path.join(players, f'pc-{engine}', name)
+    if not os.path.exists(p): raise FileNotFoundError(f'no player for engine {engine}: {p} (bash dm/pc/build.sh GAME={engine}' + (' native)' if name != 'golden_play' else ')'))
     return p
 
 def vk_env():
@@ -135,9 +139,9 @@ def vk_env():
     e.setdefault('DM_VK_ASYNC_PSO', '0')
     return e
 
-def play(rec, out_png, players, extra_env=None):
+def play(rec, out_png, players, extra_env=None, player='golden_play'):
     m = meta(rec); env = vk_env(); env.update(extra_env or {})
-    r = subprocess.run([player_for(m.get('engine', '?'), players), rec, out_png, '--quiet'], env=env, capture_output=True, text=True, timeout=1800)
+    r = subprocess.run([player_for(m.get('engine', '?'), players, player), rec, out_png, '--quiet'], env=env, capture_output=True, text=True, timeout=1800)
     return r.returncode, (r.stderr or '')[-4000:]
 
 def tolerance(folder, name, threshold, max_diff):
@@ -173,6 +177,43 @@ def cmd_run(a):
         bad += not ok
     print(f'{len(names)} recordings: {len(names) - bad - err} passed, {bad} failed or new, {err} errors')
     return 2 if err else 1 if bad else 0
+
+def cmd_native(a):
+    """Each recording through the native renderer (golden_play_native) and through the old engine (golden_play); the native picture against both and against the
+    phone's (<name>.phone.png). PASS: native within tolerance of the old engine's picture (the old engine's own match with the phone is printed beside it)."""
+    import time
+    os.makedirs(a.out, exist_ok=True); names = recordings(a.folder, a.only); res = {}
+    if not names: print(f'no recordings (.nxgold) in {a.folder}'); return 2
+    def cmp_line(x, y, th):
+        if not (os.path.exists(x) and os.path.exists(y)): return None, '-'
+        c = compare(png_read(x), png_read(y), th)
+        if c is None: return None, 'size differs'
+        nd, tot, mx, img = c; return (100.0 * nd / tot, img, png_read(y)[:2]), f'{100.0 * nd / tot:.3f}% (max {mx})'
+    for n in names:
+        rec, ph = os.path.join(a.folder, n + '.nxgold'), os.path.join(a.folder, n + '.phone.png')
+        nat, old = os.path.join(a.out, n + '.native.png'), os.path.join(a.out, n + '.old.png')
+        th, md = tolerance(a.folder, n, a.threshold, a.max_diff)
+        for p in (nat,) + (() if a.reuse_old and os.path.exists(old) else (old,)):
+            if os.path.exists(p): os.remove(p)
+        t0 = time.time()
+        try: rc, log = play(rec, nat, a.players, player='golden_play_native')
+        except Exception as e: print(f'ERROR {n}: {e}'); res[n] = 'ERROR'; continue
+        t_nat = time.time() - t0
+        if not (a.reuse_old and os.path.exists(old)):
+            try: play(rec, old, a.players)
+            except Exception as e: print(f'  ({n}: no old-engine picture: {e})')
+        if rc or not os.path.exists(nat):
+            tail = [l for l in log.splitlines() if l.strip()][-3:]
+            print(f'NOPIC {n}: the native renderer made no picture (exit {rc}, {t_nat:.1f} s)' + ''.join(f'\n        {l}' for l in tail)); res[n] = 'NOPIC'; continue
+        v_old, s_old = cmp_line(nat, old, th); _, s_ph = cmp_line(nat, ph, th); _, s_ref = cmp_line(old, ph, th)
+        ok = v_old is not None and v_old[0] <= md
+        if v_old and v_old[1]: png_write(os.path.join(a.out, n + '.native-diff.png'), *v_old[2], v_old[1])
+        print(f'{"PASS " if ok else "FAIL "} {n}: vs old engine {s_old}, vs phone {s_ph} (old engine vs phone {s_ref}); limit {md}% over {th}; {t_nat:.1f} s')
+        res[n] = 'PASS' if ok else 'FAIL'
+    k = sum(v == 'PASS' for v in res.values())
+    rest = ', '.join(f'{sum(x == v for x in res.values())} {v.lower()}' for v in ('FAIL', 'NOPIC', 'ERROR') if v in res.values())
+    print(f'native renderer: {k} of {len(names)} scenes pass' + (f' ({rest})' if rest else ''))
+    return 0 if k == len(names) else 1
 
 def cmd_accept(a):
     names = a.names or recordings(a.folder, None); n_ok = 0
@@ -541,6 +582,8 @@ def main():
     s = p.add_subparsers(dest='cmd', required=True)
     r = s.add_parser('run'); r.add_argument('folder'); r.add_argument('--out'); r.add_argument('--threshold', type=int, default=2); r.add_argument('--max-diff', type=float, default=0.1)
     r.add_argument('--players', default=PLAYERS); r.add_argument('--only', nargs='*')
+    n = s.add_parser('native'); n.add_argument('folder'); n.add_argument('--out'); n.add_argument('--threshold', type=int, default=2); n.add_argument('--max-diff', type=float, default=0.1)
+    n.add_argument('--players', default=PLAYERS); n.add_argument('--only', nargs='*'); n.add_argument('--reuse-old', action='store_true', help="keep an earlier run's old-engine pictures")
     c = s.add_parser('accept'); c.add_argument('folder'); c.add_argument('names', nargs='*'); c.add_argument('--out')
     y = s.add_parser('synth'); y.add_argument('--out', default=os.path.join(PLAYERS, 'golden-synth')); y.add_argument('--engine', default='01008DB008C2C000'); y.add_argument('--title')
     y.add_argument('--players', default=PLAYERS)
@@ -548,8 +591,8 @@ def main():
     b.add_argument('--threshold', type=int, default=2); b.add_argument('--max-diff', type=float, default=0.1)
     m = s.add_parser('mali'); m.add_argument('--out', default=os.path.join(PLAYERS, 'golden-mali')); m.add_argument('--engine', default='01008DB008C2C000'); m.add_argument('--title'); m.add_argument('--players', default=PLAYERS)
     a = p.parse_args()
-    if a.cmd in ('run', 'accept') and not a.out: a.out = os.path.join(a.folder, 'out')
-    sys.exit({'run': cmd_run, 'accept': cmd_accept, 'synth': cmd_synth, 'b10': cmd_b10, 'mali': cmd_mali}[a.cmd](a))
+    if a.cmd in ('run', 'accept', 'native') and not a.out: a.out = os.path.join(a.folder, 'out')
+    sys.exit({'run': cmd_run, 'native': cmd_native, 'accept': cmd_accept, 'synth': cmd_synth, 'b10': cmd_b10, 'mali': cmd_mali}[a.cmd](a))
 
 if __name__ == '__main__':
     main()
