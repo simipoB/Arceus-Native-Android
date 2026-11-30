@@ -221,8 +221,6 @@ static void walk_gr_w(const void *key, int depth, gr_vk_cb *into, int state_only
 static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w) {
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
-    if (g_dirty) { g_sk = hash(&S, sizeof S, hash(&B, sizeof B, 0xcbf29ce484222325ull)); g_dirty = 0; }
-    uint64_t sk = g_sk;
     // a list whose secondary was one-frame before is walked into the pass's own secondary: one more one-frame command buffer per call each frame was what
     //   a load made thousands of (Adreno: four mappings and ~240 KB each; S25+ 11-30 the driver's own allocations failed)
     gr_list *gl = w == walk_gr_w ? (gr_list *)key : NULL;
@@ -235,10 +233,14 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     //   ... and more: a list is called under a new state each time (the per-object constants rotate through buffers every frame), so the whole key, recording,
     //   targets and state, has to have been seen before (a table of recent key hashes): 827 made a submission even so, ~380 ms
     int first = gl && gl->seen_serial != serial; if (gl) gl->seen_serial = serial;
-    if (!first) { static uint64_t seen[1 << 14];
+    int inl = (gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws) || first;
+    // (the entry state's hash, ~17 KB of bindings, only for a call that may run a kept secondary: most are walked in and never need it)
+    uint64_t sk = 0;
+    if (!inl) { if (g_dirty) { g_sk = hash(&S, sizeof S, hash(&B, sizeof B, 0xcbf29ce484222325ull)); g_dirty = 0; } sk = g_sk; }
+    if (!inl) { static uint64_t seen[1 << 14];
         uint64_t fk = hash(&sk, 8, hash(&P.rt_key, 8, hash(&serial, 8, (uint64_t)(uintptr_t)key * 0x9e3779b97f4a7c15ull))) | 1;
-        uint64_t *slot = &seen[fk >> 50]; if (*slot != fk) { *slot = fk; first = 1; } }
-    if ((gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws) || first) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
+        uint64_t *slot = &seen[fk >> 50]; if (*slot != fk) { *slot = fk; inl = 1; } }
+    if (inl) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
     uint32_t hb = (uint32_t)(((uintptr_t)key >> 4) * 0x9e3779b97f4a7c15ull >> 52) & (CH - 1);
     cache_ent *e = g_cache[hb];
     while (e && !(e->l == key && e->serial == serial && e->rt_key == P.rt_key && e->state_key == sk)) e = e->next;
