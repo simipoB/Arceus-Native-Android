@@ -103,11 +103,12 @@ static void *cb_arena(gr_vk_cb *c, VkDeviceSize n, VkDeviceSize align, VkBuffer 
     return k->map + o;
 }
 // Freed secondaries' command buffers are begun again (the pool resets each one at its begin) rather than freed: the driver backs each with memory of its own
-static VkCommandBuffer g_cb_free[8192]; static int g_ncb_free;
+static VkCommandBuffer g_cb_free[1024]; static int g_ncb_free; static PFN_vkResetCommandBuffer p_vkResetCommandBuffer;   // (parked with their memory given back: RELEASE_RESOURCES)
 
 static gr_vk_cb *g_dead; static uint64_t g_frame_fence;
 static void cb_destroy(gr_vk_cb *c) {
-    if (c->cb) { if (g_ncb_free < (int)(sizeof g_cb_free / sizeof g_cb_free[0])) g_cb_free[g_ncb_free++] = c->cb; else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
+    if (c->cb) { if (p_vkResetCommandBuffer && g_ncb_free < (int)(sizeof g_cb_free / sizeof g_cb_free[0]) && p_vkResetCommandBuffer(c->cb, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS) g_cb_free[g_ncb_free++] = c->cb;
+        else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
     for (int i = 0; i < c->nsets; i++) p_vkFreeDescriptorSets(N.dev, c->sets[i].pool, 1, &c->sets[i].set);
     free(c->sets);
     for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; chunk_put(k); }
@@ -125,6 +126,7 @@ static int setup(void) {
     p_vkCmdExecuteCommands = (PFN_vkCmdExecuteCommands)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdExecuteCommands");
     p_vkFreeDescriptorSets = (PFN_vkFreeDescriptorSets)nrv.vkGetDeviceProcAddr(N.dev, "vkFreeDescriptorSets");
     p_vkDestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)nrv.vkGetDeviceProcAddr(N.dev, "vkDestroyDescriptorPool");
+    p_vkResetCommandBuffer = (PFN_vkResetCommandBuffer)nrv.vkGetDeviceProcAddr(N.dev, "vkResetCommandBuffer");
     VkCommandPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
     if (!p_vkCmdExecuteCommands || !p_vkFreeDescriptorSets || nrv.vkCreateCommandPool(N.dev, &ci, NULL, &g_pool) != VK_SUCCESS) { NLOG("[RED] DM_GR=2: no command pool for the game renderer"); return 0; }
     NLOG("[gr] the game renderer runs on the native renderer's device");

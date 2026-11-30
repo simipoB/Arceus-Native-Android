@@ -168,9 +168,22 @@ static void resolve(const grc_copy *c) {
 }
 
 // ---------- The walk ----------
-typedef struct cache_ent { const gr_list *l; uint64_t serial, rt_key, state_key; gr_vk_cb *cb; struct cache_ent *next; } cache_ent;
+typedef struct cache_ent { const gr_list *l; uint64_t serial, rt_key, state_key; gr_vk_cb *cb; struct cache_ent *next; uint64_t last; } cache_ent;
 enum { CH = 4096 };
 static cache_ent *g_cache[CH];
+// Kept secondaries go when unused for a while, and the oldest when there are too many: each holds the driver's own memory (on Adreno four mappings, 16 to
+//   128 KB: S25+ 11-30, about 6.8k kept in a field load took the process to its mapping limit). Lists called once (a load's) or under many states piled up
+static uint64_t g_sub_no; static int g_ncache;
+enum { CACHE_AGE = 240, CACHE_MAX = 1536 };
+static void cache_evict(void) {
+    uint64_t age = CACHE_AGE;
+    for (int pass = 0; pass < 6; pass++) {
+        for (int i = 0; i < CH; i++) { cache_ent **pp = &g_cache[i];
+            while (*pp) { cache_ent *d = *pp; if (g_sub_no - d->last > age) { *pp = d->next; gr_vk_secondary_free(d->cb); free(d); g_ncache--; } else pp = &d->next; } }
+        if (g_ncache <= CACHE_MAX) break;
+        age /= 2;   // (still too many: younger ones go too)
+    }
+}
 static uint64_t g_hits, g_misses, g_draws, g_inline_calls, g_cache_drops;
 static int cacheable(const gr_list *l);
 static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only);
@@ -192,7 +205,7 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     cache_ent *e = g_cache[hb];
     while (e && !(e->l == key && e->serial == serial && e->rt_key == P.rt_key && e->state_key == sk)) e = e->next;
     sec_flush();
-    if (e) { g_hits++; gr_vk_execute(e->cb); w(key, depth + 1, NULL, 1); return; }
+    if (e) { g_hits++; e->last = g_sub_no; gr_vk_execute(e->cb); w(key, depth + 1, NULL, 1); return; }
     g_misses++;
     gr_vk_cb *cb = gr_vk_secondary_begin(); if (!cb) return;
     w(key, depth + 1, cb, 0);
@@ -200,9 +213,9 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     if (gr_vk_cb_volatile && gr_vk_cb_volatile(cb)) { if (g_ntransient < 4096) g_transient[g_ntransient++] = cb; else gr_vk_secondary_free(cb); return; }   // (it read the game's memory: this frame only)
     // (stale entries for this list, from an older recording, go now; their secondaries are freed once the GPU is done with them: gr_vk_secondary_free)
     cache_ent **pp = &g_cache[hb];
-    while (*pp) { if ((*pp)->l == key && (*pp)->serial != serial) { cache_ent *d = *pp; *pp = d->next; gr_vk_secondary_free(d->cb); free(d); } else pp = &(*pp)->next; }
+    while (*pp) { if ((*pp)->l == key && (*pp)->serial != serial) { cache_ent *d = *pp; *pp = d->next; gr_vk_secondary_free(d->cb); free(d); g_ncache--; } else pp = &(*pp)->next; }
     e = malloc(sizeof *e); if (!e) return;
-    *e = (cache_ent){ key, serial, P.rt_key, sk, cb, g_cache[hb] }; g_cache[hb] = e;
+    *e = (cache_ent){ key, serial, P.rt_key, sk, cb, g_cache[hb], g_sub_no }; g_cache[hb] = e; g_ncache++;
 }
 static void walk_gr(const void *key, int depth, gr_vk_cb *into, int state_only) { walk(key, depth, into, state_only); }
 static void call(const gr_list *n, int depth, gr_vk_cb *into, int state_only) {
@@ -408,15 +421,16 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr lis
     gr_vk_frame_begin();
     // a descriptor ID now holds something else (hle_nvn.c reg_note): every kept secondary may sample the old one, so all go
     { extern uint64_t dm_nvn_reg_changes(void) __attribute__((weak)); static uint64_t seen; uint64_t ch = dm_nvn_reg_changes ? dm_nvn_reg_changes() : 0;
-      if (ch != seen) { seen = ch; for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_cache_drops++; } }
+      if (ch != seen) { seen = ch; for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_ncache = 0; g_cache_drops++; } }
+    if (!(++g_sub_no & 31) || g_ncache > CACHE_MAX) cache_evict();
     P.open = 0; P.sec = NULL;
     if (l) walk(l, 0, NULL, 0); else walk_nvn(nvn, 0, NULL, 0);
     pass_end();
     gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
     g_ntransient = 0;
-    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline; cache emptied %llu times (descriptor IDs changed) (totals)",
-        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls, (unsigned long long)g_cache_drops);
+    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline; cache emptied %llu times (descriptor IDs changed) (totals); %d kept now",
+        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls, (unsigned long long)g_cache_drops, g_ncache);
 }
 
 // ---------- NVN command lists as a submission (the PC golden player, golden_play_gr: a recording's NVN lists run through gr's executor and gr_vk, to check
