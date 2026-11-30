@@ -78,6 +78,55 @@ _nvn_prof_entry:
     add sp, sp, #240
     ret
 
+// Trace entry (the slot table points here when DM_NVN_TRACE is set): when the thunk comes in, x16 = this function's slot address, x30 = the game's call site (the thunk is a tail
+// jump), x29 = the game's frame pointer. Calls nvn_trace_c(i, x30, x29, x0, x1, x2) with the arguments saved, then the real implementation (nvn_real[i]) with them restored;
+// return values x0/x1, q0-q3 pass back unchanged. NVN functions pass no arguments on the stack (verified by the generator)
+    .globl _nvn_trace_entry
+    .p2align 2
+_nvn_trace_entry:
+    sub sp, sp, #240
+    stp x29, x30, [sp]
+    stp x0, x1, [sp, #16]
+    stp x2, x3, [sp, #32]
+    stp x4, x5, [sp, #48]
+    stp x6, x7, [sp, #64]
+    stp q0, q1, [sp, #96]
+    stp q2, q3, [sp, #128]
+    stp q4, q5, [sp, #160]
+    stp q6, q7, [sp, #192]
+    adrp x9, _nvn_slot@PAGE
+    add x9, x9, _nvn_slot@PAGEOFF
+    sub x16, x16, x9
+    lsr x16, x16, #4                 // Slot index i
+    str x16, [sp, #80]
+    mov x5, x2
+    mov x4, x1
+    mov x3, x0
+    mov x2, x29                      // (the game's frame pointer, before ours replaces it)
+    mov x1, x30
+    mov x0, x16
+    mov x29, sp
+    bl _nvn_trace_c
+    ldr x16, [sp, #80]
+    adrp x9, _nvn_real@PAGE
+    add x9, x9, _nvn_real@PAGEOFF
+    ldr x17, [x9, x16, lsl #3]
+    adrp x9, _nvn_slot@PAGE          // x16 back to the slot address (for the big-stack entry, as in nvn_prof_entry)
+    add x9, x9, _nvn_slot@PAGEOFF
+    add x16, x9, x16, lsl #4
+    ldp x0, x1, [sp, #16]
+    ldp x2, x3, [sp, #32]
+    ldp x4, x5, [sp, #48]
+    ldp x6, x7, [sp, #64]
+    ldp q0, q1, [sp, #96]
+    ldp q2, q3, [sp, #128]
+    ldp q4, q5, [sp, #160]
+    ldp q6, q7, [sp, #192]
+    blr x17
+    ldp x29, x30, [sp]
+    add sp, sp, #240
+    ret
+
 // Big-stack entry: when the thunk comes in, x16 = this function's slot address. Load nvn_big_real[i] into x16 and hand over to dm_bigstack_enter (dm/host/hle_bigstack.c):
 // on a guest thread stack it switches to this thread's big host stack before calling the implementation. The host's NVN implementations do Metal work when submitting, presenting and creating textures, and the Metal driver compiles internal programs (the fast-clear blit program, ...) on a deep stack,
 // which The Legend of Zelda: Breath of the Wild's render thread stack cannot hold (SIGBUS in the AGX compiler, at an address in the guest stack region). NVN functions pass no arguments on the stack (verified by the generator); x0-x8 / d0-d7 are enough

@@ -50,6 +50,7 @@ extern const char *nvn_names[NVN_NFUNC];
 extern void nvn_unimpl_entry(void);
 extern void nvn_prof_entry(void);
 extern void nvn_big_entry(void);
+extern void nvn_trace_entry(void);
 void *nvn_big_real[NVN_NFUNC];            // the real implementation of functions that run on the big host stack (nvn_entry.S nvn_big_entry)
 void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF: the real implementation called by the timing wrapper
 _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
@@ -59,6 +60,37 @@ uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
     unsigned i = (unsigned)(slot - nvn_slot);
     if (!g_unimpl_seen[i]++) LOG("[RED] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", nvn_names[i], x0, x1, x2);
     return 0;
+}
+
+// DM_NVN_TRACE (nvn_entry.S nvn_trace_entry): one line per NVN call in the frames asked for: frame, thread, function, its first three arguments, the game's call site and up to
+//   four callers by the frame-pointer chain, as module+offset (the map of the game's own renderer: which of its functions draws what into which target)
+__attribute__((weak)) int dm_addr_module(const void *p, char *out, size_t n);
+uint64_t dm_nvn_frame_count(void);
+void nvn_trace_c(uint64_t i, uint64_t lr, uint64_t fp, uint64_t x0, uint64_t x1, uint64_t x2);
+void nvn_trace_c(uint64_t i, uint64_t lr, uint64_t fp, uint64_t x0, uint64_t x1, uint64_t x2) {
+    static FILE *f; static long first = -1, nfr = 1; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static int done;
+    if (done) return;
+    uint64_t fr = dm_nvn_frame_count();
+    if (first < 0) { const char *e = getenv("DM_NVN_TRACE"); first = e ? atol(e) : 0; const char *c = e ? strchr(e, ',') : NULL; if (c) nfr = atol(c + 1); if (nfr < 1) nfr = 1; }
+    if ((long)fr < first) return;
+    pthread_mutex_lock(&mu);
+    if ((long)fr >= first + nfr) { if (f) { fclose(f); f = NULL; LOG("[nvn] DM_NVN_TRACE: frames %ld..%ld written", first, first + nfr - 1); } done = 1; pthread_mutex_unlock(&mu); return; }
+    if (!f) { const char *p = getenv("DM_NVN_TRACE_FILE"); f = p ? fopen(p, "w") : NULL; if (!f) { LOG("[RED] DM_NVN_TRACE: cannot open %s", p ? p : "(no DM_NVN_TRACE_FILE)"); done = 1; pthread_mutex_unlock(&mu); return; }
+              fprintf(f, "# frame\ttid\tfunction\tx0\tx1\tx2\tcall site\tcallers (frame-pointer chain)\n"); }
+    char s[5][64]; int ns = 0;
+    #define AT(a) (dm_addr_module && dm_addr_module((const void *)(uintptr_t)(a), s[ns], sizeof s[ns]) ? s[ns] : (snprintf(s[ns], sizeof s[ns], "%#llx", (unsigned long long)(a)), s[ns]))
+    const char *site = AT(lr); ns++;
+    char chain[256]; size_t o = 0; chain[0] = 0;
+    for (int d = 0; d < 4 && fp && !(fp & 15); d++) {   // (each frame record: [fp] = the caller's fp, [fp + 8] = the return address; walked only upwards and within 1 MB)
+        uint64_t nfp = ((const uint64_t *)(uintptr_t)fp)[0], ra = ((const uint64_t *)(uintptr_t)fp)[1];
+        if (!ra || !dm_addr_module || !dm_addr_module((const void *)(uintptr_t)ra, s[ns], sizeof s[ns])) break;
+        o += (size_t)snprintf(chain + o, sizeof chain - o, " %s", s[ns]); ns++; if (ns == 5 || o >= sizeof chain - 64) break;
+        if (nfp <= fp || nfp - fp > (1u << 20)) break;
+        fp = nfp;
+    }
+    #undef AT
+    fprintf(f, "%llu\t%d\t%s\t%#llx\t%#llx\t%#llx\t%s\t%s\n", (unsigned long long)fr, (int)gettid(), nvn_names[i], (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2, site, chain);
+    pthread_mutex_unlock(&mu);
 }
 
 typedef struct { const char *name; void *fn; } nvn_impl;
@@ -1221,9 +1253,14 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
             nvn_big_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_big_entry; nbig++;
         }
     // DM_NVN_PROF=1: implemented functions (except unimplemented stubs and present: present includes the display-link wait and is counted separately) get a timing wrapper, used to break down the time spent in the "translation layer recording phase"
-    if (getenv("DM_NVN_PROF"))
+    if (getenv("DM_NVN_PROF")) {
         for (unsigned i = 0; i < NVN_NFUNC; i++)
             if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && strcmp(nvn_names[i], "nvnQueuePresentTexture")) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_prof_entry; }
+    // DM_NVN_TRACE=<first frame>[,<frames>] with DM_NVN_TRACE_FILE=<path>: every NVN call of those frames, with the game's call site and callers (the game renderer rewrite's map: which game function draws what, where)
+    } else if (getenv("DM_NVN_TRACE") && getenv("DM_NVN_TRACE_FILE")) {
+        for (unsigned i = 0; i < NVN_NFUNC; i++)
+            if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_trace_entry; }
+    }
     LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack), the other %u go to the red-reporting stub",
         NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, NVN_NFUNC - g_nsem - nnop);
 }
