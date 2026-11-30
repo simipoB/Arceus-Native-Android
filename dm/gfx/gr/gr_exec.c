@@ -393,23 +393,23 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
 // Submissions come from more than one game thread (the renderer's, and others: a load submits from its own), and the executor's state, passes, cache and the
 //   native renderer's submission are one each: one submission at a time, as hle_nvn.c's sub_run (g_sub_mu)
 static pthread_mutex_t g_submit_mu = PTHREAD_MUTEX_INITIALIZER;
-static void submit_locked(const gr_list *l);
+static void submit_locked(const gr_list *l, const uint8_t *nvn);
 void gr_exec_submit(const gr_list *l) {
     if (!gr_vk_frame_begin || !gr_vk_draw) { static int once; if (!once++) LOG("[RED] DM_GR=2: no Vulkan side yet (gr_vk.c / nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw); return; }
     pthread_mutex_lock(&g_submit_mu);
     { static int tids[8], nt; int me = (int)gettid(), seen = 0; for (int i = 0; i < nt; i++) seen |= tids[i] == me;   // (each thread that submits, once: is the frame's work submitted from more than one?)
       if (!seen && nt < 8) { tids[nt++] = me; LOG("[gr] submissions from thread %d (%d so far)", me, nt); } }
-    submit_locked(l);
+    submit_locked(l, NULL);
     pthread_mutex_unlock(&g_submit_mu);
 }
-static void submit_locked(const gr_list *l) {
+static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr list, or an NVN command list: SiGfx's own, submitted through an nn::gfx object)
     static int init; if (!init++) state_reset();
     gr_vk_frame_begin();
     // a descriptor ID now holds something else (hle_nvn.c reg_note): every kept secondary may sample the old one, so all go
     { extern uint64_t dm_nvn_reg_changes(void) __attribute__((weak)); static uint64_t seen; uint64_t ch = dm_nvn_reg_changes ? dm_nvn_reg_changes() : 0;
       if (ch != seen) { seen = ch; for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_cache_drops++; } }
     P.open = 0; P.sec = NULL;
-    walk(l, 0, NULL, 0);
+    if (l) walk(l, 0, NULL, 0); else walk_nvn(nvn, 0, NULL, 0);
     pass_end();
     gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
@@ -434,6 +434,10 @@ void gr_exec_nvn_end(void) {
     g_ntransient = 0;
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",
         (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
+}
+void gr_exec_submit_nvn(const uint8_t *handle) {
+    if (!gr_vk_frame_begin || !gr_vk_draw || !handle) return;
+    pthread_mutex_lock(&g_submit_mu); submit_locked(NULL, handle); pthread_mutex_unlock(&g_submit_mu);
 }
 // the draws gr made so far (hle_nvn.c's load detector counts them with the renderer's: a frame of the game renderer is not a loading screen)
 uint64_t gr_draws_total(void);

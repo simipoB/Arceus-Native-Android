@@ -28,7 +28,10 @@ enum {
 typedef struct { uint16_t op, _pad; uint32_t size; } grc_hdr;   // size: bytes including the header, a multiple of 8 (8-byte header: payloads stay 8-aligned)
 
 // One recorded list: chunks of host memory, filled while the game records; frozen at end. The command buffer object's handle word (+0xc0) points at it
+#define GR_LIST_MAGIC 0x314c5247u   // "GRL1": a handle word that holds something else is an NVN command list's handle (SiGfx records its own lists through
+                                     //   the host NVN, and the game calls or submits them through nn::gfx objects whose handle word holds that handle)
 typedef struct gr_list {
+    uint32_t magic;
     uint64_t serial;          // a new value at every recording: a cached secondary is valid while the serial it was made from is the list's
     uint8_t *first, *cur, *end;   // the first chunk; the one being written; its end
     uint32_t bytes, ncmd, ndraw;
@@ -65,5 +68,7 @@ typedef struct { uint64_t dst, src, size; } grc_copy_buffer;
 // Stages and enums in the records are NVN's (the game's own translation helpers turn nn::gfx's into them at record time), as the native renderer takes them.
 // A command buffer object's gr_list is kept in gr_rec.c's own table (+0xd0 / +0xd8 hold the game's memory callbacks: no word of the object is free),
 //   and its handle word +0xc0 holds the list while recorded (0 while recording), as NVN's handle did
-gr_list *gr_list_of(const void *cmd_obj);
+gr_list *gr_list_of(const void *cmd_obj);   // the gr list in an object's handle word, or NULL (none, or an NVN handle: gr_nvn_handle_of)
+const uint8_t *gr_nvn_handle_of(const void *cmd_obj);   // the NVN command list handle in an object's handle word, or NULL
+void gr_exec_submit_nvn(const uint8_t *handle);       // gr_exec.c: run an NVN command list as a submission
 void gr_exec_submit(const gr_list *l);             // gr_exec.c: run a frame's list (queue ExecuteCommand)

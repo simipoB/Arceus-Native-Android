@@ -3,6 +3,7 @@
 //   backend would have done, with nn::gfx's enums turned into NVN's by the game's own helpers. Nothing here calls NVN.
 #include "gr_api.h"
 #include "gr_cl.h"
+#include "../nvn/nvn_obj.h"
 #include "../../host/dm.h"
 #include <stdlib.h>
 #include <string.h>
@@ -42,7 +43,8 @@ static void obj_set(const void *o, gr_list *l) {   // (l NULL: the object's list
 }
 #define OBJ_LIST(o) obj_list(o)
 #define OBJ_HANDLE(o) (*(uint64_t *)((uint8_t *)(o) + 0xc0))
-gr_list *gr_list_of(const void *o) { return (gr_list *)(uintptr_t)OBJ_HANDLE(o); }
+gr_list *gr_list_of(const void *o) { gr_list *l = (gr_list *)(uintptr_t)OBJ_HANDLE(o); return l && l->magic == GR_LIST_MAGIC ? l : NULL; }
+const uint8_t *gr_nvn_handle_of(const void *o) { uint64_t h = OBJ_HANDLE(o); return h && !gr_list_of(o) ? (const uint8_t *)(uintptr_t)h : NULL; }
 
 static uint8_t *chunk_new(void) { uint8_t *c = malloc(CHUNK); if (!c) abort(); return c; }
 // space for one record of size bytes (header included, rounded to 8); a new chunk when the current one is full (GRC_NEXT links them; chunks are kept for reuse)
@@ -92,7 +94,7 @@ uint8_t *gr_nvn_alloc(void *cb, uint32_t size) {
 // main+0x189cbf0: begin recording (the object's list is reused: its chunks stay; a new serial)
 void grl_begin(uint8_t *o) {
     gr_list *l = OBJ_LIST(o);
-    if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; obj_set(o, l); }
+    if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->magic = GR_LIST_MAGIC; l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; obj_set(o, l); }
     l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1; l->cacheable = -1;
     l->serial = atomic_fetch_add(&g_serial, 1) + 1;
     OBJ_HANDLE(o) = 0; o[0] = 2;
@@ -116,7 +118,11 @@ void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c) { (void)o; (void)a
 // main+0x189df70: call another object's last recording
 void grl_call(void *o, const void *other) {
     gr_list *l = rec(o); if (!l) return;
-    PUT(l, GRC_CALL, grc_call)->list = gr_list_of(other);
+    const gr_list *g = gr_list_of(other);
+    if (g) { PUT(l, GRC_CALL, grc_call)->list = g; return; }
+    const uint8_t *h = gr_nvn_handle_of(other); if (!h) return;
+    // (an NVN list: called as NVN's CallCommands would, an OP_CALL record of its handle inside a GRC_NVN record)
+    uint8_t *p = put(l, GRC_NVN, sizeof(grc_hdr) + 16); op_hdr oh = { OP_CALL, 16 }; memcpy(p, &oh, 8); uint64_t hv = (uint64_t)(uintptr_t)h; memcpy(p + 8, &hv, 8);
 }
 // main+0x18a2c20: queue ExecuteCommand (queue, command buffer object, fence): the frame's list runs; the fence follows the submission (gr_exec)
 void grl_execute(void *queue, const void *o, uint8_t *fence) {
@@ -125,6 +131,7 @@ void grl_execute(void *queue, const void *o, uint8_t *fence) {
       if (lg && atomic_fetch_add(&n, 1) < 400) LOG("[gr] submit tid %d queue %p object %p list %p (%u commands, %u draws, recording %d) fence %p", (int)gettid(), queue, o, (const void *)l,
           l ? l->ncmd : 0, l ? l->ndraw : 0, l ? l->recording : -1, (void *)fence); }
     if (l) gr_exec_submit(l);
+    else { const uint8_t *h = gr_nvn_handle_of(o); if (h) gr_exec_submit_nvn(h); }
     // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
     //   queue fence takes the last submission's fence, which is gr's (a sync object, not a draw)
     if (fence) { *(void **)(fence + 8) = fence + 0x10; GR_NVN(0x2614a70, void (*)(void *, void *, int, int))(*(void **)((uint8_t *)queue + 8), fence + 0x10, 0, 1); }
