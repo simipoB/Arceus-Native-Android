@@ -437,6 +437,7 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_CONSTANT_BUFFER: { const grc_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->slot >= 0 && b->slot < 16) B.ubo[b->stage][b->slot] = (gr_buf){ b->addr, b->size }; break; }
         case GRC_STORAGE_BUFFER: { const grc_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->slot >= 0 && b->slot < 16) B.ssbo[b->stage][b->slot] = (gr_buf){ b->addr, b->size }; break; }
         case GRC_TEXTURE: { const grc_tex *t = a; if (t->stage >= 0 && t->stage < 6 && t->slot >= 0 && t->slot < 128) B.tex[t->stage][t->slot] = t->handle; break; }
+        case GRC_IMAGE: { const grc_tex *t = a; if (t->stage >= 0 && t->stage < 6 && t->slot >= 0 && t->slot < 32) B.img[t->stage][t->slot] = t->handle; break; }
         case GRC_POOL: { const uint8_t *pl = ((const grc_pool *)a)->pool; const void *np = *(void *const *)(pl + 0x10);   // (+1 kind: 1 texture, 2 sampler)
             if (pl[1] == 1) B.tex_pool = np; else if (pl[1] == 2) B.samp_pool = np; break; }
         case GRC_LINE_WIDTH: S.line_width = ((const grc_line_width *)a)->w; break;

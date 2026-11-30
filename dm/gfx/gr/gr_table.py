@@ -58,11 +58,17 @@ HOOKS = [h + (1,) for h in HOOKS1] + [h + (2,) for h in HOOKS2]
 ARC1 = [
     ('arc_bind_uniform_buffer', 0x2a9cd4c),
     ('arc_draw',                0x2aaa8b0),
+    ('arc_bind_storage_buffer', 0x2a9ce4c),   # (these three record gr's commands themselves when the buffer records into gr: one function for both stages)
+    ('arc_bind_texture',        0x2a9cf4c),
+    ('arc_bind_image',          0x2a9d08c),
 ]
 # stage 2 (DM_GR=2): the same functions recording gr's own commands (each command buffer records into a gr list then: gr_rec.c gr_nvn_begin)
 ARC2 = [
     ('arcl_bind_uniform_buffer', 0x2a9cd4c),
     ('arcl_draw',                0x2aaa8b0),
+    ('arc_bind_storage_buffer',  0x2a9ce4c),
+    ('arc_bind_texture',         0x2a9cf4c),
+    ('arc_bind_image',           0x2a9d08c),
 ]
 ARC_FILE_D = 0x2000
 

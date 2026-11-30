@@ -106,3 +106,51 @@ void arcl_draw(const uint8_t *d, uint8_t *ctx) {
     int32_t t = *(const int32_t *)(ctx + 0x2d0);
     *g = inst >= 2 ? (grc_draw_indexed){ (int32_t)prim, t, (int32_t)count, (int32_t)v0, (int32_t)inst, (int32_t)bi, addr } : (grc_draw_indexed){ (int32_t)prim, t, (int32_t)count, (int32_t)v0, 1, 0, addr };
 }
+
+// ---------- More binds (read from the instructions; the same stage jump tables as main+0x2a9cd4c's: main+0x3983f00 / +0x3983f20 / +0x3983f40) ----------
+// main+0x2a9ce4c: a storage buffer for each stage in the mask (as the uniform buffer)
+void arc_bind_storage_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *buf) {
+    if (!buf[0] || !bits) return;
+    const uint8_t *obj = *(const uint8_t *const *)(buf + 8); void *nb = *(void *const *)(obj + 0x20);
+    for (uint32_t bit = 1; bit <= bits; bit <<= 1) {
+        if (!(bits & bit)) continue;
+        uint32_t st = arc_stage(bit); void *cb = CTX_CB(ctx); uint64_t a = *(const uint64_t *)(obj + 0x40);
+        uint64_t n = GR_GFN(0x42f04a0, uint64_t (*)(void *))(nb);
+        grc_buf *g = gr_nvn_put(cb, GRC_STORAGE_BUFFER, sizeof *g);
+        if (g) *g = (grc_buf){ slot, (int32_t)st, a, n };
+        else GR_GFN(0x42f0c38, void (*)(void *, uint32_t, int32_t, uint64_t, uint64_t))(cb, st, slot, a, n);   // nvnCommandBufferBindStorageBuffer
+        if (bit == 0x80000000u) break;
+    }
+}
+// main+0x2a9cf4c: a texture with its sampler. The IDs are cached back through tid / sid (negative: not yet; the sampler's only when the texture entry is valid);
+//   the handle is 0 when either ID is still negative; then BindTexture for each stage in the mask
+void arc_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid) {
+    if (tex[0]) {
+        if (*tid < 0) { const uint8_t *o = *(const uint8_t *const *)(tex + 8); if (o) *tid = *(const int32_t *)(o + 0x80); }
+        if (*sid < 0 && smp[0]) { const uint8_t *o = *(const uint8_t *const *)(smp + 8); if (o) *sid = *(const int32_t *)(o + 0x68); }
+    }
+    uint64_t h = 0;
+    if (*tid >= 0 && *sid >= 0) h = GR_GFN(0x42f0080, uint64_t (*)(const void *, int32_t, int32_t))(*(const uint8_t *const *)ctx + 0x10, *tid, *sid);   // nvnDeviceGetTextureHandle
+    for (uint32_t bit = 1; bits && bit <= bits; bit <<= 1) {
+        if (!(bits & bit)) continue;
+        uint32_t st = arc_stage(bit); void *cb = CTX_CB(ctx);
+        grc_tex *g = gr_nvn_put(cb, GRC_TEXTURE, sizeof *g);
+        if (g) *g = (grc_tex){ slot, (int32_t)st, h };
+        else GR_GFN(0x42f0c48, void (*)(void *, uint32_t, int32_t, uint64_t))(cb, st, slot, h);   // nvnCommandBufferBindTexture
+        if (bit == 0x80000000u) break;
+    }
+}
+// main+0x2a9d08c: an image (its ID at obj+0x84) for each stage in the mask
+void arc_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *img) {
+    if (!img[0]) return;
+    const uint8_t *o = *(const uint8_t *const *)(img + 8);
+    uint64_t h = GR_GFN(0x42f0090, uint64_t (*)(const void *, int32_t))(*(const uint8_t *const *)ctx + 0x10, *(const int32_t *)(o + 0x84));   // nvnDeviceGetImageHandle
+    for (uint32_t bit = 1; bits && bit <= bits; bit <<= 1) {
+        if (!(bits & bit)) continue;
+        uint32_t st = arc_stage(bit); void *cb = CTX_CB(ctx);
+        grc_tex *g = gr_nvn_put(cb, GRC_IMAGE, sizeof *g);
+        if (g) *g = (grc_tex){ slot, (int32_t)st, h };
+        else GR_GFN(0x42f0c58, void (*)(void *, uint32_t, int32_t, uint64_t))(cb, st, slot, h);   // nvnCommandBufferBindImage
+        if (bit == 0x80000000u) break;
+    }
+}
