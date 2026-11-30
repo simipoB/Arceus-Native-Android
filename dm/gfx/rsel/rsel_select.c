@@ -380,6 +380,12 @@ void mtl_tex_init(const tex_t *t) {
     if (rsel_native()) { if (nr_tex_init) nr_tex_init(t); return; }
     vk_mtl_tex_init(t);
 }
+void vk_mtl_init(void);
+void nr_init(void) __attribute__((weak));
+void mtl_init(void) {
+    if (rsel_native()) { if (nr_init) nr_init(); return; }
+    vk_mtl_init();
+}
 void vk_mtl_tex_preupload(const tex_t *t);
 void nr_tex_preupload(const tex_t *t) __attribute__((weak));
 void mtl_tex_preupload(const tex_t *t) {
