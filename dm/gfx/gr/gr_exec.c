@@ -58,13 +58,21 @@ static int pass_begin(const p_clear_ds *cds) {
     P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull);
     return 1;
 }
+static uint64_t g_rt_merged;
+static void set_rt(const p_set_rt *rt) {   // (the same targets again: the pass stays open, as nr_exec.c's, no store, barrier and load in between)
+    if (P.open && P.rt_set && !memcmp(rt, &P.rt, sizeof *rt)) { g_rt_merged++; return; }
+    pass_end(); P.rt = *rt; P.rt_set = 1;
+}
 static void set_rt_views(int n, const void *const *color, const void *depth) {
-    pass_end(); memset(&P.rt, 0, sizeof P.rt); P.rt.n = n;
+    p_set_rt nrt; memset(&nrt, 0, sizeof nrt);
+#define P_rt nrt
+    P_rt.n = n;
     // nn::gfx ColorTargetViewImpl / DepthStencilViewImpl: +8 the NVNtexture (the host's tex_t), +0x10 the NVNtextureView (the host's view_t)
     for (int i = 0; i < n && i < 8; i++) { const uint8_t *v = color[i]; if (!v) continue;
-        P.rt.color[i] = *(const tex_t *const *)(v + 8); const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { P.rt.cview[i] = *tv; P.rt.has_cview[i] = 1; } }
-    if (depth) { const uint8_t *v = depth; P.rt.depth = *(const tex_t *const *)(v + 8); const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { P.rt.dview = *tv; P.rt.has_dview = 1; } }
-    P.rt_set = 1;
+        P_rt.color[i] = *(const tex_t *const *)(v + 8); const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { P_rt.cview[i] = *tv; P_rt.has_cview[i] = 1; } }
+    if (depth) { const uint8_t *v = depth; P_rt.depth = *(const tex_t *const *)(v + 8); const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { P_rt.dview = *tv; P_rt.has_dview = 1; } }
+#undef P_rt
+    set_rt(&nrt);
 }
 
 // ---------- State from nn::gfx objects (layouts: galar-re/ghidra-out/gfl-gfx-api.md, the NVN backend's binds) ----------
@@ -328,7 +336,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
         if (nc && !state_only && !into && nvn_list_cacheable((const uint8_t *)(uintptr_t)n, 0)) cached_call((const void *)(uintptr_t)n, 0, depth, walk_nvn_w);
         else { g_inline_calls++; walk_nvn((const uint8_t *)(uintptr_t)n, depth + 1, into, state_only); }
         break; }
-    case OP_SET_RT: if (!state_only && !into) { pass_end(); memcpy(&P.rt, a, sizeof P.rt); P.rt_set = 1; } break;
+    case OP_SET_RT: if (!state_only && !into) { p_set_rt nrt; memcpy(&nrt, a, sizeof nrt); set_rt(&nrt); } break;
     case OP_VIEWPORTS: { const p_viewports *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) memcpy(S.vp[v->first + i], v->v[i], 16);
         if (v->first + v->n > S.nvp) S.nvp = v->first + v->n; break; }
     case OP_SCISSOR: { const p_scissor *s = a; S.sc[0][0] = s->x; S.sc[0][1] = s->y; S.sc[0][2] = s->w; S.sc[0][3] = s->h; if (S.nsc < 1) S.nsc = 1; break; }
