@@ -22,7 +22,7 @@ static PFN_vkDestroyDescriptorPool p_vkDestroyDescriptorPool;
 static VkCommandPool g_pool;
 
 // ---------- Secondaries and what they own ----------
-typedef struct { VkDescriptorPool pool; VkDescriptorSet set; } gr_dset;
+typedef struct { int pool; } gr_dset;   // (the pool a set came from: its count of live sets goes down when the secondary goes)
 typedef struct gr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize base, size, used; int own; struct gr_chunk *next; } gr_chunk;
 struct gr_vk_cb {
     VkCommandBuffer cb;
@@ -40,38 +40,38 @@ static void cb_id(gr_vk_cb *c, int kind, int id) { if (id) { unsigned b = id_bit
 int gr_vk_cb_uses(const gr_vk_cb *cb, int kind, int id);
 int gr_vk_cb_uses(const gr_vk_cb *cb, int kind, int id) { unsigned b = id_bit(kind, id); return cb && (cb->ids[b >> 6] >> (b & 63) & 1); }
 
-static VkDescriptorPool g_dpools[256]; static int g_ndpool;
-static VkDescriptorPool dpool_new(void) {
+// Descriptor pools, each with its count of live sets: a set is never freed on its own (on Adreno vkFreeDescriptorSets was ~10 % of the CPU, S25+ 11-30 profile);
+//   a pool whose sets have all gone is reset whole and used again. Sets come from the current pool, then from an empty one, then from a new one
+static VkDescriptorPool g_dpools[256]; static int g_dlive[256], g_ndpool, g_dcur = -1;
+static PFN_vkResetDescriptorPool p_vkResetDescriptorPool;
+static int dpool_new(void) {
     VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 * 16 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 * 8 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096 * 24 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 * 4 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096 * 4 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 4096 * 2 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096 * 2 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4096 * 2 } };
-    VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, .maxSets = 4096,
-        .poolSizeCount = sizeof ps / sizeof ps[0], .pPoolSizes = ps };
+    VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = sizeof ps / sizeof ps[0], .pPoolSizes = ps };
+    if (g_ndpool == 256) { NRED_ONCE(208, "DM_GR=2: 256 descriptor pools, all in use"); return -1; }
     VkDescriptorPool p = VK_NULL_HANDLE;
-    if (nrv.vkCreateDescriptorPool(N.dev, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
-    if (g_ndpool < 256) g_dpools[g_ndpool++] = p;
-    else { p_vkDestroyDescriptorPool(N.dev, p, NULL); NRED_ONCE(208, "DM_GR=2: 256 descriptor pools, all full"); return VK_NULL_HANDLE; }
-    if (!(g_ndpool & 7)) NLOG("[gr] descriptor pools %d", g_ndpool);
-    return p;
+    if (nrv.vkCreateDescriptorPool(N.dev, &ci, NULL, &p) != VK_SUCCESS) return -1;
+    g_dpools[g_ndpool] = p; g_dlive[g_ndpool] = 0;
+    if (!((g_ndpool + 1) & 7)) NLOG("[gr] descriptor pools %d", g_ndpool + 1);
+    return g_ndpool++;
+}
+static void dpool_release(int i) {   // (a set of pool i has gone)
+    if (i < 0 || i >= g_ndpool) return;
+    if (--g_dlive[i] == 0 && i != g_dcur && p_vkResetDescriptorPool) p_vkResetDescriptorPool(N.dev, g_dpools[i], 0);
 }
 static VkDescriptorSet cb_set(gr_vk_cb *c, VkDescriptorSetLayout l) {
-    // (the pool that gave the last set first, then the others, newest first: sets freed in older pools are used again. Only the newest was tried before, so
-    //   pools piled up to the cap of 256 and the sets ran out: a draw with none bound crashed Adreno in vkCmdDrawIndexed, S25+ 11-30)
-    static int cur = -1;
-    if (!g_ndpool && !dpool_new()) return VK_NULL_HANDLE;
-    if (cur < 0 || cur >= g_ndpool) cur = g_ndpool - 1;
-    for (int k = 0, n0 = g_ndpool; k <= n0 + 1; k++) {
-        int i = k == 0 ? cur : n0 - k;
-        if (k == n0 + 1) { if (!dpool_new()) return VK_NULL_HANDLE; i = g_ndpool - 1; }
-        if (k && i == cur) continue;
-        VkDescriptorPool p = g_dpools[i];
-        VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = p, .descriptorSetCount = 1, .pSetLayouts = &l };
+    for (int tries = 0; tries < 3; tries++) {
+        if (g_dcur < 0) { g_dcur = -1; for (int i = 0; i < g_ndpool && g_dcur < 0; i++) if (!g_dlive[i]) g_dcur = i; if (g_dcur < 0 && (g_dcur = dpool_new()) < 0) return VK_NULL_HANDLE; }
+        VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_dpools[g_dcur], .descriptorSetCount = 1, .pSetLayouts = &l };
         VkDescriptorSet s = VK_NULL_HANDLE;
         if (nrv.vkAllocateDescriptorSets(N.dev, &ai, &s) == VK_SUCCESS) {
-            cur = i;
-            if (c->nsets == c->capsets) { int nc = c->capsets ? c->capsets * 2 : 64; gr_dset *ns = realloc(c->sets, sizeof *ns * (size_t)nc); if (!ns) return s; c->sets = ns; c->capsets = nc; }
-            c->sets[c->nsets++] = (gr_dset){ p, s }; return s;
+            if (c->nsets == c->capsets) { int nc = c->capsets ? c->capsets * 2 : 64; gr_dset *ns = realloc(c->sets, sizeof *ns * (size_t)nc); if (!ns) return VK_NULL_HANDLE; c->sets = ns; c->capsets = nc; }
+            c->sets[c->nsets++] = (gr_dset){ g_dcur }; g_dlive[g_dcur]++; return s;
         }
+        // (the current pool is full: it is left, reset once its last set goes; an empty pool, reset already, or a new one takes over)
+        int full = g_dcur; g_dcur = -1;
+        if (!g_dlive[full] && p_vkResetDescriptorPool) p_vkResetDescriptorPool(N.dev, g_dpools[full], 0);
     }
     return VK_NULL_HANDLE;
 }
@@ -120,6 +120,7 @@ static void *cb_arena(gr_vk_cb *c, VkDeviceSize n, VkDeviceSize align, VkBuffer 
 
 static gr_vk_cb *g_dead; static uint64_t g_frame_fence;
 enum { CB_KEEP = 2048 }; static VkCommandBuffer g_cb_free[CB_KEEP]; static int g_ncb_free;
+static gr_vk_cb *g_cbs_free[CB_KEEP]; static int g_ncbs_free;
 int gr_vk_live, gr_vk_dead_n;   // (secondaries alive, and of them waiting for the GPU: DM_GR_MAPS)
 static void cb_destroy(gr_vk_cb *c) {
     gr_vk_live--; gr_vk_dead_n--;
@@ -127,10 +128,11 @@ static void cb_destroy(gr_vk_cb *c) {
     //   through the kernel for their memory (S25+ 11-30 profile: 47 % of the CPU in ioctl, 13 % in mmap / munmap / madvise). A RELEASE_RESOURCES reset crashed
     //   Adreno before, while draws could still go out without a descriptor set)
     if (c->cb) { if (g_ncb_free < CB_KEEP) g_cb_free[g_ncb_free++] = c->cb; else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
-    for (int i = 0; i < c->nsets; i++) p_vkFreeDescriptorSets(N.dev, c->sets[i].pool, 1, &c->sets[i].set);
-    free(c->sets);
+    for (int i = 0; i < c->nsets; i++) dpool_release(c->sets[i].pool);
     for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; chunk_put(k); }
-    free(c);
+    // (the struct and its set list kept for the next secondary: malloc / free of them was ~14 % of the CPU with its locks, S25+ 11-30 profile)
+    if (g_ncbs_free < CB_KEEP) { gr_dset *sets = c->sets; int cap = c->capsets; memset(c, 0, sizeof *c); c->sets = sets; c->capsets = cap; g_cbs_free[g_ncbs_free++] = c; }
+    else { free(c->sets); free(c); }
 }
 static PFN_vkTrimCommandPool p_vkTrimCommandPool;
 static void sweep_dead(void) {   // (the secondaries whose last submission the GPU has finished)
@@ -147,6 +149,7 @@ static int setup(void) {
     p_vkCmdExecuteCommands = (PFN_vkCmdExecuteCommands)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdExecuteCommands");
     p_vkFreeDescriptorSets = (PFN_vkFreeDescriptorSets)nrv.vkGetDeviceProcAddr(N.dev, "vkFreeDescriptorSets");
     p_vkDestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)nrv.vkGetDeviceProcAddr(N.dev, "vkDestroyDescriptorPool");
+    p_vkResetDescriptorPool = (PFN_vkResetDescriptorPool)nrv.vkGetDeviceProcAddr(N.dev, "vkResetDescriptorPool");
     p_vkTrimCommandPool = (PFN_vkTrimCommandPool)nrv.vkGetDeviceProcAddr(N.dev, N.props.apiVersion >= VK_API_VERSION_1_1 ? "vkTrimCommandPool" : "vkTrimCommandPoolKHR");
     VkCommandPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
     if (!p_vkCmdExecuteCommands || !p_vkFreeDescriptorSets || nrv.vkCreateCommandPool(N.dev, &ci, NULL, &g_pool) != VK_SUCCESS) { NLOG("[RED] DM_GR=2: no command pool for the game renderer"); return 0; }
@@ -226,10 +229,10 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
 void gr_vk_pass_end(void) { if (!P.open) return; nrv.vkCmdEndRendering(PRI()); nr_barrier_all(PRI()); P.open = 0; }
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
-    gr_vk_cb *c = calloc(1, sizeof *c); if (!c) return NULL;
+    gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
     if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
-    else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
+    else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { if (g_ncbs_free < CB_KEEP) g_cbs_free[g_ncbs_free++] = c; else { free(c->sets); free(c); } return NULL; }
     gr_vk_live++;
     VkFormat cf[8]; for (int i = 0; i < 8; i++) cf[i] = (VkFormat)P.cfmt[i];
     VkCommandBufferInheritanceRenderingInfo ir = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachmentFormats = cf,
