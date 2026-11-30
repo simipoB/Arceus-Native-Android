@@ -1,0 +1,189 @@
+// Native renderer (dm/gfx/native, prefix nr_): a small, separate Vulkan renderer for the NVN games, built the way the Rayman Origins recomp's native renderer is
+// (XDanfr/RaymanOriginsRecomp, tools/native_renderer/vk_renderer.h, GPL-3.0): the game's draw calls are captured at the API (hle_nvn.c writes them as command
+// records, nvn_obj.h), and this renderer draws each one with Vulkan from the state the game set, with the game's own shaders compiled ahead of time to SPIR-V
+// (shaders.pak / the golden recording's shaders). Nothing of the Switch's GPU is emulated.
+//
+// It implements the same backend API as the older replay (nvn_mtl.h, nvn_vk.c) under its own names (nr_*); nr_shim.c maps the mtl_* names onto them for builds that
+// link this renderer alone (the PC golden player). Helpers it shares with the rest of the engine, as Rayman keeps xenos_texture.h / spirv_patch.h apart from its
+// renderer: dm/gfx/tex (NVN formats → Vulkan, block-linear layout), dm/gfx/nvn/nvn_tex.c (texture layouts), dm/gfx/nvn/nvn_spv.c (SPIR-V reading and patches).
+//
+// Files: nr_core.c (Vulkan device, game memory, submissions), nr_tex.c (images, views, samplers, registrations), nr_shader.c (shaders, programs, pipelines),
+//        nr_exec.c (the command records: state, passes, draws, copies), nr_golden.c (the PC player's picture and image fill), nr_shim.c (mtl_* names).
+// Design choices (simple first, fast later): every image lives in VK_IMAGE_LAYOUT_GENERAL; dynamic rendering; a full memory barrier around anything outside a
+// pass; pipelines bake all state except viewport, scissor, depth bias, blend constants and stencil masks / references; game memory pools are imported as Vulkan
+// buffers (VK_EXT_external_memory_host), so the GPU reads and writes the game's memory where the game put it.
+#pragma once
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <pthread.h>
+#include "nvn_obj.h"
+#include "nvn_spv.h"
+
+// ---------- Vulkan functions (loaded at run time: nr_core.c) ----------
+#define NR_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceExtensionProperties) X(vkEnumerateInstanceVersion)
+#define NR_VK_INSTANCE(X) \
+    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) \
+    X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) \
+    X(vkGetPhysicalDeviceImageFormatProperties) X(vkEnumerateDeviceExtensionProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr)
+#define NR_VK_DEVICE(X) \
+    X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit) X(vkQueueWaitIdle) \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) X(vkBindBufferMemory) X(vkBindImageMemory) \
+    X(vkGetBufferMemoryRequirements) X(vkGetImageMemoryRequirements) X(vkGetMemoryHostPointerPropertiesEXT) \
+    X(vkCreateBuffer) X(vkDestroyBuffer) X(vkCreateBufferView) X(vkDestroyBufferView) \
+    X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) \
+    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineCache) \
+    X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) \
+    X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
+    X(vkCreateCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
+    X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
+    X(vkCreateFence) X(vkResetFences) X(vkWaitForFences) X(vkGetFenceStatus) \
+    X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindVertexBuffers) \
+    X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdResolveImage) \
+    X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+    X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
+    X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference)
+#define NR_X_DECL(n) PFN_##n n;
+typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; } nr_vkfn;
+extern nr_vkfn nrv;
+
+// ---------- Log ----------
+void nr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define NLOG(...) nr_log(__VA_ARGS__)
+#define NRED_ONCE(id, ...) do { static int said_##id; if (!said_##id++) nr_log("[RED] " __VA_ARGS__); } while (0)
+
+// ---------- Device (nr_core.c) ----------
+typedef struct {
+    VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
+    VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties memp;
+    int host_import;          // VK_EXT_external_memory_host: game pools imported as buffers
+    VkDeviceSize import_align;
+    int clip_control;         // VK_EXT_depth_clip_control: NVN's GL depth mode (z in [-w, w])
+    int u8_index;             // VK_EXT_index_type_uint8
+    int custom_border;        // VK_EXT_custom_border_color
+    int divisor;              // VK_EXT_vertex_attribute_divisor
+    int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
+    int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
+    VkBuffer zero_buf;        // 64 KB of zeros: unbound buffers and vertex attributes read 0, as on the Switch
+    VkBuffer support_buf;     // the translator's support buffer (Ryujinx SupportBuffer.cs): render scale 1.0, no alpha test, no BGRA swaps
+} nr_dev;
+extern nr_dev N;
+
+uint32_t nr_mem_type(uint32_t bits, VkMemoryPropertyFlags want);
+VkBuffer nr_buf_make(VkDeviceSize n, VkBufferUsageFlags use, VkMemoryPropertyFlags props, void **map, VkDeviceMemory *mem);
+
+// Game memory pools: an address (a host pointer: the game's own memory) → the Vulkan buffer holding it and the offset there; left = bytes from there to the pool's end
+void nr_pool_add(const void *mem, uint64_t size);
+void nr_pool_del(const void *mem);
+int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left);
+
+// Submissions: a command buffer for the work in order (cb) and one run before it for uploads and image set-up (pre); per-submission scratch memory (arena) and
+// descriptor sets, reused once the submission's fence has passed
+typedef struct nr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize size, used; struct nr_chunk *next; } nr_chunk;
+typedef struct { void *ptr; uint32_t mode, value; } nr_cpu_write;   // mode 0: write value (32-bit), 1: add value, 2: a counter report (16 bytes: value 0, timestamp in ns)
+typedef struct {
+    VkCommandPool pool; VkCommandBuffer cb, pre; VkFence fence; uint64_t value; int busy, pre_used;
+    nr_chunk *arena;
+    VkDescriptorPool dp[64]; int ndp, dpi;
+    nr_cpu_write *cw; int ncw, capcw;   // event writes done by the CPU once the GPU has passed this submission (add mode, memory outside pools)
+} nr_sub;
+extern nr_sub *g_nr_sub;      // the submission being recorded (NULL outside mtl_sub_begin .. mtl_sub_commit)
+void *nr_arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *off);
+VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l);
+VkCommandBuffer nr_pre_cb(void);     // the current submission's set-up command buffer (begun on first use)
+void nr_barrier_all(VkCommandBuffer cb);
+VkCommandBuffer nr_once_begin(void);   // a one-off command buffer (outside any submission), submitted and waited for by nr_once_end
+void nr_once_end(VkCommandBuffer cb);
+void nr_sub_begin(void);
+uint64_t nr_sub_commit(void);
+int nr_wait(uint64_t fence, uint64_t timeout_ns);
+void nr_finish(void);
+uint64_t nr_last_fence(void);
+uint64_t nr_next_fence(void);   // the fence value the submission being recorded will get
+void nr_cpu_write_at_end(void *ptr, uint32_t mode, uint32_t value);
+void nr_init(void);
+
+// ---------- Images (nr_tex.c) ----------
+// One Vulkan image per piece of texture storage: textures over the same memory with the same shape share it (a render target and the texture that samples it are
+// two NVN objects over one storage), each with its own views. cpu: the content comes from the game's memory (uploaded once, and again when the CPU rewrote it);
+// gpu: something on the GPU wrote it, so its content lives in the image only
+typedef struct { VkImageView v; uint32_t key[6]; } nr_view;
+typedef struct nr_img {
+    const uint8_t *mem; nvn_texdesc d; VkFormat fmt; VkImageAspectFlags aspect;
+    uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
+    VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
+    int gpu, uploaded;
+    nr_view *views; int nviews;
+    struct nr_img *next;
+} nr_img;
+nr_img *nr_img_for(const tex_t *t);            // the image of a texture object (made on first use; NULL: the format or shape has no Vulkan image)
+void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image
+void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: content from the game's memory where it comes from there
+VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect);
+VkFormat nr_vkfmt(int nvn_format, uint8_t swz[4]);
+int nr_fmt_is_int(VkFormat f);                  // 0 float / normalized, 1 uint, 2 sint
+int nr_fmt_depth(VkFormat f), nr_fmt_stencil(VkFormat f);
+void nr_tex_cpu_written(const tex_t *t);
+void nr_tex_init(const tex_t *t);
+void nr_tex_release(tex_t *t);
+// registrations: texture / sampler ID → what the game registered there
+void nr_reg_tex(int id, const tex_t *t, const view_t *v);
+void nr_reg_samp(int id, const samp_par *p);
+int nr_treg(int id, tex_t *t, view_t *v, int *has_v);
+VkSampler nr_samp(int id, int nearest);
+VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, int sid);   // a shader binding's view of registered texture tid (NULL: the dummy)
+VkImageView nr_dummy_view(const spv_res *r, int storage);
+VkBufferView nr_tex_bview(int tid, int sclass);
+VkSampler nr_dummy_samp(void);
+void nr_tex_setup(void);
+
+// ---------- Shaders and pipelines (nr_shader.c) ----------
+enum { NW_NONE, NW_SUPPORT, NW_C1, NW_DRV0, NW_DRV2, NW_CBUF, NW_SSBO, NW_UBOP, NW_SBUFU, NW_TEX, NW_TEXU, NW_IMG, NW_TBUF };
+enum { NS_NONE, NS_TEX, NS_SEP, NS_UBO, NS_ID };
+typedef struct { uint8_t what, skind, rw; uint16_t reg, off, sreg, soff; } nr_how;
+typedef struct nr_shader {
+    uint8_t key[8]; char hex[17]; int stage;   // stage: 0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess eval, 5 compute (NVN's order)
+    VkShaderStageFlagBits vkstage; VkShaderModule mod;
+    uint32_t *code; size_t nw;                 // fragment shaders: kept for variants (inputs the vertex stage does not write)
+    spv_res res[64]; nr_how how[64]; int nres;
+    spv_input in[32]; int nin;
+    uint64_t in_mask, out_mask;
+    VkBuffer c1buf; VkDeviceSize c1off, c1len;
+    uint32_t shift;                            // this stage's bindings start here in the program's one descriptor set
+    uint8_t out_cls[8];
+} nr_shader;
+typedef struct nr_prog {
+    nr_shader *sh[6]; int compute;
+    VkDescriptorSetLayout dsl; VkPipelineLayout pl;
+    VkPipeline cpipe;                          // compute
+    struct nr_prog *next;
+} nr_prog;
+nr_prog *nr_prog_get(const prog_t *const bst[6]);   // the programs bound per stage (NULL where none)
+// A graphics pipeline's whole state (zeroed, then filled: it is hashed as bytes)
+typedef struct {
+    nr_prog *prog;
+    uint32_t cfmt[8], dfmt; uint8_t samples, topo, poly, cull, front, clamp, discard, depth_zero, a2c, logic_en, logic_op, blend_en, dt, dw, dcmp, st;
+    uint8_t sop[2][4];   // fail, pass, depth fail, compare: Vulkan values
+    uint32_t chmask; uint64_t blend[8];
+    struct { uint8_t used, bind, inst, pad; uint32_t off, fmt, div; } attr[32];
+    uint32_t stride[16];
+} nr_pkey;
+VkPipeline nr_pso_get(const nr_pkey *k);
+VkPipeline nr_cpso_get(nr_prog *p);
+void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode);
+
+// ---------- Command records (nr_exec.c) ----------
+void nr_exec(const uint8_t *handle);
+void nr_exec_rest(const uint64_t *handles, int n);
+void nr_sub_index(const uint64_t *h, int n);
+void nr_exec_flush(void);    // the open pass ended (before a submission ends)
+
+// ---------- Window and the rest of the backend API (nr_api.c) ----------
+void nr_set_origin_lower_left(int on);
+void nr_set_depth_zero(int on);
+void nr_set_tex_pool_n(int n);
+uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]);

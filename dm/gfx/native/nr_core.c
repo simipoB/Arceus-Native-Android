@@ -1,0 +1,328 @@
+// Native renderer: the Vulkan device, the game's memory pools as buffers, submissions and their scratch memory (see nr.h)
+#define _GNU_SOURCE 1
+#include "nr.h"
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#else
+#include <execinfo.h>
+#include <ucontext.h>
+#include <signal.h>
+#include <unistd.h>
+// the PC player: where it crashed (addr2line -e golden_play_native <addresses>), as the last of the host's page-fault hooks (nvn_dirty.c's come first)
+void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc)) __attribute__((weak));
+static int segv_hook(void *addr, int wr, void *uc) {
+    void *b[64]; int n = backtrace(b, 64); fprintf(stderr, "[nr] fault at %p (%s), backtrace:\n", addr, wr ? "write" : "read"); backtrace_symbols_fd(b, n, 2);
+#if defined(__x86_64__)
+    { ucontext_t *u = uc; uint64_t rip = (uint64_t)u->uc_mcontext.gregs[REG_RIP], rsp = (uint64_t)u->uc_mcontext.gregs[REG_RSP]; uint64_t ret = rsp ? *(uint64_t *)rsp : 0;
+      Dl_info di; fprintf(stderr, "[nr] rip %#llx, return address on the stack %#llx", (unsigned long long)rip, (unsigned long long)ret);
+      if (dladdr((void *)ret, &di) && di.dli_fbase) fprintf(stderr, " = %s+%#llx", di.dli_fname, (unsigned long long)(ret - (uint64_t)(uintptr_t)di.dli_fbase));
+      fprintf(stderr, "\n"); }
+#endif
+    _exit(139);
+}
+#endif
+
+nr_vkfn nrv;
+nr_dev N;
+nr_sub *g_nr_sub;
+
+void nr_log(const char *fmt, ...) {
+    char b[2048]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "dm", "[nr] %s", b);
+#endif
+    fprintf(stderr, "[nr] %s\n", b);
+}
+
+// ---------- Loading ----------
+static int vk_load(void) {
+    const char *names[] = { getenv("DM_NR_VULKAN"), "libvulkan.so.1", "libvulkan.so" };
+    void *lib = NULL; for (unsigned i = 0; i < 3 && !lib; i++) if (names[i]) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { NLOG("[RED] no Vulkan loader (%s)", dlerror()); return 0; }
+    nrv.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    if (!nrv.vkGetInstanceProcAddr) return 0;
+#define G(n) nrv.n = (PFN_##n)nrv.vkGetInstanceProcAddr(NULL, #n);
+    NR_VK_GLOBAL(G)
+#undef G
+    return nrv.vkCreateInstance != NULL;
+}
+static int has_ext(const VkExtensionProperties *e, uint32_t n, const char *name) { for (uint32_t i = 0; i < n; i++) if (!strcmp(e[i].extensionName, name)) return 1; return 0; }
+
+uint32_t nr_mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
+    for (uint32_t i = 0; i < N.memp.memoryTypeCount; i++) if ((bits >> i & 1) && (N.memp.memoryTypes[i].propertyFlags & want) == want) return i;
+    for (uint32_t i = 0; i < N.memp.memoryTypeCount; i++) if (bits >> i & 1) return i;
+    return 0;
+}
+VkBuffer nr_buf_make(VkDeviceSize n, VkBufferUsageFlags use, VkMemoryPropertyFlags props, void **map, VkDeviceMemory *mem) {
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = use };
+    VkBuffer b; if (nrv.vkCreateBuffer(N.dev, &bi, NULL, &b)) return VK_NULL_HANDLE;
+    VkMemoryRequirements r; nrv.vkGetBufferMemoryRequirements(N.dev, b, &r);
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = nr_mem_type(r.memoryTypeBits, props) };
+    VkDeviceMemory m; if (nrv.vkAllocateMemory(N.dev, &ai, NULL, &m)) { nrv.vkDestroyBuffer(N.dev, b, NULL); return VK_NULL_HANDLE; }
+    nrv.vkBindBufferMemory(N.dev, b, m, 0);
+    if (map) nrv.vkMapMemory(N.dev, m, 0, VK_WHOLE_SIZE, 0, map);
+    if (mem) *mem = m;
+    return b;
+}
+static const VkBufferUsageFlags BUF_ALL = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+
+// ---------- Device ----------
+// once, from whichever entry point the game reaches first (the app never calls it itself: pools, registrations and submissions start it)
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static void init_once(void);
+void nr_init(void) { pthread_once(&g_init_once, init_once); }
+static void init_once(void) {
+    if (!vk_load()) { NLOG("[RED] Vulkan not loaded: nothing will be drawn"); return; }
+    uint32_t api = VK_API_VERSION_1_1; if (nrv.vkEnumerateInstanceVersion) nrv.vkEnumerateInstanceVersion(&api);
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "nxnative", .pEngineName = "native renderer", .apiVersion = api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : api };
+    const char *iext[4]; uint32_t nie = 0;
+#ifdef __ANDROID__
+    iext[nie++] = "VK_KHR_surface"; iext[nie++] = "VK_KHR_android_surface";
+#endif
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = nie, .ppEnabledExtensionNames = iext };
+    if (nrv.vkCreateInstance(&ici, NULL, &N.inst)) { NLOG("[RED] vkCreateInstance failed"); return; }
+#define I(n) nrv.n = (PFN_##n)nrv.vkGetInstanceProcAddr(N.inst, #n);
+    NR_VK_INSTANCE(I)
+#undef I
+    uint32_t npd = 0; nrv.vkEnumeratePhysicalDevices(N.inst, &npd, NULL);
+    VkPhysicalDevice pds[16]; if (npd > 16) npd = 16; nrv.vkEnumeratePhysicalDevices(N.inst, &npd, pds);
+    if (!npd) { NLOG("[RED] no Vulkan device"); return; }
+    const char *want = getenv("DM_VK_DEVICE"); N.pd = pds[0];
+    for (uint32_t i = 0; i < npd; i++) { VkPhysicalDeviceProperties p; nrv.vkGetPhysicalDeviceProperties(pds[i], &p);
+        if (want && *want && (strstr(p.deviceName, want) || (want[0] >= '0' && want[0] <= '9' && (uint32_t)atoi(want) == i))) { N.pd = pds[i]; break; } }
+    nrv.vkGetPhysicalDeviceProperties(N.pd, &N.props); nrv.vkGetPhysicalDeviceMemoryProperties(N.pd, &N.memp);
+    uint32_t nq = 0; nrv.vkGetPhysicalDeviceQueueFamilyProperties(N.pd, &nq, NULL);
+    VkQueueFamilyProperties qp[16]; if (nq > 16) nq = 16; nrv.vkGetPhysicalDeviceQueueFamilyProperties(N.pd, &nq, qp);
+    for (uint32_t i = 0; i < nq; i++) if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { N.qf = i; break; }
+    uint32_t ne = 0; nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, NULL);
+    VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, ep);
+    const char *dext[16]; uint32_t nde = 0;
+    int dynr13 = N.props.apiVersion >= VK_API_VERSION_1_3;
+    if (!dynr13) { if (has_ext(ep, ne, "VK_KHR_dynamic_rendering")) { dext[nde++] = "VK_KHR_dynamic_rendering"; dext[nde++] = "VK_KHR_depth_stencil_resolve"; dext[nde++] = "VK_KHR_create_renderpass2"; }
+                   else NLOG("[RED] the device has neither Vulkan 1.3 nor VK_KHR_dynamic_rendering: this renderer needs one"); }
+    if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
+    if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
+    if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
+    if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
+    if ((N.divisor = has_ext(ep, ne, "VK_EXT_vertex_attribute_divisor"))) dext[nde++] = "VK_EXT_vertex_attribute_divisor";
+    free(ep);
+    // features: everything the device has, as queried (the game was made for a GPU that has it all)
+    VkPhysicalDeviceIndexTypeUint8FeaturesEXT f8 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT };
+    VkPhysicalDeviceDepthClipControlFeaturesEXT fdc = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT };
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT fcb = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT };
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT fvd = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT };
+    VkPhysicalDeviceDynamicRenderingFeatures fdr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+    VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    void **tail = &f2.pNext;
+    #define CHAIN(s) do { *tail = &(s); tail = &(s).pNext; } while (0)
+    if (N.props.apiVersion >= VK_API_VERSION_1_2) { CHAIN(f11); CHAIN(f12); }
+    if (dynr13) CHAIN(f13); else CHAIN(fdr);
+    if (N.u8_index) CHAIN(f8);
+    if (N.clip_control) CHAIN(fdc);
+    if (N.custom_border) CHAIN(fcb);
+    if (N.divisor) CHAIN(fvd);
+    nrv.vkGetPhysicalDeviceFeatures2(N.pd, &f2);
+    // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
+    N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
+    N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
+    N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader;
+    N.u8_index = N.u8_index && f8.indexTypeUint8; N.clip_control = N.clip_control && fdc.depthClipControl; N.custom_border = N.custom_border && fcb.customBorderColorWithoutFormat;
+    float prio = 1;
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = 1, .pQueuePriorities = &prio };
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = nde, .ppEnabledExtensionNames = dext };
+    VkResult r = nrv.vkCreateDevice(N.pd, &dci, NULL, &N.dev);
+    if (r) { NLOG("[RED] vkCreateDevice failed (%d)", r); return; }
+#define D(n) nrv.n = (PFN_##n)nrv.vkGetDeviceProcAddr(N.dev, #n);
+    NR_VK_DEVICE(D)
+#undef D
+    if (!nrv.vkCmdBeginRendering) { nrv.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdBeginRenderingKHR"); nrv.vkCmdEndRendering = (PFN_vkCmdEndRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdEndRenderingKHR"); }
+    nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q);
+    if (N.host_import) { VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
+        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2); N.import_align = hp.minImportedHostPointerAlignment; }
+    NLOG("device %s (Vulkan %u.%u.%u, driver %#x): pools %s, GL depth %s, 8-bit indices %s, BC %s",
+         N.props.deviceName, VK_VERSION_MAJOR(N.props.apiVersion), VK_VERSION_MINOR(N.props.apiVersion), VK_VERSION_PATCH(N.props.apiVersion), N.props.driverVersion,
+         N.host_import ? "imported where the game put them" : "[RED] not importable (no VK_EXT_external_memory_host): not drawn yet",
+         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : "[RED] not supported yet");
+    void *m;
+    N.zero_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
+    N.support_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
+    for (int i = 0; i < 73; i++) *(float *)((uint8_t *)m + 192 + 16 * i) = 1.0f;   // render scale 1.0 (float4 [73] from byte 192, .x read)
+    nr_tex_setup();
+}
+
+// ---------- Game memory pools ----------
+typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; } pool_ent;   // shift: base - the imported range's start
+static pool_ent *g_pools; static int g_npools, g_cpools;
+static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
+void nr_pool_add(const void *mem, uint64_t size) {
+    nr_init();
+    if (!N.dev || !mem || !size || !N.host_import) return;
+    uintptr_t a = (uintptr_t)mem, al = N.import_align ? N.import_align : 4096, lo = a & ~(al - 1), hi = (a + size + al - 1) & ~(al - 1);
+    VkMemoryHostPointerPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+    if (nrv.vkGetMemoryHostPointerPropertiesEXT(N.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)lo, &hp)) { NLOG("[RED] pool %p (%llu bytes): host pointer not importable", mem, (unsigned long long)size); return; }
+    VkExternalMemoryBufferCreateInfo eb = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = hi - lo, .usage = BUF_ALL };
+    VkBuffer b; if (nrv.vkCreateBuffer(N.dev, &bi, NULL, &b)) { NLOG("[RED] pool %p: no buffer", mem); return; }
+    VkMemoryRequirements rq; nrv.vkGetBufferMemoryRequirements(N.dev, b, &rq);
+    VkImportMemoryHostPointerInfoEXT im = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = (void *)lo };
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &im, .allocationSize = hi - lo,
+                                .memoryTypeIndex = nr_mem_type(hp.memoryTypeBits & rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+    VkDeviceMemory dm; VkResult r = nrv.vkAllocateMemory(N.dev, &ai, NULL, &dm);
+    if (r) { NLOG("[RED] pool %p (%llu bytes): import failed (%d)", mem, (unsigned long long)size, r); nrv.vkDestroyBuffer(N.dev, b, NULL); return; }
+    nrv.vkBindBufferMemory(N.dev, b, dm, 0);
+    pthread_mutex_lock(&g_pmu);
+    if (g_npools == g_cpools) { g_cpools = g_cpools ? 2 * g_cpools : 64; g_pools = realloc(g_pools, g_cpools * sizeof *g_pools); }
+    int i = g_npools; while (i > 0 && g_pools[i - 1].base > (const uint8_t *)mem) { g_pools[i] = g_pools[i - 1]; i--; }
+    g_pools[i] = (pool_ent){ mem, size, b, dm, a - lo }; g_npools++;
+    pthread_mutex_unlock(&g_pmu);
+}
+void nr_pool_del(const void *mem) {
+    pthread_mutex_lock(&g_pmu);
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) {
+        nr_finish();   // (the GPU may still read it)
+        nrv.vkDestroyBuffer(N.dev, g_pools[i].buf, NULL); nrv.vkFreeMemory(N.dev, g_pools[i].mem, NULL);
+        memmove(g_pools + i, g_pools + i + 1, (g_npools - i - 1) * sizeof *g_pools); g_npools--; break; }
+    pthread_mutex_unlock(&g_pmu);
+}
+int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left) {
+    pthread_mutex_lock(&g_pmu);
+    int lo = 0, hi = g_npools - 1, hit = -1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pools[m].base <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
+    int ok = hit >= 0 && addr < (uint64_t)(uintptr_t)g_pools[hit].base + g_pools[hit].size;
+    if (ok) { const pool_ent *p = &g_pools[hit]; uint64_t o = addr - (uint64_t)(uintptr_t)p->base; *b = p->buf; *off = p->shift + o; if (left) *left = p->size - o; }
+    pthread_mutex_unlock(&g_pmu);
+    return ok;
+}
+
+// ---------- Submissions ----------
+enum { NSUB = 4, CHUNK = 32u << 20 };
+static nr_sub g_subs[NSUB]; static int g_subi;
+static uint64_t g_fence_next = 1, g_fence_done;
+static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
+static void sub_make(nr_sub *s) {
+    VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = N.qf };
+    nrv.vkCreateCommandPool(N.dev, &pi, NULL, &s->pool);
+    VkCommandBuffer cbs[2]; VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 };
+    nrv.vkAllocateCommandBuffers(N.dev, &ai, cbs); s->cb = cbs[0]; s->pre = cbs[1];
+    VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; nrv.vkCreateFence(N.dev, &fi, NULL, &s->fence);
+}
+static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its events, then it is free
+    for (int i = 0; i < s->ncw; i++) { nr_cpu_write *w = &s->cw[i];
+        if (w->mode == 1) __atomic_fetch_add((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST);
+        else if (w->mode == 2) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t r[2] = { 0, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec }; memcpy(w->ptr, r, 16); }
+        else __atomic_store_n((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST); }
+    s->ncw = 0; s->busy = 0; if (s->value > g_fence_done) g_fence_done = s->value;
+}
+static int sub_poll(nr_sub *s, uint64_t timeout) {
+    if (!s->busy) return 1;
+    if (nrv.vkWaitForFences(N.dev, 1, &s->fence, VK_TRUE, timeout) != VK_SUCCESS) return 0;
+    sub_done(s); return 1;
+}
+void *nr_arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *off) {
+    nr_sub *s = g_nr_sub; if (!s) { NRED_ONCE(1, "scratch memory asked for outside a submission"); return NULL; }
+    if (align < 16) align = 16; if (align < N.props.limits.minUniformBufferOffsetAlignment) align = N.props.limits.minUniformBufferOffsetAlignment;
+    if (align < N.props.limits.minStorageBufferOffsetAlignment) align = N.props.limits.minStorageBufferOffsetAlignment;
+    for (nr_chunk *c = s->arena; c; c = c->next) { VkDeviceSize at = (c->used + align - 1) & ~(align - 1); if (at + n <= c->size) { c->used = at + n; *b = c->buf; *off = at; return c->map + at; } }
+    nr_chunk *c = calloc(1, sizeof *c); c->size = n > CHUNK ? n : CHUNK;
+    void *m; c->buf = nr_buf_make(c->size, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &c->mem); c->map = m;
+    c->next = s->arena; s->arena = c; c->used = n; *b = c->buf; *off = 0; return c->map;
+}
+VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l) {
+    nr_sub *s = g_nr_sub; if (!s) return VK_NULL_HANDLE;
+    for (;;) {
+        if (s->dpi < s->ndp) {
+            VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = s->dp[s->dpi], .descriptorSetCount = 1, .pSetLayouts = &l };
+            VkDescriptorSet ds; if (!nrv.vkAllocateDescriptorSets(N.dev, &ai, &ds)) return ds;
+            s->dpi++; continue;
+        }
+        if (s->ndp == 64) { NRED_ONCE(2, "descriptor pools full in one submission"); return VK_NULL_HANDLE; }
+        VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768 },
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 4096 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096 },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 2048 } };
+        VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = sizeof ps / sizeof *ps, .pPoolSizes = ps };
+        if (nrv.vkCreateDescriptorPool(N.dev, &pci, NULL, &s->dp[s->ndp])) return VK_NULL_HANDLE;
+        s->ndp++;
+    }
+}
+VkCommandBuffer nr_pre_cb(void) {
+    nr_sub *s = g_nr_sub; if (!s) return VK_NULL_HANDLE;
+    if (!s->pre_used) { VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(s->pre, &bi); s->pre_used = 1; }
+    return s->pre;
+}
+void nr_barrier_all(VkCommandBuffer cb) {
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+    nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+void nr_sub_begin(void) {
+    nr_init(); if (!N.dev) return;
+#ifndef __ANDROID__
+    { static int hooked; if (!hooked++ && dm_fault_hook_register) dm_fault_hook_register(segv_hook); }
+#endif
+    pthread_mutex_lock(&g_smu);
+    nr_sub *s = &g_subs[g_subi]; g_subi = (g_subi + 1) % NSUB;
+    if (!s->pool) sub_make(s);
+    sub_poll(s, UINT64_MAX);
+    nrv.vkResetCommandPool(N.dev, s->pool, 0);
+    for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
+    s->dpi = 0; s->pre_used = 0;
+    for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    nrv.vkBeginCommandBuffer(s->cb, &bi);
+    g_nr_sub = s;
+}
+uint64_t nr_sub_commit(void) {
+    nr_sub *s = g_nr_sub; if (!s) return g_fence_next - 1;
+    nr_exec_flush();
+    nrv.vkEndCommandBuffer(s->cb);
+    VkCommandBuffer cbs[2]; uint32_t n = 0;
+    if (s->pre_used) { nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre); cbs[n++] = s->pre; }
+    cbs[n++] = s->cb;
+    nrv.vkResetFences(N.dev, 1, &s->fence);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
+    VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence);
+    if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
+    s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
+    pthread_mutex_unlock(&g_smu);
+    return s->value;
+}
+int nr_wait(uint64_t fence, uint64_t timeout_ns) {
+    if (fence <= g_fence_done) return 1;
+    for (int i = 0; i < NSUB; i++) if (g_subs[i].busy && g_subs[i].value <= fence && !sub_poll(&g_subs[i], timeout_ns)) return 0;
+    return 1;
+}
+void nr_finish(void) { for (int i = 0; i < NSUB; i++) if (g_subs[i].busy) sub_poll(&g_subs[i], UINT64_MAX); }
+uint64_t nr_last_fence(void) { return g_fence_next - 1; }
+uint64_t nr_next_fence(void) { return g_fence_next; }
+void nr_cpu_write_at_end(void *ptr, uint32_t mode, uint32_t value) {
+    nr_sub *s = g_nr_sub; if (!s || !ptr) return;
+    if (s->ncw == s->capcw) { s->capcw = s->capcw ? 2 * s->capcw : 64; s->cw = realloc(s->cw, s->capcw * sizeof *s->cw); }
+    s->cw[s->ncw++] = (nr_cpu_write){ ptr, mode, value };
+}
+
+static VkCommandPool g_once_pool; static VkFence g_once_fence;
+VkCommandBuffer nr_once_begin(void) {
+    if (!g_once_pool) { VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
+        nrv.vkCreateCommandPool(N.dev, &pi, NULL, &g_once_pool); VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; nrv.vkCreateFence(N.dev, &fi, NULL, &g_once_fence); }
+    VkCommandBuffer cb; VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_once_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    nrv.vkAllocateCommandBuffers(N.dev, &ai, &cb);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(cb, &bi);
+    return cb;
+}
+void nr_once_end(VkCommandBuffer cb) {
+    nr_barrier_all(cb); nrv.vkEndCommandBuffer(cb);
+    nrv.vkResetFences(N.dev, 1, &g_once_fence);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    pthread_mutex_lock(&g_smu); nrv.vkQueueSubmit(N.q, 1, &si, g_once_fence); pthread_mutex_unlock(&g_smu);
+    nrv.vkWaitForFences(N.dev, 1, &g_once_fence, VK_TRUE, UINT64_MAX);
+}
