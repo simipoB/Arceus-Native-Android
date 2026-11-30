@@ -83,6 +83,13 @@ void nr_pool_add(const void *mem, uint64_t size);
 void nr_pool_del(const void *mem);
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left);
 
+// ---- nr_pool_fd.c (owner: session 28): pools on drivers without host import (Adreno / Mali on Android): GPU memory mapped over the pool's pages ----
+void nr_pool_fd_dev_exts(const char **dext, uint32_t *n);   // before vkCreateDevice (N.inst, N.pd, N.props set): picks the route, appends its extensions (up to 3)
+int nr_pool_fd_route(void);                                  // 0 none, 1 the driver's memory exported, 2 dma-bufs from Android's heap imported
+int nr_pool_fd_add(const void *mem, uint64_t size, VkBuffer *buf, VkDeviceMemory *dm, VkDeviceSize *shift);   // 1: backed (buffer bound; shift = mem - its start)
+void nr_pool_fd_del(const void *mem, uint64_t size, VkBuffer buf, VkDeviceMemory dm);   // the game freed it, the GPU is done: pages back as ordinary memory, then freed
+// ---- end of nr_pool_fd.c's block ----
+
 // Submissions: a command buffer for the work in order (cb) and one run before it for uploads and image set-up (pre); per-submission scratch memory (arena) and
 // descriptor sets, reused once the submission's fence has passed
 typedef struct nr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize size, used; struct nr_chunk *next; } nr_chunk;

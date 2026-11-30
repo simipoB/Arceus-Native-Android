@@ -10,7 +10,8 @@
 - Names: mtl_X -> nr_X, nvn_vk_X -> nr_X, nvn_fgr_X -> nr_fgr_X, golden_be_X -> nr_golden_X.
 The prototypes come from the engine's own definitions (nvn_vk.c and the files it includes from dm/gfx/nvn), so the selector cannot drift from them; the compiler
 checks the nr_* declarations against dm/gfx/native/nr.h when it exists.
-The names: every backend function the rest of the Android app takes from nvn_vk.o (llvm-nm, 2026-11-29, Shield). The engine's data (g_nvn_*, g_st_*) and its dm_*
+The names: every backend function the rest of the Android app takes from nvn_vk.o (llvm-nm, 2026-11-29, Shield), and mtl_init (golden_play's; the app never calls
+it: the engine starts itself in its entry points, so the native renderer must as well). The engine's data (g_nvn_*, g_st_*) and its dm_*
 helpers stay the engine's: they are not dispatched.
 """
 import os, re, sys
@@ -25,7 +26,7 @@ mtl_addr mtl_alias_drop_pool mtl_alloc_stats mtl_args_stats mtl_bw mtl_create_ns
 mtl_exec_rest mtl_finish mtl_fps_target mtl_gpu_ms mtl_gpu_span mtl_has_window mtl_last_fence mtl_link_active mtl_link_wait_tick mtl_pkg_miss mtl_pkg_stats mtl_pool_add
 mtl_pool_add_ex mtl_pool_del mtl_pool_flags mtl_present mtl_present_qos mtl_present_wait mtl_presented_time mtl_prog_release mtl_read_texels mtl_reg_samp mtl_reg_tex
 mtl_set_depth_zero mtl_set_frame mtl_set_origin_lower_left mtl_set_tex_pool_n mtl_shader_seen mtl_stats mtl_sub_begin mtl_sub_commit mtl_sub_index mtl_tex_cpu_written
-mtl_tex_init mtl_tex_preupload mtl_tex_release mtl_ub_present mtl_udc_saved_bytes mtl_upload_bytes mtl_upload_gpu_ns_take mtl_upload_ns_take mtl_use_stats mtl_wait
+mtl_tex_init mtl_init mtl_tex_preupload mtl_tex_release mtl_ub_present mtl_udc_saved_bytes mtl_upload_bytes mtl_upload_gpu_ns_take mtl_upload_ns_take mtl_use_stats mtl_wait
 mtl_xv_window_tex
 nvn_fgr_arm_series
 nvn_vk_cache_save nvn_vk_crumbs_dump nvn_vk_device_mb nvn_vk_early_init nvn_vk_fg_gpu_ms nvn_vk_framegen_note nvn_vk_gpu_name nvn_vk_heap_alive nvn_vk_prewarm_progress

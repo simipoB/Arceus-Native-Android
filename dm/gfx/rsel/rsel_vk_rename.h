@@ -60,6 +60,7 @@
 #define mtl_sub_index vk_mtl_sub_index
 #define mtl_tex_cpu_written vk_mtl_tex_cpu_written
 #define mtl_tex_init vk_mtl_tex_init
+#define mtl_init vk_mtl_init
 #define mtl_tex_preupload vk_mtl_tex_preupload
 #define mtl_tex_release vk_mtl_tex_release
 #define mtl_ub_present vk_mtl_ub_present
