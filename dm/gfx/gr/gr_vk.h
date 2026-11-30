@@ -20,7 +20,7 @@ typedef struct {
 typedef struct { uint64_t addr, size; } gr_buf;
 typedef struct {
     gr_buf ubo[6][16], ssbo[6][16];
-    uint64_t tex[6][128];
+    uint64_t tex[6][128], img[6][32], samp[6][128];   // texture handles (texture | sampler << 20), image handles, separate sampler handles
     uint64_t vbuf[16], vbuf_size[16];
     const void *tex_pool, *samp_pool;   // NVNtexturePool / NVNsamplerPool (dpool_t) last set
 } gr_bindings;
@@ -47,3 +47,9 @@ __attribute__((weak)) void gr_vk_copy_b2t(const p_copy_b2t *c, const p_copy_stri
 __attribute__((weak)) void gr_vk_clear_tex(const p_clear_tex *c);
 __attribute__((weak)) void gr_vk_barrier(uint32_t nvn_bits);
 __attribute__((weak)) void gr_vk_timestamp(uint64_t addr);
+__attribute__((weak)) void gr_vk_update_buffer(uint64_t dst, uint64_t size, const void *data);   // in order with the GPU's work
+// Inside a secondary: clear attachments of the open pass (a colour target by index, or depth / stencil), within the scissor (gr_draw_state)
+__attribute__((weak)) void gr_vk_clear(gr_vk_cb *cb, const gr_draw_state *st, const p_clear_color *c, const p_clear_ds *ds);
+// NVN records with effects the CPU sees (OP_SIGNAL_EVENT, OP_FENCE_SYNC, OP_REPORT_COUNTER, OP_RESET_COUNTER, OP_RENDER_COND) and the transform feedback ones
+//   (OP_TF_BIND / OP_TF_STATE): the native renderer handles them as its own replay does, at this point of the submission
+__attribute__((weak)) void gr_vk_nvn_op(const op_hdr *h, const void *payload);

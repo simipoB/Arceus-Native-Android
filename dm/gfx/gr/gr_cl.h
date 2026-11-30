@@ -21,10 +21,11 @@ enum {
     GRC_CLEAR_COLOR, GRC_CLEAR_DS, GRC_COPY_BUFFER, GRC_COPY_IMAGE, GRC_BUFFER_TO_IMAGE, GRC_IMAGE_TO_BUFFER, GRC_BLIT, GRC_RESOLVE,
     GRC_FLUSH, GRC_INVALIDATE, GRC_TIMESTAMP, GRC_LINE_WIDTH,
     GRC_NEXT,            // the list goes on in another chunk (payload: its address)
+    GRC_NVN,             // an NVN command record (dm/gfx/nvn/nvn_obj.h: op_hdr + payload) that SiGfx recorded through the host NVN into this list (gr_nvn_alloc), until SiGfx is rewritten
     GRC_COUNT_
 };
 
-typedef struct { uint16_t op, size; } grc_hdr;   // size: bytes including the header, a multiple of 8
+typedef struct { uint16_t op, _pad; uint32_t size; } grc_hdr;   // size: bytes including the header, a multiple of 8 (8-byte header: payloads stay 8-aligned)
 
 // One recorded list: chunks of host memory, filled while the game records; frozen at end. The command buffer object's handle word (+0xc0) points at it
 typedef struct gr_list {

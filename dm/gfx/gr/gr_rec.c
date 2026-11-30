@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <pthread.h>
 
 // ---------- Lists ----------
 enum { CHUNK = 64 << 10 };
@@ -24,11 +25,40 @@ static void *put(gr_list *l, uint16_t op, uint32_t size) {
         grc_hdr *h = (grc_hdr *)l->cur; h->op = GRC_NEXT; h->size = 16; memcpy(l->cur + 8, &nx, 8);
         l->cur = nx; l->end = nx + CHUNK - 8;
     }
-    grc_hdr *h = (grc_hdr *)l->cur; h->op = op; h->size = (uint16_t)size; l->cur += size; l->bytes += size; l->ncmd++;
+    grc_hdr *h = (grc_hdr *)l->cur; h->op = op; h->_pad = 0; h->size = size; l->cur += size; l->bytes += size; l->ncmd++;
     return h + 1;
 }
 #define PUT(l, OP, T) ((T *)put((l), (OP), sizeof(grc_hdr) + sizeof(T)))
 static gr_list *rec(void *o) { gr_list *l = OBJ_LIST(o); return l && l->recording ? l : NULL; }
+
+// The NVN command buffers inside nn::gfx objects that are recording into gr lists (the object's +0xb8): SiGfx records into them through the host NVN, and those
+//   records come here (hle_nvn.c cmd_alloc → gr_nvn_alloc), in order with the nn::gfx commands
+enum { RN = 1024 };
+static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static const void *g_reg_cb[RN]; static gr_list *g_reg_l[RN]; static _Atomic int g_nreg;
+static uint32_t reg_slot(const void *cb) { return (uint32_t)(((uintptr_t)cb >> 4) * 0x9e3779b97f4a7c15ull >> 54) & (RN - 1); }
+static void reg_set(const void *cb, gr_list *l) {   // l NULL: remove
+    if (!cb) return;
+    pthread_mutex_lock(&g_reg_mu);
+    uint32_t s = reg_slot(cb), k = 0;
+    while (k < RN && g_reg_cb[s] && g_reg_cb[s] != cb) { s = (s + 1) & (RN - 1); k++; }
+    if (k < RN) {
+        if (l) { if (g_reg_cb[s] != cb) atomic_fetch_add(&g_nreg, 1); g_reg_cb[s] = cb; g_reg_l[s] = l; }
+        else if (g_reg_cb[s] == cb) { g_reg_l[s] = NULL; atomic_fetch_sub(&g_nreg, 1);   // (kept as a tombstone with no list: its slot stays taken, the probe goes on past it)
+        }
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+}
+uint8_t *gr_nvn_alloc(void *cb, uint32_t size);
+uint8_t *gr_nvn_alloc(void *cb, uint32_t size) {
+    if (!atomic_load_explicit(&g_nreg, memory_order_relaxed)) return NULL;
+    pthread_mutex_lock(&g_reg_mu);
+    uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
+    while (k < RN && g_reg_cb[s]) { if (g_reg_cb[s] == cb) { l = g_reg_l[s]; break; } s = (s + 1) & (RN - 1); k++; }
+    uint8_t *p = l && l->recording ? put(l, GRC_NVN, sizeof(grc_hdr) + size) : NULL;
+    pthread_mutex_unlock(&g_reg_mu);
+    return p;
+}
 
 // main+0x189cbf0: begin recording (the object's list is reused: its chunks stay; a new serial)
 void grl_begin(uint8_t *o) {
@@ -37,10 +67,12 @@ void grl_begin(uint8_t *o) {
     l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1; l->cacheable = -1;
     l->serial = atomic_fetch_add(&g_serial, 1) + 1;
     OBJ_HANDLE(o) = 0; o[0] = 2;
+    reg_set(*(void *const *)(o + 0xb8), l);
 }
 // main+0x189cc50: end recording; the handle word holds the list
 void grl_end(uint8_t *o) {
     gr_list *l = OBJ_LIST(o); if (!l) return;
+    reg_set(*(void *const *)(o + 0xb8), NULL);
     grc_hdr *h = (grc_hdr *)l->cur; h->op = GRC_END; h->size = 8;
     l->recording = 0; OBJ_HANDLE(o) = (uint64_t)(uintptr_t)l; o[0] = 1;
 }

@@ -199,6 +199,8 @@ static void call(const gr_list *n, int depth, gr_vk_cb *into, int state_only) {
 }
 // A list that only sets state, binds and draws (and calls lists that do the same) can be a secondary of its own (worked out once per recording, kept on the list)
 static int cacheable_walk(const gr_list *l);
+static int nvn_list_cacheable(const uint8_t *p, int depth);
+static int nvn_op_cacheable(uint32_t op);
 static int cacheable(const gr_list *l) {
     if (l->cacheable < 0) ((gr_list *)l)->cacheable = (int8_t)cacheable_walk(l);
     return l->cacheable;
@@ -213,6 +215,10 @@ static int cacheable_walk(const gr_list *l) {
         case GRC_RT: case GRC_CLEAR_COLOR: case GRC_CLEAR_DS: case GRC_COPY_BUFFER: case GRC_COPY_IMAGE: case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER:
         case GRC_BLIT: case GRC_RESOLVE: case GRC_DISPATCH: case GRC_TIMESTAMP: return 0;
         case GRC_CALL: { const grc_call *c = (const void *)(h + 1); if (c->list && !cacheable(c->list)) return 0; break; }
+        case GRC_NVN: { op_hdr oh; memcpy(&oh, h + 1, sizeof oh);
+            if (oh.op == OP_CALL) { uint64_t n; memcpy(&n, (const uint8_t *)(h + 1) + sizeof oh, 8); if (n && !nvn_list_cacheable((const uint8_t *)(uintptr_t)n, 0)) return 0; }
+            else if (!nvn_op_cacheable(oh.op)) return 0;
+            break; }
         default: break;
         }
         p += h->size;
@@ -220,6 +226,98 @@ static int cacheable_walk(const gr_list *l) {
     return 0;
 }
 static void outside(void) { pass_end(); }
+
+// ---------- NVN records inside gr lists (GRC_NVN: what SiGfx recorded through the host NVN, until it is rewritten), and NVN command lists they call ----------
+// The same state as the nn::gfx commands set, from the host's own record format (dm/gfx/nvn/nvn_obj.h, written by hle_nvn.c)
+static p_copy_stride g_row_stride, g_img_stride = { 0, 1 };
+static void walk_nvn(const uint8_t *p, int depth, gr_vk_cb *into, int state_only);
+static int nvn_op_cacheable(uint32_t op) {   // (an NVN record a cached secondary may hold: state, binds, draws)
+    switch (op) {
+    case OP_BEGIN: case OP_END: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
+    case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET: case OP_DRAW: case OP_DRAW_IDX:
+    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_RAST_DISCARD: case OP_COPY_STRIDE: return 1;
+    default: return 0;
+    }
+}
+static int nvn_op_state(uint32_t op) { return op != OP_DRAW && op != OP_DRAW_IDX && op != OP_DISPATCH && nvn_op_cacheable(op) && op != OP_BEGIN && op != OP_END; }
+static void handles_in(uint64_t *dst, int max, const p_bind_handles *b) {
+    for (int i = 0; i < b->n && b->first + i < max; i++) {
+        uint64_t v = b->h[i];
+        if (b->defer && b->src) memcpy(&v, (const void *)(uintptr_t)(b->src + 8 * (uint64_t)i), 8);   // (BindTexturesDeferred: the handles are read where the game keeps them, now)
+        dst[b->first + i] = v;
+    }
+}
+static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, int state_only) {
+    if (nvn_op_state(h->op)) g_dirty = 1;
+    switch (h->op) {
+    case OP_BEGIN: case OP_END: case OP_JUMP: break;
+    case OP_CALL: { uint64_t n; memcpy(&n, a, 8); if (n && depth < 8) walk_nvn((const uint8_t *)(uintptr_t)n, depth + 1, into, state_only); break; }
+    case OP_SET_RT: if (!state_only && !into) { pass_end(); memcpy(&P.rt, a, sizeof P.rt); P.rt_set = 1; } break;
+    case OP_VIEWPORTS: { const p_viewports *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) memcpy(S.vp[v->first + i], v->v[i], 16);
+        if (v->first + v->n > S.nvp) S.nvp = v->first + v->n; break; }
+    case OP_SCISSOR: { const p_scissor *s = a; S.sc[0][0] = s->x; S.sc[0][1] = s->y; S.sc[0][2] = s->w; S.sc[0][3] = s->h; if (S.nsc < 1) S.nsc = 1; break; }
+    case OP_DEPTH_RANGE: { const p_depth_range *d = a; S.dr[0][0] = d->n; S.dr[0][1] = d->f; break; }
+    case OP_BIND_PROGRAM: { const p_bind_program *b = a; for (int st = 0; st < 6; st++) if (b->stages >> st & 1) S.bst[st] = b->prog; break; }
+    case OP_BIND_STATE: { const p_bind_state *b = a;
+        switch (b->kind) { case 0: { blend_st bs; memcpy(&bs, b->bytes, sizeof bs); if (bs.target < 8) S.blend[bs.target] = bs; break; }
+            case 1: memcpy(&S.color, b->bytes, sizeof S.color); break; case 2: memcpy(&S.chmask, b->bytes, sizeof S.chmask); break;
+            case 3: memcpy(&S.ms, b->bytes, sizeof S.ms); break; case 4: memcpy(&S.poly, b->bytes, sizeof S.poly); break; case 5: memcpy(&S.ds, b->bytes, sizeof S.ds); break; }
+        break; }
+    case OP_BIND_VATTR: { const p_bind_vattr *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) S.attr[v->first + i] = v->st[i]; S.nattr = v->first + v->n; break; }
+    case OP_BIND_VSTREAM: { const p_bind_vstream *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) S.stream[v->first + i] = v->st[i]; S.nstream = v->first + v->n; break; }
+    case OP_BIND_VBUF: { const p_bind_vbuf *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) { B.vbuf[v->first + i] = v->r[i].address; B.vbuf_size[v->first + i] = v->r[i].size; } break; }
+    case OP_BIND_UBO: case OP_BIND_SSBO: { const p_bind_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) {
+        if (h->op == OP_BIND_UBO) B.ubo[b->stage][b->index] = (gr_buf){ b->addr, b->size }; else B.ssbo[b->stage][b->index] = (gr_buf){ b->addr, b->size }; } break; }
+    case OP_BIND_TEX: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.tex[b->stage], 128, b); break; }
+    case OP_BIND_SAMP: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.samp[b->stage], 128, b); break; }
+    case OP_BIND_IMG: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.img[b->stage], 32, b); break; }
+    case OP_STENCIL: { const p_stencil *s = a; for (int f = 0; f < 2; f++) { if (!(s->face >> f & 1)) continue;   // (face: 1 front, 2 back, 3 both)
+        if (s->which == 0) S.st_vmask[f] = (uint32_t)s->value_mask; else if (s->which == 1) S.st_wmask[f] = (uint32_t)s->mask; else S.st_ref[f] = (uint32_t)s->ref; } break; }
+    case OP_POLY_OFFSET: S.po = *(const p_poly_offset *)a; break;
+    case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;
+    case OP_DEPTH_CLAMP: S.depth_clamp = ((const p_depth_clamp *)a)->on; break;
+    case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)a)->on; break;
+    case OP_SET_TEX_POOL: B.tex_pool = ((const p_set_pool *)a)->pool; break;
+    case OP_SET_SAMP_POOL: B.samp_pool = ((const p_set_pool *)a)->pool; break;
+    case OP_COPY_STRIDE: { const p_copy_stride *c = a; if (c->image) g_img_stride = *c; else g_row_stride = *c; break; }
+    case OP_DRAW: if (!state_only) draw_in(into, a, NULL); break;
+    case OP_DRAW_IDX: if (!state_only) draw_in(into, NULL, a); break;
+    case OP_DISPATCH: if (!state_only && !into) { outside(); gr_vk_dispatch(&S, &B, a); } break;
+    case OP_CLEAR_COLOR: case OP_CLEAR_DS: if (!state_only && !into) {   // (inside the pass the targets set: begun now if it is not open)
+        if (!P.open && !pass_begin(NULL)) break;
+        if (!P.sec && !(P.sec = gr_vk_secondary_begin())) break;
+        gr_vk_clear(P.sec, &S, h->op == OP_CLEAR_COLOR ? a : NULL, h->op == OP_CLEAR_DS ? a : NULL); } break;
+    case OP_BARRIER: if (!state_only && !into && !P.open) gr_vk_barrier((uint32_t)*(const int32_t *)a); break;
+    case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
+    case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
+    case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
+    case OP_COPY_T2T: if (!state_only && !into) { outside(); gr_vk_copy_t2t(a); } break;
+    case OP_CLEAR_TEX: if (!state_only && !into) { outside(); gr_vk_clear_tex(a); } break;
+    default: if (!state_only && !into) { if (h->op != OP_TF_BIND && h->op != OP_TF_STATE) outside(); gr_vk_nvn_op(h, a); } break;   // (CPU-visible effects, transform feedback)
+    }
+}
+static void walk_nvn(const uint8_t *p, int depth, gr_vk_cb *into, int state_only) {
+    for (int guard = 0; guard < 1 << 22; guard++) {
+        op_hdr h; memcpy(&h, p, sizeof h); const uint8_t *a = p + sizeof h;
+        if (h.op == OP_END) return;
+        if (h.op == OP_JUMP) { uint64_t n; memcpy(&n, a, 8); p = (const uint8_t *)(uintptr_t)n; continue; }
+        nvn_op(&h, a, depth, into, state_only);
+        if (!h.size) return;
+        p += h.size;
+    }
+}
+static int nvn_list_cacheable(const uint8_t *p, int depth) {
+    for (int guard = 0; guard < 1 << 22; guard++) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (h.op == OP_END) return 1;
+        if (h.op == OP_JUMP) { uint64_t n; memcpy(&n, p + sizeof h, 8); p = (const uint8_t *)(uintptr_t)n; continue; }
+        if (h.op == OP_CALL) { uint64_t n; memcpy(&n, p + sizeof h, 8); if (depth >= 8 || (n && !nvn_list_cacheable((const uint8_t *)(uintptr_t)n, depth + 1))) return 0; }
+        else if (!nvn_op_cacheable(h.op)) return 0;
+        if (!h.size) return 0;
+        p += h.size;
+    }
+    return 0;
+}
 static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
     const uint8_t *p = l->first;
     for (;;) {
@@ -262,6 +360,7 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
         case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: if (!state_only && !into) { outside(); copy_buffer_image(a, h->op == GRC_IMAGE_TO_BUFFER); } break;
         case GRC_RESOLVE: if (!state_only && !into) { outside(); resolve(a); } break;
+        case GRC_NVN: { op_hdr oh; memcpy(&oh, a, sizeof oh); nvn_op(&oh, (const uint8_t *)a + sizeof oh, depth, into, state_only); break; }
         case GRC_COPY_IMAGE: if (!state_only && !into) { outside(); copy_image(a); } break;
         case GRC_BLIT: if (!state_only && !into) { outside(); blit(a); } break;
         default: break;

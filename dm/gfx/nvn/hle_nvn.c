@@ -821,9 +821,13 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
     CB(c)->used = 0;   // GetCommandMemoryUsed counts from the start of the memory the game last added, across recordings (see there)
 }
 NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) { (void)c; (void)m; (void)n; }
+// The game renderer (DM_GR=2, dm/gfx/gr): a command buffer inside an nn::gfx object that is recording into a gr list takes its records there, in order with the
+//   nn::gfx commands around them (SiGfx draws into the render paths' buffers directly, until it is rewritten too). NULL: not one of those
+__attribute__((weak)) uint8_t *gr_nvn_alloc(void *cb, uint32_t size);
 // Get space for one record; if not enough, call back into the game per the NVN convention to add command memory
 static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
     size = (size + 7) & ~7u;
+    if (gr_nvn_alloc) { uint8_t *g = gr_nvn_alloc(o, size); if (g) return g; }
     for (int tries = 0; !o->cur || o->cur + size + OP_RESERVE > o->end; tries++) {
         // The game's callback cannot supply enough (newer-SDK games hand out small chunks sized for real-device commands, or disable the callback and manage memory themselves): continue recording in a host segment instead of aborting
         if (!o->cb || tries == 2) {
