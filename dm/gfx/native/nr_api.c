@@ -73,6 +73,44 @@ static void *swap_job_main(void *p) { struct swap_job *j = p; if (j->make) j->r 
 static int swap_job(int make, void *win, int srgb) { struct swap_job j = { make, win, srgb, 0 }; pthread_t t; if (pthread_create(&t, NULL, swap_job_main, &j)) return 0; pthread_join(t, NULL); return j.r; }
 void nr_window_term(void) { if (!N.dev) return; pthread_mutex_lock(&g_wmu); if (W.sc || W.surf) swap_job(0, NULL, 0); pthread_mutex_unlock(&g_wmu); }
 
+// ---------- Frame pacing (VK_GOOGLE_display_timing), as the older engine paces by default (nvn_vk.c pace_time, vk_pace.h vkp_want_grid): each frame asks to be shown
+// one frame interval (1 / the game's frame rate, whole refreshes of the display) after the one before, on the display's own vsyncs, a full interval ahead of being handed
+// over; a late frame takes a full lead again. The display's refresh is asked once a second (Android changes the mode after the swapchain is made). Every 10 s the display's
+// record goes to the log: frames shown, uneven (more than half a refresh off the interval), pauses (over 4 intervals), mean interval. DM_NR_PACE=0: off
+#include "vk_pace.h"
+#include <time.h>
+int nr_fps_target(void);
+static vk_pacer g_vkp; static uint64_t g_refresh, g_pid;
+static PFN_vkGetRefreshCycleDurationGOOGLE p_refresh; static PFN_vkGetPastPresentationTimingGOOGLE p_past;
+static struct { uint64_t last_log, n, uneven, pauses, sum, nsum, prev; } PS;
+extern int dm_fps_live __attribute__((weak));   // (loader.c: the live target the in-game menu switches)
+static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+uint64_t nr_display_refresh_ns(void) { return g_refresh; }   // (nvn_vk.c dm_display_refresh_ns under the native renderer: the game's vsync timer follows the display)
+static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
+    static int off = -1; if (off < 0) { const char *e = getenv("DM_NR_PACE"); off = e && !strcmp(e, "0"); }
+    if (!N.dtiming || off) return 0;
+    if (!p_refresh) { p_refresh = (PFN_vkGetRefreshCycleDurationGOOGLE)nrv.vkGetDeviceProcAddr(N.dev, "vkGetRefreshCycleDurationGOOGLE"); p_past = (PFN_vkGetPastPresentationTimingGOOGLE)nrv.vkGetDeviceProcAddr(N.dev, "vkGetPastPresentationTimingGOOGLE"); if (!p_refresh) return 0; }
+    uint64_t now = mono();
+    { static uint64_t last; if (now - last >= 1000000000ull) { last = now; VkRefreshCycleDurationGOOGLE rc = { 0 };
+        if (!p_refresh(N.dev, sc, &rc) && rc.refreshDuration && (rc.refreshDuration > g_refresh + g_refresh / 16 || rc.refreshDuration + rc.refreshDuration / 16 < g_refresh)) {
+            NLOG("display refresh %.3f ms (%.2f Hz)", rc.refreshDuration / 1e6, 1e9 / (double)rc.refreshDuration); g_refresh = rc.refreshDuration; g_vkp.next = 0; g_vkp.vs = 0; } } }
+    if (!g_refresh) return 0;
+    int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
+    uint64_t r = g_refresh, frame = 1000000000ull / (uint64_t)(fps > 0 ? fps : 30), k = (frame + r / 2) / r; if (!k) k = 1;
+    uint64_t iv = k * r;
+    if (p_past) { uint32_t n = 0;
+        if (!p_past(N.dev, sc, &n, NULL) && n) { VkPastPresentationTimingGOOGLE t[16]; if (n > 16) n = 16;
+            if (p_past(N.dev, sc, &n, t) >= 0) for (uint32_t i = 0; i < n; i++) { uint64_t a = t[i].actualPresentTime; if (!a) continue; PS.n++; g_vkp.vs = a;
+                if (PS.prev && a > PS.prev) { uint64_t dd = a - PS.prev; if (dd > 4 * iv) PS.pauses++; else { PS.sum += dd; PS.nsum++; if (dd + r / 2 < iv || dd > iv + r / 2) PS.uneven++; } }
+                PS.prev = a; } } }
+    if (now - PS.last_log >= 10000000000ull) {
+        if (PS.last_log && PS.n) NLOG("frame pacing: %llu frames shown in 10 s, %llu uneven, %llu pauses, mean interval %.2f ms (target %.2f ms = %llu refreshes of %.2f ms)",
+            (unsigned long long)PS.n, (unsigned long long)PS.uneven, (unsigned long long)PS.pauses, PS.nsum ? PS.sum / 1e6 / (double)PS.nsum : 0.0, iv / 1e6, (unsigned long long)k, r / 1e6);
+        PS.n = PS.uneven = PS.pauses = PS.sum = PS.nsum = 0; PS.last_log = now; }
+    if (k < 2) return 0;   // (the display's own rate: as soon as it can)
+    pt->presentID = (uint32_t)++g_pid; pt->desiredPresentTime = vkp_want_grid(&g_vkp, now, r, iv, iv);
+    return 1;
+}
 static uint64_t g_presents;
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     (void)period_s; g_presents++;
@@ -120,6 +158,8 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &W.acq[s], .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
                         .signalSemaphoreCount = 1, .pSignalSemaphores = &W.done[idx] };
     VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &W.done[idx], .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &idx };
+    VkPresentTimeGOOGLE pt; VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt };
+    if (nr_pace(W.sc, &pt)) pi.pNext = &pti;
     pthread_mutex_lock(&g_nr_qmu);
     nrv.vkQueueSubmit(N.q, 1, &si, W.fence[s]);
     r = nrv.vkQueuePresentKHR(N.q, &pi);

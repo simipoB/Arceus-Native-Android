@@ -66,6 +66,7 @@ typedef struct {
     int host_import;          // VK_EXT_external_memory_host: game pools imported as buffers
     VkDeviceSize import_align;
     int clip_control;         // VK_EXT_depth_clip_control: NVN's GL depth mode (z in [-w, w])
+    int dtiming;              // VK_GOOGLE_display_timing (Android): frame pacing (nr_api.c nr_pace)
     int mdic;                 // vkCmdDraw(Indexed)IndirectCount (Vulkan 1.2 drawIndirectCount): the GPU reads a multi-draw's count
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color

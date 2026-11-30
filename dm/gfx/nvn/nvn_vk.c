@@ -7582,7 +7582,9 @@ static int swap_ensure_now(void *win, int srgb) {
 // ---------- Frame pacing ----------
 static int pace_off(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_PACE"); v = e && !atoi(e); } return v; }
 // The display's refresh period for the game's vsync timer (hle_sdk16.c vsync_thread): its 60 Hz then follows the display's own clock; 0 when not pacing
-uint64_t dm_display_refresh_ns(void) { return pace_off() ? 0 : g_refresh_ns; }
+uint64_t dm_display_refresh_ns(void) { extern int rsel_native(void) __attribute__((weak)); uint64_t nr_display_refresh_ns(void) __attribute__((weak));
+    if (rsel_native && rsel_native() && nr_display_refresh_ns) return nr_display_refresh_ns();   // (the native renderer paces: its display's refresh)
+    return pace_off() ? 0 : g_refresh_ns; }
 static struct { uint64_t last_log, n, uneven, pauses, sum, nsum, prev_actual; uint32_t id; } g_pace;
 static uint64_t g_pace_asked;   // the time the last frame presented asked to be shown (0: none: no display timing, pacing off, a rate the display's own); mtl_present
 // The asked times (vk_pace.h): the grid (g_vkp.next, shared with frame generation's pictures), the GPU's time of the last frames, the display's record of the
