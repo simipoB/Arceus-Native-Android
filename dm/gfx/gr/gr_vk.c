@@ -29,6 +29,7 @@ struct gr_vk_cb {
     gr_dset *sets; int nsets, capsets;
     gr_chunk *arena;
     int volatile_;            // read the game's memory at record time: not to be kept past its frame
+    int prim;                 // no command buffer of its own: records into the frame's primary, inside its pass (inline_mode)
     uint64_t ids[4];          // the texture and sampler descriptor IDs it bound, as a 256-bit filter (gr_vk_cb_uses: kept until one of them changes)
     uint64_t fence;           // freed once this submission is done (set at free)
     struct gr_vk_cb *next;
@@ -131,7 +132,7 @@ static void cb_destroy(gr_vk_cb *c) {
     // (kept and begun again, without a reset of its own: a begin resets it, the pool allowing that. Freed and made anew, each frame's several hundred went
     //   through the kernel for their memory (S25+ 11-30 profile: 47 % of the CPU in ioctl, 13 % in mmap / munmap / madvise). A RELEASE_RESOURCES reset crashed
     //   Adreno before, while draws could still go out without a descriptor set)
-    if (c->cb) { if (g_ncb_free < CB_KEEP) g_cb_free[g_ncb_free++] = c->cb; else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
+    if (c->cb && !c->prim) { if (g_ncb_free < CB_KEEP) g_cb_free[g_ncb_free++] = c->cb; else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
     for (int i = 0; i < c->nsets; i++) dpool_release(c->sets[i].pool);
     for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; chunk_put(k); }
     // (the struct and its set list kept for the next secondary: malloc / free of them was ~14 % of the CPU with its locks, S25+ 11-30 profile)
@@ -185,6 +186,9 @@ void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with ev
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
+// Without kept secondaries (the default: DM_GR_CACHE unset) a pass's draws are recorded straight into the primary, its contents inline: a secondary per pass
+//   (163 a field frame) cost its begin, end and execute, and Adreno's vkCmdBeginRendering with secondary contents mapped a large block each time (S25+ 11-30 profile)
+static int inline_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_GR_CACHE"); m = !(e && *e == '1'); } return m; }
 static struct { int open; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; } P;
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -223,7 +227,7 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     sa = da;
     if (cds && cds->depth_mask) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
     if (cds && cds->stencil_mask) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = inline_mode() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
@@ -235,6 +239,7 @@ void gr_vk_pass_end(void) { if (!P.open) return; nrv.vkCmdEndRendering(PRI()); n
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
+    if (inline_mode()) { c->cb = PRI(); c->prim = 1; gr_vk_live++; return c; }
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
     if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
     else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { if (g_ncbs_free < CB_KEEP) g_cbs_free[g_ncbs_free++] = c; else { free(c->sets); free(c); } return NULL; }
@@ -248,8 +253,8 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     nrv.vkBeginCommandBuffer(c->cb, &bi);
     return c;
 }
-void gr_vk_secondary_end(gr_vk_cb *c) { if (c) nrv.vkEndCommandBuffer(c->cb); }
-void gr_vk_execute(gr_vk_cb *c) { if (c && P.open) p_vkCmdExecuteCommands(PRI(), 1, &c->cb); }
+void gr_vk_secondary_end(gr_vk_cb *c) { if (c && !c->prim) nrv.vkEndCommandBuffer(c->cb); }
+void gr_vk_execute(gr_vk_cb *c) { if (c && !c->prim && P.open) p_vkCmdExecuteCommands(PRI(), 1, &c->cb); }
 void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; gr_vk_dead_n++; }
 
 // ---------- Descriptors (nr_exec.c's stage_writes, on gr's bindings and the secondary's own sets and memory) ----------
