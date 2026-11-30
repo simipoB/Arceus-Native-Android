@@ -95,3 +95,5 @@ uint32_t *spv_init_locals(const uint32_t *code, size_t words, size_t *out_words)
 // A copy in which a constant-zero limit of a min / max / clamp of a value selected between constants is a zero the compiler cannot fold (Arm erratum 3779215, see nvn_spv.c).
 // NULL if there is none
 uint32_t *spv_clamp_zero(const uint32_t *code, size_t words, size_t *out_words);
+// RelaxedPrecision on fragment float math whose values 16 bits would not break (level 1: what follows a texture read; 2: all of it). *nrelaxed: the ops decorated. NULL if none
+uint32_t *spv_relaxed(const uint32_t *code, size_t words, int level, size_t *out_words, unsigned *nrelaxed);

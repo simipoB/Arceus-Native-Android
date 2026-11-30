@@ -1729,3 +1729,108 @@ uint32_t *spv_vin_raw(const uint32_t *code, size_t words, uint32_t hmask, uint32
   none:
     free(locof); free(ptee); free(fw); free(tgt); free(rawp); free(mode); return NULL;
 }
+
+
+// (from branch mali-relaxed, unchanged: used by the native renderer under DM_NR_FS_RELAXED)
+// RelaxedPrecision for fragment shaders (DM_VK_FS_RELAXED=1 / 2, a test, off by default): Arm's Mali GPUs (and Adreno) run 16-bit float math at about twice the
+//   32-bit rate, and a driver may use it for any result decorated RelaxedPrecision. The game's shaders never ask for it, so every op runs at 32 bits.
+// A copy with RelaxedPrecision on the float arithmetic whose value never reaches what 16 bits would break (a value that does stays 32-bit, and everything it is made from):
+//   texture coordinates, LOD, bias, gradients and depth references; FragDepth; stores into buffers and images; float-to-integer conversions and bitcasts; comparisons,
+//   IsNan / IsInf; derivatives; and the inputs of divisions, normalize, length, distance, inverse square roots, pow, exp and exp2 (those ops stay 32-bit too). The last
+//   group is the range guard: half floats end at 65504 with 11 bits of mantissa, so a world position (thousands of units) minus the camera's loses its fraction and a
+//   vector longer than 256 overflows when normalized; whatever feeds those stays exact. Values are followed through the Function variables the translator writes
+//   (a variable whose value must stay exact makes every store into it exact).
+// level 1: only the ops whose value comes from a texture read (colours, the lighting after them); level 2: every op the rule above allows (about 79 % of Sword /
+//   Shield's fragment float math, 5.6 % with level 1, on 300 shaders of the pack, 2026-11-24). NULL when nothing is decorated, the module calls functions
+//   (not followed), or the analysis does not settle
+static int relax_glsl(uint32_t e) {   // the GLSL.std.450 instructions that may run at 16 bits (the range-guarded ones, Frexp / Modf / packing / interpolation never)
+    switch (e) {
+    case 1: case 2: case 3: case 4: case 6: case 8: case 9: case 10:   // Round RoundEven Trunc FAbs FSign Floor Ceil Fract
+    case 13: case 14: case 28: case 30: case 31:                       // Sin Cos Log Log2 Sqrt
+    case 37: case 40: case 43: case 46: case 48: case 49: case 50:     // FMin FMax FClamp FMix Step SmoothStep Fma
+    case 68: case 70: case 71: return 1;                               // Cross FaceForward Reflect
+    default: return 0; }
+}
+uint32_t *spv_relaxed(const uint32_t *code, size_t words, int level, size_t *out_words, unsigned *nrelaxed) {
+    enum { OpExtInstImport = 11, OpExtInst = 12, OpTypeFloat_ = 22, OpTypeVector_ = 23, OpFunction = 54, OpFunctionCall = 57, OpVariable_ = 59, OpLoad = 61, OpStore = 62,
+           OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate_ = 71, OpImageWrite = 99, OpImageQueryLod = 105, OpConvertFToU = 109, OpConvertFToS = 110,
+           OpBitcast = 124, OpFDiv = 136, OpIsNan = 156, OpIsInf = 157, OpLabel = 248 };
+    enum { F_FLT = 1, F_PREC = 2, F_TEX = 4, F_PVAR = 8, F_TVAR = 16, F_SKIP = 32, F_ROOTVAR = 64 };
+    if (nrelaxed) *nrelaxed = 0;
+    if (words < 5 || code[0] != 0x07230203u || level <= 0) return NULL;
+    uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
+    uint16_t *fl = calloc(bound, 2); uint32_t *def = calloc(bound, 4), *base = calloc(bound, 4), *stk = malloc(4 * (size_t)bound); uint32_t *o = NULL;
+    if (!fl || !def || !base || !stk) goto none;
+    uint32_t glsl = 0, sp = 0; size_t first_fn = 0, ins_pos = 0;
+    #define R_MARK(id) do { uint32_t m_ = (id); if (m_ < bound && !(fl[m_] & F_PREC)) { fl[m_] |= F_PREC; stk[sp++] = m_; } } while (0)
+    #define R_VAR(p) (base[p] ? base[p] : (p))
+    // (instructions with no result id in a function body: everything else there is <type> <id> ...)
+    #define R_NORES(op) ((op) == OpStore || (op) == 63 || (op) == 64 || (op) == OpImageWrite || ((op) >= 71 && (op) <= 75) || (op) == 8 || (op) == 317 || \
+                         ((op) >= 246 && (op) <= 256) || (op) == 224 || (op) == 225 || (op) == 4416 || (op) == OpFunction || (op) == OpLabel)
+    for (size_t i = 5; i < words;) {
+        uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) goto none; const uint32_t *x = code + i;
+        if (!ins_pos && !(op <= 8 || (op >= 10 && op <= 17) || (op >= 71 && op <= 75) || op == 317 || (op >= 330 && op <= 332) || op == 5632 || op == 5633)) ins_pos = i;
+        if (op == OpExtInstImport && n >= 3 && !strncmp((const char *)(x + 2), "GLSL.std.450", 4 * (n - 2))) glsl = x[1];
+        else if (op == OpTypeFloat_ && n >= 3 && x[2] == 32 && x[1] < bound) fl[x[1]] |= F_FLT;
+        else if (op == OpTypeVector_ && n == 4 && x[1] < bound && x[2] < bound && (fl[x[2]] & F_FLT)) fl[x[1]] |= F_FLT;
+        else if (op == OpDecorate_ && n >= 3 && x[1] < bound) {
+            if (x[2] == 42 || x[2] == 0) fl[x[1]] |= F_SKIP;   // NoContraction (exact on purpose), RelaxedPrecision already
+            else if (x[2] == 11 && n >= 4 && x[3] == 22) fl[x[1]] |= F_ROOTVAR; }   // BuiltIn FragDepth
+        else if (op == OpVariable_ && n >= 4 && x[2] < bound) { base[x[2]] = x[2]; if (x[3] == 2 || x[3] == 4 || x[3] == 12 || x[3] == 5349) fl[x[2]] |= F_ROOTVAR; }   // (Uniform, Workgroup, StorageBuffer, PhysicalStorageBuffer)
+        else if (op == OpFunction && !first_fn) first_fn = i;
+        else if (op == OpFunctionCall) goto none;
+        if (first_fn && i > first_fn && n >= 3 && !R_NORES(op) && x[2] < bound) def[x[2]] = (uint32_t)i;
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && n >= 4 && x[2] < bound && x[3] < bound) base[x[2]] = R_VAR(x[3]);
+        i += n; }
+    if (!first_fn || !ins_pos || ins_pos > first_fn) goto none;
+    // the roots: the operands 16 bits would break
+    for (size_t i = first_fn; i < words; i += code[i] >> 16) {
+        uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i;
+        if (((op >= 87 && op <= 98) || (op >= 305 && op <= 315) || op == OpImageQueryLod) && n >= 5) { for (uint32_t k = 4; k < n; k++) R_MARK(x[k]); }
+        else if (op == OpImageWrite) { for (uint32_t k = 1; k < n; k++) R_MARK(x[k]); }
+        else if ((op == OpConvertFToU || op == OpConvertFToS || op == OpBitcast || op == OpIsNan || op == OpIsInf || (op >= 207 && op <= 215)) && n >= 4) R_MARK(x[3]);
+        else if (((op >= 180 && op <= 191) || op == OpFDiv) && n >= 5) { R_MARK(x[3]); R_MARK(x[4]); }
+        else if (op == OpExtInst && n >= 6 && x[3] == glsl && (x[4] == 26 || x[4] == 27 || x[4] == 29 || x[4] == 32 || x[4] == 66 || x[4] == 67 || x[4] == 69)) { for (uint32_t k = 5; k < n; k++) R_MARK(x[k]); }
+        else if (op == OpStore && n >= 3 && x[1] < bound && (fl[R_VAR(x[1])] & F_ROOTVAR)) R_MARK(x[2]);
+    }
+    // backwards: an exact value's operands are exact; a load from a variable makes the variable exact, and so every value stored into it
+    for (int round = 0;; round++) {
+        if (round > 256) goto none;
+        while (sp) { uint32_t id = stk[--sp], d = def[id]; if (!d) continue; const uint32_t *x = code + d; uint32_t n = x[0] >> 16, op = x[0] & 0xffff;
+            if (op == OpLoad) { if (n >= 4 && x[3] < bound) fl[R_VAR(x[3])] |= F_PVAR; continue; }
+            for (uint32_t k = op == OpExtInst ? 5 : 3; k < n; k++) R_MARK(x[k]); }
+        int more = 0;
+        for (size_t i = first_fn; i < words; i += code[i] >> 16) { const uint32_t *x = code + i;
+            if ((x[0] & 0xffff) == OpStore && (x[0] >> 16) >= 3 && x[1] < bound && (fl[R_VAR(x[1])] & F_PVAR) && x[2] < bound && !(fl[x[2]] & F_PREC)) { R_MARK(x[2]); more = 1; } }
+        if (!more) break;
+    }
+    // level 1: forwards from the texture reads (an under-count where it does not settle is safe: fewer ops relaxed)
+    if (level == 1) for (int round = 0, more = 1; more && round < 64; round++) { more = 0;
+        for (size_t i = first_fn; i < words; i += code[i] >> 16) { const uint32_t *x = code + i; uint32_t n = x[0] >> 16, op = x[0] & 0xffff;
+            if (op == OpStore) { if (n >= 3 && x[1] < bound && x[2] < bound && (fl[x[2]] & F_TEX) && !(fl[R_VAR(x[1])] & F_TVAR)) { fl[R_VAR(x[1])] |= F_TVAR; more = 1; } continue; }
+            if (n < 3 || R_NORES(op) || x[2] >= bound || (fl[x[2]] & F_TEX)) continue;
+            int t = 0;
+            if (op >= 87 && op <= 98) t = 1;
+            else if (op == OpLoad) t = n >= 4 && x[3] < bound && (fl[R_VAR(x[3])] & F_TVAR);
+            else for (uint32_t k = op == OpExtInst ? 5 : 3; k < n && !t; k++) t = x[k] < bound && (fl[x[k]] & F_TEX);
+            if (t) { fl[x[2]] |= F_TEX; more = 1; } } }
+    // the ops to decorate
+    #define R_OP(x, n, op) ((n) >= 4 && (x)[1] < bound && (fl[(x)[1]] & F_FLT) && (x)[2] < bound && !(fl[(x)[2]] & (F_PREC | F_SKIP)) && (level >= 2 || (fl[(x)[2]] & F_TEX)) && \
+        ((op) == 127 || (op) == 129 || (op) == 131 || (op) == 133 || (op) == 140 || (op) == 141 || (op) == 142 || (op) == 148 || \
+         ((op) == OpExtInst && (n) >= 6 && glsl && (x)[3] == glsl && relax_glsl((x)[4]))))   // FNegate FAdd FSub FMul FRem FMod VectorTimesScalar Dot, the GLSL ones
+    unsigned cnt = 0;
+    for (size_t i = first_fn; i < words; i += code[i] >> 16) { const uint32_t *x = code + i; uint32_t n = x[0] >> 16, op = x[0] & 0xffff; if (R_OP(x, n, op)) cnt++; }
+    if (!cnt) goto none;
+    o = malloc(4 * (words + 3 * (size_t)cnt)); if (!o) goto none;
+    memcpy(o, code, 4 * ins_pos); size_t w = ins_pos;
+    for (size_t i = first_fn; i < words; i += code[i] >> 16) { const uint32_t *x = code + i; uint32_t n = x[0] >> 16, op = x[0] & 0xffff;
+        if (R_OP(x, n, op)) { o[w++] = 3u << 16 | OpDecorate_; o[w++] = x[2]; o[w++] = 0; } }   // (Decoration 0: RelaxedPrecision)
+    memcpy(o + w, code + ins_pos, 4 * (words - ins_pos)); w += words - ins_pos;
+    #undef R_OP
+    #undef R_MARK
+    #undef R_VAR
+    #undef R_NORES
+    free(fl); free(def); free(base); free(stk); *out_words = w; if (nrelaxed) *nrelaxed = cnt; return o;
+none:
+    free(fl); free(def); free(base); free(stk); free(o); return NULL;
+}
