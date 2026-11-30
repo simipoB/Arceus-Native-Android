@@ -84,17 +84,21 @@ void nvn_trace_c(uint64_t i, uint64_t lr, uint64_t fp, uint64_t x0, uint64_t x1,
     uint64_t extra = 0; int ndraw = 0;
     if (compact) {
         if (!cls[i]) return;
-        enum { HN = 8192, SN = 1 << 16 }; static uint64_t hk[HN]; static int hv[HN]; static uint64_t seen[SN];
+        enum { HN = 8192, SN = 1 << 16 }; static uint64_t hk[HN]; static int hv[HN], hn; static uint64_t seen[SN]; static int sn;
         pthread_mutex_lock(&mu);
+        // (both tables are cleared when half full: the per-frame recordings bring new handles every frame, and a full table made the probes below endless)
+        if (hn > HN / 2) { memset(hk, 0, sizeof hk); hn = 0; }
+        if (sn > SN / 2) { memset(seen, 0, sizeof seen); sn = 0; }
         uint32_t hs = (uint32_t)((x0 >> 4) * 0x9e3779b97f4a7c15ull >> 51) & (HN - 1);
         while (hk[hs] && hk[hs] != x0) hs = (hs + 1) & (HN - 1);
+        if (!hk[hs] && (cls[i] == 1 || cls[i] == 2)) hn++;
         if (cls[i] == 2) { hk[hs] = x0; hv[hs] = 0; pthread_mutex_unlock(&mu); return; }
         if (cls[i] == 1) { if (!hk[hs]) hk[hs] = x0; hv[hs]++; }
         if (cls[i] == 3) { ndraw = hk[hs] ? hv[hs] : 0; if (!ndraw) { pthread_mutex_unlock(&mu); return; } extra = trace_cb_begin(x0); hv[hs] = 0; }
         if (cls[i] == 4 || cls[i] == 5) { const uint64_t *h = (const uint64_t *)(uintptr_t)x2; extra = h ? h[0] : 0;
             if (cls[i] == 4) { uint32_t s2 = (uint32_t)((extra >> 3) * 0x9e3779b97f4a7c15ull >> 48) & (SN - 1);
                 while (seen[s2] && seen[s2] != extra) s2 = (s2 + 1) & (SN - 1);
-                if (seen[s2]) { pthread_mutex_unlock(&mu); return; } seen[s2] = extra; } }
+                if (seen[s2]) { pthread_mutex_unlock(&mu); return; } seen[s2] = extra; sn++; } }
     } else pthread_mutex_lock(&mu);
     if ((long)fr >= first + nfr) { if (f) { fclose(f); f = NULL; LOG("[nvn] DM_NVN_TRACE: frames %ld..%ld written", first, first + nfr - 1); } done = 1; pthread_mutex_unlock(&mu); return; }
     if (!f) { const char *p = getenv("DM_NVN_TRACE_FILE"); f = p ? fopen(p, "w") : NULL; if (!f) { LOG("[RED] DM_NVN_TRACE: cannot open %s", p ? p : "(no DM_NVN_TRACE_FILE)"); done = 1; pthread_mutex_unlock(&mu); return; }
