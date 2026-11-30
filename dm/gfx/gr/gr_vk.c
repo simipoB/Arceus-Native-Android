@@ -32,10 +32,6 @@ struct gr_vk_cb {
     uint64_t ids[4];          // the texture and sampler descriptor IDs it bound, as a 256-bit filter (gr_vk_cb_uses: kept until one of them changes)
     uint64_t fence;           // freed once this submission is done (set at free)
     struct gr_vk_cb *next;
-    // the last draw's descriptor set and what was written to it (set_for: the next draw with the same layout and writes binds it again), and the last driver
-    //   constant blocks per stage (stage_writes: a block with the same content is used again)
-    VkDescriptorSetLayout last_dsl; VkDescriptorSet last_set; uint32_t last_nsig; uint64_t last_sig[4 * 128];
-    uint8_t *drv_map[6][2]; VkBuffer drv_b[6][2]; VkDeviceSize drv_o[6][2];
 };
 int gr_vk_cb_volatile(const gr_vk_cb *cb);
 int gr_vk_cb_volatile(const gr_vk_cb *cb) { return cb && cb->volatile_; }
@@ -273,22 +269,21 @@ void gr_crash_note(void) {
             (unsigned long long)(uintptr_t)e->ib, (unsigned long long)e->io, (unsigned long long)e->ibuf, e->nsets);
         if (m > 0 && write(2, b, (size_t)(m < (int)sizeof b ? m : (int)sizeof b - 1)) < 0) {} }
 }   // (DM_NR_LOGDRAW: the same lines as nr_exec.c logs, to compare a draw between the two)
-enum { WMAX = 128 };   // (writes of one draw, all stages)
-static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st, VkWriteDescriptorSet *w, VkDescriptorBufferInfo *bi, VkDescriptorImageInfo *ii, VkBufferView *bv, uint32_t *pnw) {
+static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
-    uint32_t nw = *pnw;
+    VkWriteDescriptorSet w[64]; VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64]; VkBufferView bv[64]; uint32_t nw = 0;
     static const VkDescriptorType DT[9] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
-    for (int i = 0; i < s->nres && nw < WMAX; i++) {
+    for (int i = 0; i < s->nres && nw < 64; i++) {
         const spv_res *r = &s->res[i]; const nr_how *h = &s->how[i];
-        w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = VK_NULL_HANDLE, .dstBinding = r->binding + s->shift, .descriptorCount = 1, .descriptorType = DT[r->kind < 9 ? r->kind : 1] };
+        w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = r->binding + s->shift, .descriptorCount = 1, .descriptorType = DT[r->kind < 9 ? r->kind : 1] };
         switch (r->kind) {
         case SPV_RES_UBO: case SPV_RES_SSBO: {
             VkBuffer b = N.zero_buf; VkDeviceSize o = 0, n = 65536;
             if (h->what == NW_SUPPORT) b = N.support_buf;
             else if (h->what == NW_C1) { b = s->c1buf; o = s->c1off; n = s->c1len; }
             else if (h->what == NW_DRV0 || h->what == NW_DRV2) {
-                uint8_t d[0xA00]; n = 0xA00;   // (made here, then into the secondary's memory unless the last block of this stage and kind holds the same)
+                uint8_t *d = cb_arena(c, 0xA00, 256, &b, &o); n = 0xA00; if (!d) { b = N.zero_buf; o = 0; break; }
                 memset(d, 0, 0xA00);
                 if (h->what == NW_DRV0) {
                     int base = DM_GAME_NVN_SSBO_BASE(st);
@@ -301,10 +296,6 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
                     for (int q = 0; q < DM_GAME_NVN_IMG_SLOTS && q < 32; q++) { uint32_t ih = (uint32_t)B->img[st][q]; memcpy(d + DM_GAME_NVN_IMG_BASE + 8 * q, &ih, 4); }
                     for (int q = 0; q < 128; q++) { uint32_t sh = (uint32_t)B->samp[st][q]; memcpy(d + DM_GAME_NVN_SAMP_BASE + 8 * q, &sh, 4); }
                 }
-                int kd = h->what == NW_DRV2, sd = st < 6 ? st : 5;
-                if (c->drv_map[sd][kd] && !memcmp(c->drv_map[sd][kd], d, 0xA00)) { b = c->drv_b[sd][kd]; o = c->drv_o[sd][kd]; }
-                else { uint8_t *m = cb_arena(c, 0xA00, 256, &b, &o); if (!m) { b = N.zero_buf; o = 0; n = 65536; break; }
-                       memcpy(m, d, 0xA00); c->drv_map[sd][kd] = m; c->drv_b[sd][kd] = b; c->drv_o[sd][kd] = o; }
             } else {
                 uint64_t addr = 0, size = 0;
                 if ((h->what == NW_CBUF || h->what == NW_UBOP) && h->reg < 16) { addr = B->ubo[st][h->reg].addr; size = B->ubo[st][h->reg].size; }
@@ -352,26 +343,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
         }
         }
     }
-    *pnw = nw;
-}
-// The set for a draw: the last draw's again when the layout and every write are the same (most draws in a row share their textures and buffers), else a new one
-//   written. (S25+ 11-30 profile: set allocation and updates ~8 % of the render thread)
-static uint64_t g_set_new, g_set_reuse;
-static VkDescriptorSet set_for(gr_vk_cb *c, VkDescriptorSetLayout dsl, VkWriteDescriptorSet *w, uint32_t nw) {
-    uint64_t sig[4 * WMAX]; uint32_t ns = 0;
-    for (uint32_t i = 0; i < nw; i++) {
-        sig[ns++] = (uint64_t)w[i].dstBinding | (uint64_t)w[i].descriptorType << 32;
-        if (w[i].pBufferInfo) { sig[ns++] = (uint64_t)(uintptr_t)w[i].pBufferInfo->buffer; sig[ns++] = w[i].pBufferInfo->offset; sig[ns++] = w[i].pBufferInfo->range; }
-        else if (w[i].pImageInfo) { sig[ns++] = (uint64_t)(uintptr_t)w[i].pImageInfo->sampler; sig[ns++] = (uint64_t)(uintptr_t)w[i].pImageInfo->imageView; sig[ns++] = w[i].pImageInfo->imageLayout; }
-        else { sig[ns++] = w[i].pTexelBufferView ? (uint64_t)(uintptr_t)*w[i].pTexelBufferView : 0; sig[ns++] = 0; sig[ns++] = 0; }
-    }
-    if (c->last_set && c->last_dsl == dsl && c->last_nsig == ns && !memcmp(c->last_sig, sig, ns * 8)) { g_set_reuse++; return c->last_set; }
-    VkDescriptorSet set = cb_set(c, dsl); if (!set) return VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < nw; i++) w[i].dstSet = set;
     if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
-    c->last_dsl = dsl; c->last_set = set; c->last_nsig = ns; memcpy(c->last_sig, sig, ns * 8);
-    if (!(++g_set_new & 0xffff)) NLOG("[gr] descriptor sets: %llu written, %llu used again", (unsigned long long)g_set_new, (unsigned long long)g_set_reuse);
-    return set;
 }
 
 // ---------- Draws (nr_exec.c's draw, into the secondary) ----------
@@ -456,11 +428,9 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
           .nsets = (uint32_t)c->nsets, .ibuf = di ? di->ibuf : 0, .stage = 1 }; }
     VkCommandBuffer cb = c->cb;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    VkWriteDescriptorSet w[WMAX]; VkDescriptorBufferInfo bi[WMAX]; VkDescriptorImageInfo ii[WMAX]; VkBufferView bv[WMAX]; uint32_t nw = 0;
-    for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, w, bi, ii, bv, &nw);
-    VkDescriptorSet set = set_for(c, pr->dsl, w, nw);
+    VkDescriptorSet set = cb_set(c, pr->dsl);
     if (!set) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); return 0; }
-    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+    for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; }
     float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
@@ -540,10 +510,7 @@ void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispat
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     VkDescriptorSet set = nr_desc_alloc(pr->dsl); if (!set) return;   // (the primary's own sets: per submission, as the native renderer's)
     gr_vk_cb *tmp = calloc(1, sizeof *tmp); if (!tmp) return;
-    { VkWriteDescriptorSet w[WMAX]; VkDescriptorBufferInfo bi[WMAX]; VkDescriptorImageInfo ii[WMAX]; VkBufferView bv[WMAX]; uint32_t nw = 0;
-      stage_writes(tmp, B, pr->sh[5], 5, w, bi, ii, bv, &nw);
-      for (uint32_t i = 0; i < nw; i++) w[i].dstSet = set;
-      if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL); }
+    stage_writes(tmp, B, pr->sh[5], 5, set);
     gr_vk_secondary_free(tmp);   // (its scratch memory goes once this submission is done)
     nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pl, 0, 1, &set, 0, NULL);
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
