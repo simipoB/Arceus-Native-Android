@@ -147,7 +147,8 @@ void nr_set_frame(uint64_t f) { (void)f; }
 void nr_ub_present(double iv_ms) { (void)iv_ms; }
 void nr_xv_window_tex(uint64_t serial) { (void)serial; }
 void nr_tex_preupload(const tex_t *t) { (void)t; }
-double nr_gpu_ms(uint64_t f) { (void)f; return -1; }
+
+double nr_gpu_ms(uint64_t f) { (void)f; return -1; }   // (the GPU time is only logged: DM_NR_GPUTIME, nr_core.c gpu_time; the game layer would steer the render scale by it)
 void nr_early_init(void) { nr_init(); }
 const char *nr_gpu_name(void) { return N.dev ? N.props.deviceName : "?"; }
 // a texture's texels read by the CPU (nvnTextureReadTexels): copied out once the GPU has finished what it was doing

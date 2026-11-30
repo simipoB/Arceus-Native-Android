@@ -43,6 +43,9 @@ static void pend_drop(void) { memset(P.pc_on, 0, sizeof P.pc_on); P.pds_asp = 0;
 static void pass_end(void) {
     if (!P.open) { if (!pend_any()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: a pass of their own)
     nrv.vkCmdEndRendering(CB()); nr_barrier_all(CB()); P.open = 0;
+    // every so many draws, at a pass's end, the work so far goes to the GPU (DM_NR_SPLIT=<draws>, 0 off): the GPU starts while the rest is translated
+    { static long every = -1; static uint64_t at; extern uint64_t g_nr_draws_total; if (every < 0) { const char *x = getenv("DM_NR_SPLIT"); every = x ? atol(x) : 100; }
+      if (every > 0 && g_nr_draws_total - at >= (uint64_t)every) { at = g_nr_draws_total; nr_sub_split(); } }
 }
 // the size the pass will have (pass_begin: the smallest attachment), from the targets' textures and views, without making anything
 static void rt_size(uint32_t *w, uint32_t *h) {
@@ -72,7 +75,9 @@ static int rt_same(const p_set_rt *r) {
 }   // DM_NR_NOPEND: clears never folded into the pass's load (diagnosis)
 static void outside(void) { pass_end(); }   // (work that may not run inside a pass: copies, updates, compute; the barriers around it are nr_barrier_all)
 static uint64_t g_draws, g_skips;
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged); }
+uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
+uint64_t nr_sub_splits(void);
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits()); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -409,7 +414,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return; nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
-    g_draws++;
+    g_draws++; g_nr_draws_total++;
 }
 static void dispatch(const p_dispatch *d) {
     const prog_t *cp = S.bst[5]; if (!cp) { NRED_ONCE(80, "a dispatch with no compute program"); return; }

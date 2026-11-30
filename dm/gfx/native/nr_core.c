@@ -232,10 +232,23 @@ static void sub_make(nr_sub *s) {
     VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = N.qf };
     nrv.vkCreateCommandPool(N.dev, &pi, NULL, &s->pool);
     VkCommandBuffer cbs[2]; VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 };
-    nrv.vkAllocateCommandBuffers(N.dev, &ai, cbs); s->cb = cbs[0]; s->pre = cbs[1];
+    nrv.vkAllocateCommandBuffers(N.dev, &ai, cbs); s->cb = s->cb0 = cbs[0]; s->pre = s->pre0 = cbs[1];
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; nrv.vkCreateFence(N.dev, &fi, NULL, &s->fence);
+    { const char *e = getenv("DM_NR_GPUTIME"); if (!(e && !strcmp(e, "0")) && N.props.limits.timestampPeriod > 0) {
+        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 }; nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->qp); } }
 }
+static float g_gpu_ms[300]; static int g_gpu_n; static double g_gpu_last = -1;
+static int fcmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
+static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a line with its spread
+    if (!s->qp || !s->qon) return; s->qon = 0;
+    uint64_t t[2]; if (nrv.vkGetQueryPoolResults(N.dev, s->qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
+    double ms = (double)(t[1] - t[0]) * N.props.limits.timestampPeriod / 1e6; if (ms < 0 || ms > 10000) return;
+    g_gpu_last = ms; g_gpu_ms[g_gpu_n++] = (float)ms;
+    if (g_gpu_n == 300) { float c[300]; memcpy(c, g_gpu_ms, sizeof c); qsort(c, 300, sizeof *c, fcmp); NLOG("gpu time per submission: p50 %.2f / p95 %.2f / max %.2f ms (300)", c[150], c[285], c[299]); g_gpu_n = 0; }
+}
+double nr_gpu_last_ms(void) { return g_gpu_last; }
 static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its events, then it is free
+    gpu_time(s);
     for (int i = 0; i < s->ncw; i++) { nr_cpu_write *w = &s->cw[i];
         if (w->mode == 1) __atomic_fetch_add((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST);
         else if (w->mode == 2) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t r[2] = { 0, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec }; memcpy(w->ptr, r, 16); }
@@ -293,15 +306,41 @@ void nr_sub_begin(void) {
     sub_poll(s, UINT64_MAX);
     nrv.vkResetCommandPool(N.dev, s->pool, 0);
     for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
-    s->dpi = 0; s->pre_used = 0;
+    s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0;
     for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi);
+    if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 2); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); }
     g_nr_sub = s;
 }
+static VkCommandBuffer sub_spare(nr_sub *s) {
+    if (s->spi < s->nspare) return s->spare[s->spi++];
+    if (s->nspare == 64) return VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    VkCommandBuffer c; if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c)) return VK_NULL_HANDLE;
+    s->spare[s->nspare++] = c; s->spi++; return c;
+}
+static uint64_t g_splits;
+void nr_sub_split(void) {
+    nr_sub *s = g_nr_sub; if (!s) return;
+    if (s->spi + 2 > 64) return;
+    VkCommandBuffer ncb = sub_spare(s), npre = sub_spare(s); if (!ncb || !npre) return;
+    nrv.vkEndCommandBuffer(s->cb);
+    VkCommandBuffer cbs[2]; uint32_t n = 0;
+    if (s->pre_used) { nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre); cbs[n++] = s->pre; }
+    cbs[n++] = s->cb;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu);
+    if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
+    s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++;
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    nrv.vkBeginCommandBuffer(s->cb, &bi);
+}
+uint64_t nr_sub_splits(void) { return g_splits; }
 uint64_t nr_sub_commit(void) {
     nr_sub *s = g_nr_sub; if (!s) return g_fence_next - 1;
     nr_exec_flush();
+    if (s->qp) { nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qp, 1); s->qon = 1; }
     nrv.vkEndCommandBuffer(s->cb);
     VkCommandBuffer cbs[2]; uint32_t n = 0;
     if (s->pre_used) { nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre); cbs[n++] = s->pre; }
