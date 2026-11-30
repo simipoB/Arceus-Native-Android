@@ -52,9 +52,11 @@ static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step
 static uint32_t barrier_bits(int op, uint32_t f) { return op == GRC_FLUSH ? ((f & 0x49c0) ? 1u : 0u) : (((f >> 6) & 0x48) | ((f & 0x4020) ? 0x10u : 0) | ((f & 0x2050) ? 0x20u : 0)); }
 static int g_dirty = 1;   // the state changed since the state hash was last taken
 static uint64_t g_sk;
+static uint64_t g_passes;   // (passes begun: the timing log's count)
 static int pass_begin(const p_clear_ds *cds) {
     if (P.open) return 1;
     if (!gr_vk_pass_begin(&P.rt, NULL, 0, cds)) return 0;
+    g_passes++;
     P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull);
     return 1;
 }
@@ -113,7 +115,7 @@ static void clear_color(const grc_clear_color *c) {
     const void *v = c->view; set_rt_views(1, &v, NULL);
     if (c->layers > 0) { P.rt.cview[0].set_layers = 1; P.rt.cview[0].min_layer = (uint16_t)c->base_layer; P.rt.cview[0].nlayers = (uint16_t)c->layers; P.rt.has_cview[0] = 1; }
     p_clear_color cc = { 0, 0xf, { c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3] } };
-    if (gr_vk_pass_begin(&P.rt, &cc, 1, NULL)) gr_vk_pass_end();
+    if (gr_vk_pass_begin(&P.rt, &cc, 1, NULL)) { g_passes++; gr_vk_pass_end(); }
     P.rt = keep; P.rt_set = keep_set;
 }
 // +0x189d600 / +0x189d7e0 buffer <-> image. The region: [0] buffer offset, [1] row length (texels, 0 = the width), [2] image height (rows, 0 = tight), [3..8]
@@ -228,7 +230,8 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only);
 static void walk_gr_w(const void *key, int depth, gr_vk_cb *into, int state_only) { walk(key, depth, into, state_only); }
 static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w) {
     if (!P.sec) split_check();
-    if (!P.open && !pass_begin(NULL)) return;
+    // (the pass is begun below only for a kept secondary: a list walked in begins it at its first draw (draw_in), so a nested list of state alone begins none.
+    //   S25+ 11-30: Adreno's vkCmdBeginRendering maps a large block each time, 11 % of the render thread)
     // a list whose secondary was one-frame before is walked into the pass's own secondary: one more one-frame command buffer per call each frame was what
     //   a load made thousands of (Adreno: four mappings and ~240 KB each; S25+ 11-30 the driver's own allocations failed)
     gr_list *gl = w == walk_gr_w ? (gr_list *)key : NULL;
@@ -251,7 +254,8 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     if (!inl) { static uint64_t seen[1 << 14];
         uint64_t fk = hash(&sk, 8, hash(&P.rt_key, 8, hash(&serial, 8, (uint64_t)(uintptr_t)key * 0x9e3779b97f4a7c15ull))) | 1;
         uint64_t *slot = &seen[fk >> 50]; if (*slot != fk) { *slot = fk; inl = 1; } }
-    if (inl) { if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return; g_inline_calls++; w(key, depth + 1, P.sec, 0); return; }
+    if (inl) { g_inline_calls++; w(key, depth + 1, NULL, 0); return; }   // (direct: a cacheable list holds only state, binds and draws, so it walks as the caller would)
+    if (!P.open && !pass_begin(NULL)) return;
     uint32_t hb = (uint32_t)(((uintptr_t)key >> 4) * 0x9e3779b97f4a7c15ull >> 52) & (CH - 1);
     cache_ent *e = g_cache[hb];
     while (e && !(e->l == key && e->serial == serial && e->rt_key == P.rt_key && e->state_key == sk)) e = e->next;
@@ -491,16 +495,16 @@ void gr_exec_submit(const gr_list *l) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     { static int tids[8], nt; int me = (int)gettid(), seen = 0; for (int i = 0; i < nt; i++) seen |= tids[i] == me;   // (each thread that submits, once: is the frame's work submitted from more than one?)
       if (!seen && nt < 8) { tids[nt++] = me; LOG("[gr] submissions from thread %d (%d so far)", me, nt); } }
-    uint64_t d0 = g_draws, b0 = g_misses;
+    uint64_t d0 = g_draws, b0 = g_misses, p0 = g_passes;
     submit_locked(l, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t2);
     {   // (where a frame's time goes in gr: recording and running the lists, and waiting for another thread's submission; each 300 submissions)
-        static uint64_t ns_run, ns_wait, nd, nb, ns_max; static int n;
+        static uint64_t ns_run, ns_wait, nd, nb, np, ns_max; static int n;
         uint64_t run = (uint64_t)(t2.tv_sec - t1.tv_sec) * 1000000000ull + (uint64_t)(t2.tv_nsec - t1.tv_nsec), wait = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
-        ns_run += run; ns_wait += wait; nd += g_draws - d0; nb += g_misses - b0; if (run > ns_max) ns_max = run;
-        if (++n == 60) { LOG("[gr] last 60 submissions: %.2f ms each in gr (longest %.1f), %.2f ms waiting for another's, %llu draws and %llu secondaries made each",
-                              ns_run / 60e6, ns_max / 1e6, ns_wait / 60e6, (unsigned long long)(nd / 60), (unsigned long long)(nb / 60));
-            n = 0; ns_run = ns_wait = nd = nb = ns_max = 0; }
+        ns_run += run; ns_wait += wait; nd += g_draws - d0; nb += g_misses - b0; np += g_passes - p0; if (run > ns_max) ns_max = run;
+        if (++n == 60) { LOG("[gr] last 60 submissions: %.2f ms each in gr (longest %.1f), %.2f ms waiting for another's, %llu draws, %llu passes and %llu secondaries made each",
+                              ns_run / 60e6, ns_max / 1e6, ns_wait / 60e6, (unsigned long long)(nd / 60), (unsigned long long)(np / 60), (unsigned long long)(nb / 60));
+            n = 0; ns_run = ns_wait = nd = nb = np = ns_max = 0; }
     }
     pthread_mutex_unlock(&g_submit_mu);
 }
