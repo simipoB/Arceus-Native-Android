@@ -67,13 +67,35 @@ uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
 __attribute__((weak)) int dm_addr_module(const void *p, char *out, size_t n);
 uint64_t dm_nvn_frame_count(void);
 void nvn_trace_c(uint64_t i, uint64_t lr, uint64_t fp, uint64_t x0, uint64_t x1, uint64_t x2);
+static uint64_t trace_cb_begin(uint64_t c);   // (below, after cmd_t: the handle EndRecording is about to return)
 void nvn_trace_c(uint64_t i, uint64_t lr, uint64_t fp, uint64_t x0, uint64_t x1, uint64_t x2) {
     static FILE *f; static long first = -1, nfr = 1; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static int done;
     if (done) return;
     uint64_t fr = dm_nvn_frame_count();
     if (first < 0) { const char *e = getenv("DM_NVN_TRACE"); first = e ? atol(e) : 0; const char *c = e ? strchr(e, ',') : NULL; if (c) nfr = atol(c + 1); if (nfr < 1) nfr = 1; }
     if ((long)fr < first) return;
-    pthread_mutex_lock(&mu);
+    // DM_NVN_TRACE_COMPACT=1 (long runs, from loading on): only draws and dispatches, the end of each recording that drew (with its handle and draw count), the first call of
+    //   each handle, and submits; the draw-list recordings the game keeps and calls every frame are made while an area loads
+    static int compact = -1; static uint8_t cls[NVN_NFUNC]; static int cls_done;
+    if (compact < 0) { compact = getenv("DM_NVN_TRACE_COMPACT") && atoi(getenv("DM_NVN_TRACE_COMPACT")) > 0; }
+    if (compact && !cls_done) { for (unsigned k = 0; k < NVN_NFUNC; k++) { const char *n = nvn_names[k];
+            cls[k] = !strncmp(n, "nvnCommandBufferDraw", 20) || !strncmp(n, "nvnCommandBufferDispatch", 24) ? 1 : !strcmp(n, "nvnCommandBufferBeginRecording") ? 2 : !strcmp(n, "nvnCommandBufferEndRecording") ? 3
+                   : !strcmp(n, "nvnCommandBufferCallCommands") || !strcmp(n, "nvnCommandBufferCopyCommands") ? 4 : !strcmp(n, "nvnQueueSubmitCommands") ? 5 : 0; } cls_done = 1; }
+    uint64_t extra = 0; int ndraw = 0;
+    if (compact) {
+        if (!cls[i]) return;
+        enum { HN = 8192, SN = 1 << 16 }; static uint64_t hk[HN]; static int hv[HN]; static uint64_t seen[SN];
+        pthread_mutex_lock(&mu);
+        uint32_t hs = (uint32_t)((x0 >> 4) * 0x9e3779b97f4a7c15ull >> 51) & (HN - 1);
+        while (hk[hs] && hk[hs] != x0) hs = (hs + 1) & (HN - 1);
+        if (cls[i] == 2) { hk[hs] = x0; hv[hs] = 0; pthread_mutex_unlock(&mu); return; }
+        if (cls[i] == 1) { if (!hk[hs]) hk[hs] = x0; hv[hs]++; }
+        if (cls[i] == 3) { ndraw = hk[hs] ? hv[hs] : 0; if (!ndraw) { pthread_mutex_unlock(&mu); return; } extra = trace_cb_begin(x0); hv[hs] = 0; }
+        if (cls[i] == 4 || cls[i] == 5) { const uint64_t *h = (const uint64_t *)(uintptr_t)x2; extra = h ? h[0] : 0;
+            if (cls[i] == 4) { uint32_t s2 = (uint32_t)((extra >> 3) * 0x9e3779b97f4a7c15ull >> 48) & (SN - 1);
+                while (seen[s2] && seen[s2] != extra) s2 = (s2 + 1) & (SN - 1);
+                if (seen[s2]) { pthread_mutex_unlock(&mu); return; } seen[s2] = extra; } }
+    } else pthread_mutex_lock(&mu);
     if ((long)fr >= first + nfr) { if (f) { fclose(f); f = NULL; LOG("[nvn] DM_NVN_TRACE: frames %ld..%ld written", first, first + nfr - 1); } done = 1; pthread_mutex_unlock(&mu); return; }
     if (!f) { const char *p = getenv("DM_NVN_TRACE_FILE"); f = p ? fopen(p, "w") : NULL; if (!f) { LOG("[RED] DM_NVN_TRACE: cannot open %s", p ? p : "(no DM_NVN_TRACE_FILE)"); done = 1; pthread_mutex_unlock(&mu); return; }
               fprintf(f, "# frame\ttid\tfunction\tx0\tx1\tx2\tcall site\tcallers (frame-pointer chain)\n"); }
@@ -89,7 +111,8 @@ void nvn_trace_c(uint64_t i, uint64_t lr, uint64_t fp, uint64_t x0, uint64_t x1,
         fp = nfp;
     }
     #undef AT
-    fprintf(f, "%llu\t%d\t%s\t%#llx\t%#llx\t%#llx\t%s\t%s\n", (unsigned long long)fr, (int)gettid(), nvn_names[i], (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2, site, chain);
+    if (compact && (extra || ndraw)) fprintf(f, "%llu\t%d\t%s\t%#llx\thandle %#llx\tdraws %d\t%s\t%s\n", (unsigned long long)fr, (int)gettid(), nvn_names[i], (unsigned long long)x0, (unsigned long long)extra, ndraw, site, chain);
+    else fprintf(f, "%llu\t%d\t%s\t%#llx\t%#llx\t%#llx\t%s\t%s\n", (unsigned long long)fr, (int)gettid(), nvn_names[i], (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2, site, chain);
     pthread_mutex_unlock(&mu);
 }
 
@@ -126,8 +149,19 @@ static void nvn_init_slots(void) {
     g_nsem = hit;
 }
 
+// DM_NVN_TRACE=<first frame>[,<frames>] with DM_NVN_TRACE_FILE=<path>: every NVN call of those frames, with the game's call site and callers (the game renderer rewrite's map: which game
+//   function draws what, where). Installed at the game's first lookup, not with the slot table: that is set up by a constructor, before the app has read env.txt
+static void nvn_trace_install(void) {
+    static int done; if (done) return; done = 1;
+    if (!getenv("DM_NVN_TRACE") || !getenv("DM_NVN_TRACE_FILE")) return;
+    if (getenv("DM_NVN_PROF")) { LOG("[RED] DM_NVN_TRACE and DM_NVN_PROF together: no trace"); return; }
+    unsigned n = 0;
+    for (unsigned i = 0; i < NVN_NFUNC; i++)
+        if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_trace_entry; n++; }
+    LOG("[nvn] DM_NVN_TRACE: %u functions traced, frames %s, into %s", n, getenv("DM_NVN_TRACE"), getenv("DM_NVN_TRACE_FILE"));
+}
 static void *nvn_lookup(const char *name) {
-    nvn_init_slots();
+    nvn_init_slots(); nvn_trace_install();
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
     LOG("[RED] NVN address lookup of an unknown name: %s", name ? name : "(null)");
@@ -806,6 +840,7 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     o->recording = 1;
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->begin = p;
 }
+static uint64_t trace_cb_begin(uint64_t c) { return c ? (uint64_t)(uintptr_t)((cmd_t *)(uintptr_t)c)->begin : 0; }
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_END, 8);
@@ -1257,9 +1292,6 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
         for (unsigned i = 0; i < NVN_NFUNC; i++)
             if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && strcmp(nvn_names[i], "nvnQueuePresentTexture")) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_prof_entry; }
     // DM_NVN_TRACE=<first frame>[,<frames>] with DM_NVN_TRACE_FILE=<path>: every NVN call of those frames, with the game's call site and callers (the game renderer rewrite's map: which game function draws what, where)
-    } else if (getenv("DM_NVN_TRACE") && getenv("DM_NVN_TRACE_FILE")) {
-        for (unsigned i = 0; i < NVN_NFUNC; i++)
-            if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_trace_entry; }
     }
     LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack), the other %u go to the red-reporting stub",
         NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, NVN_NFUNC - g_nsem - nnop);
