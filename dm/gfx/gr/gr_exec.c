@@ -233,7 +233,10 @@ static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w
     //   ... and more: a list is called under a new state each time (the per-object constants rotate through buffers every frame), so the whole key, recording,
     //   targets and state, has to have been seen before (a table of recent key hashes): 827 made a submission even so, ~380 ms
     int first = gl && gl->seen_serial != serial; if (gl) gl->seen_serial = serial;
-    int inl = (gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws) || first;
+    // (by default every nested list is walked in, none kept: on the S25+ field the kept secondaries cost more than they saved, 42 ms a submission against 28
+    //   walked in (11-30). DM_GR_CACHE=1 keeps them as above, for a GPU where making secondaries is cheap)
+    static int nocache = -1; if (nocache < 0) { const char *e = getenv("DM_GR_CACHE"); nocache = !(e && *e == '1'); }
+    int inl = nocache || (gl && gl->vol_hint) || g_built_sub >= SUB_BUDGET || (P.sec && P.sec_draws) || first;
     // (the entry state's hash, ~17 KB of bindings, only for a call that may run a kept secondary: most are walked in and never need it)
     uint64_t sk = 0;
     if (!inl) { if (g_dirty) { g_sk = hash(&S, sizeof S, hash(&B, sizeof B, 0xcbf29ce484222325ull)); g_dirty = 0; } sk = g_sk; }
