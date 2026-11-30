@@ -173,6 +173,13 @@ static int maps_report_locked(int quiet_below) {
         LOG("[gr]   %d x %lu KB %s", cnt[b], sz[b] >> 10, nm[b]); cnt[b] = -cnt[b]; }
     return total;
 }
+void gr_rq_run(const void *l, const void *nvn, uint64_t serial);
+void gr_rq_run(const void *l, const void *nvn, uint64_t serial) {   // (the replay thread: a submission queued by grl_execute)
+    if (!l) { gr_exec_submit_nvn(nvn); return; }
+    const gr_list *gl = l;
+    if (gl->serial != serial || gl->recording) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 10) LOG("[RED] DM_GR=2: a list was recorded again before its queued submission ran: left out"); return; }
+    gr_exec_submit(gl);
+}
 void grl_execute(void *queue, const void *o, uint8_t *fence) {
     const gr_list *l = gr_list_of(o);
     { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOG") != NULL; static _Atomic int n;   // (DM_GR_LOG: every submission's thread, list and fence, the first 400)
@@ -180,8 +187,10 @@ void grl_execute(void *queue, const void *o, uint8_t *fence) {
           l ? l->ncmd : 0, l ? l->ndraw : 0, l ? l->recording : -1, (void *)fence); }
     { static int mp = -1; if (mp < 0) mp = getenv("DM_GR_MAPS") != NULL; static _Atomic int n;   // (DM_GR_MAPS: the process's mapping count every 600 submissions)
       if (mp && atomic_fetch_add(&n, 1) % 100 == 0) gr_maps_report(1500); }
-    if (l) gr_exec_submit(l);
-    else { const uint8_t *h = gr_nvn_handle_of(o); if (h) gr_exec_submit_nvn(h); }
+    // (queued for the replay thread when it runs, hle_nvn.c nvn_rq_gr; else here)
+    extern int nvn_rq_gr(const void *l, const void *nvn, uint64_t serial) __attribute__((weak));
+    if (l) { if (!(nvn_rq_gr && nvn_rq_gr(l, NULL, l->serial))) gr_exec_submit(l); }
+    else { const uint8_t *h = gr_nvn_handle_of(o); if (h && !(nvn_rq_gr && nvn_rq_gr(NULL, h, 0))) gr_exec_submit_nvn(h); }
     // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
     //   queue fence takes the last submission's fence, which is gr's (a sync object, not a draw)
     if (fence) { *(void **)(fence + 8) = fence + 0x10; GR_NVN(0x2614a70, void (*)(void *, void *, int, int))(*(void **)((uint8_t *)queue + 8), fence + 0x10, 0, 1); }

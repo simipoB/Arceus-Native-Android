@@ -1225,9 +1225,15 @@ static int rq_on(void) { static int v = -1; if (v < 0) { const char *e = getenv(
 int nvn_rq_tid(void) { return atomic_load(&g_rq_tid); }
 extern _Atomic uint64_t g_st_slot_ns, g_nvn_replay_work_ns;   // (nvn_vk.c: waits for a free submission slot, never reset; the replay thread's work for its last frame)
 static nvn_replay_work g_rq_work;   // (replay thread only)
+// The game renderer's submissions (DM_GR=2, gr_rec.c grl_execute) go into the same queue with the replay thread on: in order with the fences, the ID registrations
+//   and the presents, and off the game's thread (S25+ 11-30: ~22 ms of a field frame recorded on it)
+void gr_rq_run(const void *l, const void *nvn, uint64_t serial) __attribute__((weak));
+int nvn_rq_gr(const void *l, const void *nvn, uint64_t serial);
+int nvn_rq_gr(const void *l, const void *nvn, uint64_t serial) { if (!rq_on() || !gr_rq_run) return 0; rq_push((rq_item){ .kind = RQ_GR, .o = (void *)l, .q = (void *)nvn, .tag = serial }); return 1; }
 static void rq_run(const rq_item *it) {   // (nvn_rq.h rq_main: on the replay thread)
     uint64_t w0 = now_ns(), s0 = atomic_load(&g_st_slot_ns);
     if (it->kind == RQ_SUBMIT) { g_rq_at = "submit"; sub_run((NVNqueue *)it->q, it->n, (const NVNcommandHandle *)it->h); free(it->h); }
+    else if (it->kind == RQ_GR) { g_rq_at = "game renderer"; if (gr_rq_run) gr_rq_run(it->o, it->q, it->tag); }
     else if (it->kind == RQ_FENCE) { g_rq_at = "fence"; ((sync_t *)it->s)->fence = mtl_last_fence(); }
     if (it->kind != RQ_PRESENT) { nvn_replay_item(&g_rq_work, now_ns() - w0, atomic_load(&g_st_slot_ns) - s0); return; }
     atomic_store(&g_nvn_replay_work_ns, nvn_replay_present(&g_rq_work));   // (the frame's replay work, before its present reports it: nvn_vk.c mtl_present)

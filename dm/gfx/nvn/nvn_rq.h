@@ -46,9 +46,9 @@
 #define DM_THREAD_NAME(n) ((void)0)
 #endif
 
-enum { RQ_SUBMIT, RQ_FENCE, RQ_PRESENT, RQ_REG };
+enum { RQ_SUBMIT, RQ_FENCE, RQ_PRESENT, RQ_REG, RQ_GR };   // RQ_GR: a game-renderer submission (o: its gr list, or q: an NVN command list; tag: the list's serial)
 typedef struct { int id; uint8_t samp, ok, has_v; tex_t t; view_t v; samp_par s; } rq_reg;   // one registration as the game made it (samp: a sampler's, else a texture's)
-typedef struct { int kind, n, idx; uint64_t *h; void *q, *s, *o; rq_reg *reg; double period; int crop[4]; } rq_item;   // RQ_REG: reg[n]
+typedef struct { int kind, n, idx; uint64_t *h; void *q, *s, *o; rq_reg *reg; double period; int crop[4]; uint64_t tag; } rq_item;   // RQ_REG: reg[n]
 static int rq_on(void);                   // the includer's: whether the replay has a thread of its own (decided once)
 static void rq_run(const rq_item *it);    // the includer's: a submission, fence or present, on the replay thread
 static uint64_t rq_fence_now(void);       // the includer's: the fence of the work submitted so far (mtl_last_fence), read on the replay thread right after a present
