@@ -105,19 +105,20 @@ static void init_once(void) {
     for (uint32_t i = 0; i < nq; i++) if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { N.qf = i; break; }
     uint32_t ne = 0; nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, ep);
-    const char *dext[16]; uint32_t nde = 0;
+    const char *dext[24]; uint32_t nde = 0;
     int dynr13 = N.props.apiVersion >= VK_API_VERSION_1_3;
     if (!dynr13) { if (has_ext(ep, ne, "VK_KHR_dynamic_rendering")) { dext[nde++] = "VK_KHR_dynamic_rendering"; dext[nde++] = "VK_KHR_depth_stencil_resolve"; dext[nde++] = "VK_KHR_create_renderpass2"; }
                    else NLOG("[RED] the device has neither Vulkan 1.3 nor VK_KHR_dynamic_rendering: this renderer needs one"); }
 #ifdef __ANDROID__
     dext[nde++] = "VK_KHR_swapchain";
 #endif
-    if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
+    if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host") && !getenv("DM_NR_NO_HOST_IMPORT"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
     if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
     if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
     if ((N.divisor = has_ext(ep, ne, "VK_EXT_vertex_attribute_divisor"))) dext[nde++] = "VK_EXT_vertex_attribute_divisor";
     free(ep);
+    if (!N.host_import) nr_pool_fd_dev_exts(dext, &nde);   // (phones: GPU memory mapped over the pools, nr_pool_fd.c)
     // features: everything the device has, as queried (the game was made for a GPU that has it all)
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT f8 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT };
     VkPhysicalDeviceDepthClipControlFeaturesEXT fdc = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT };
@@ -156,7 +157,7 @@ static void init_once(void) {
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2); N.import_align = hp.minImportedHostPointerAlignment; }
     NLOG("device %s (Vulkan %u.%u.%u, driver %#x): pools %s, GL depth %s, 8-bit indices %s, BC %s",
          N.props.deviceName, VK_VERSION_MAJOR(N.props.apiVersion), VK_VERSION_MINOR(N.props.apiVersion), VK_VERSION_PATCH(N.props.apiVersion), N.props.driverVersion,
-         N.host_import ? "imported where the game put them" : "[RED] not importable (no VK_EXT_external_memory_host): not drawn yet",
+         N.host_import ? "imported where the game put them" : nr_pool_fd_route() == 1 ? "the driver's memory mapped over them" : nr_pool_fd_route() == 2 ? "dma-bufs from Android's heap mapped over them" : "[RED] no route: nothing drawn",
          N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : "[RED] not supported yet");
     {   // the format table (dm/gfx/tex/nvn_fmt_vk.c) told what this device has: 24-bit depth where it renders to it, BC textures
         VkFormatProperties a, b; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_X8_D24_UNORM_PACK32, &a); nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_D24_UNORM_S8_UINT, &b);
@@ -171,12 +172,22 @@ static void init_once(void) {
 }
 
 // ---------- Game memory pools ----------
-typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; } pool_ent;   // shift: base - the imported range's start
+typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd; } pool_ent;   // fd: backed by nr_pool_fd.c   // shift: base - the imported range's start
 static pool_ent *g_pools; static int g_npools, g_cpools;
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
+static void pool_put(const void *mem, uint64_t size, VkBuffer b, VkDeviceMemory dm, VkDeviceSize shift, int fd) {
+    pthread_mutex_lock(&g_pmu);
+    if (g_npools == g_cpools) { g_cpools = g_cpools ? 2 * g_cpools : 64; g_pools = realloc(g_pools, g_cpools * sizeof *g_pools); }
+    int i = g_npools; while (i > 0 && g_pools[i - 1].base > (const uint8_t *)mem) { g_pools[i] = g_pools[i - 1]; i--; }
+    g_pools[i] = (pool_ent){ mem, size, b, dm, shift, fd }; g_npools++;
+    pthread_mutex_unlock(&g_pmu);
+}
 void nr_pool_add(const void *mem, uint64_t size) {
     nr_init();
-    if (!N.dev || !mem || !size || !N.host_import) return;
+    if (!N.dev || !mem || !size) return;
+    if (!N.host_import) { VkBuffer b; VkDeviceMemory dm; VkDeviceSize sh;
+        if (nr_pool_fd_add(mem, size, &b, &dm, &sh)) pool_put(mem, size, b, dm, sh, 1); else NLOG("[RED] pool %p (%llu bytes): not backed: the GPU cannot read it", mem, (unsigned long long)size);
+        return; }
     uintptr_t a = (uintptr_t)mem, al = N.import_align ? N.import_align : 4096, lo = a & ~(al - 1), hi = (a + size + al - 1) & ~(al - 1);
     VkMemoryHostPointerPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
     if (nrv.vkGetMemoryHostPointerPropertiesEXT(N.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)lo, &hp)) { NLOG("[RED] pool %p (%llu bytes): host pointer not importable", mem, (unsigned long long)size); return; }
@@ -190,17 +201,14 @@ void nr_pool_add(const void *mem, uint64_t size) {
     VkDeviceMemory dm; VkResult r = nrv.vkAllocateMemory(N.dev, &ai, NULL, &dm);
     if (r) { NLOG("[RED] pool %p (%llu bytes): import failed (%d)", mem, (unsigned long long)size, r); nrv.vkDestroyBuffer(N.dev, b, NULL); return; }
     nrv.vkBindBufferMemory(N.dev, b, dm, 0);
-    pthread_mutex_lock(&g_pmu);
-    if (g_npools == g_cpools) { g_cpools = g_cpools ? 2 * g_cpools : 64; g_pools = realloc(g_pools, g_cpools * sizeof *g_pools); }
-    int i = g_npools; while (i > 0 && g_pools[i - 1].base > (const uint8_t *)mem) { g_pools[i] = g_pools[i - 1]; i--; }
-    g_pools[i] = (pool_ent){ mem, size, b, dm, a - lo }; g_npools++;
-    pthread_mutex_unlock(&g_pmu);
+    pool_put(mem, size, b, dm, a - lo, 0);
 }
 void nr_pool_del(const void *mem) {
     pthread_mutex_lock(&g_pmu);
     for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) {
         nr_finish();   // (the GPU may still read it)
-        nrv.vkDestroyBuffer(N.dev, g_pools[i].buf, NULL); nrv.vkFreeMemory(N.dev, g_pools[i].mem, NULL);
+        if (g_pools[i].fd) nr_pool_fd_del(g_pools[i].base, g_pools[i].size, g_pools[i].buf, g_pools[i].mem);   // (the game's pages back first)
+        else { nrv.vkDestroyBuffer(N.dev, g_pools[i].buf, NULL); nrv.vkFreeMemory(N.dev, g_pools[i].mem, NULL); }
         memmove(g_pools + i, g_pools + i + 1, (g_npools - i - 1) * sizeof *g_pools); g_npools--; break; }
     pthread_mutex_unlock(&g_pmu);
 }
