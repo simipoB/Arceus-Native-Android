@@ -3,6 +3,7 @@
 //   backend would have done, with nn::gfx's enums turned into NVN's by the game's own helpers. Nothing here calls NVN.
 #include "gr_api.h"
 #include "gr_cl.h"
+#include "../../host/dm.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -11,7 +12,34 @@
 // ---------- Lists ----------
 enum { CHUNK = 64 << 10 };
 static _Atomic uint64_t g_serial;
-#define OBJ_LIST(o) (*(gr_list **)((uint8_t *)(o) + 0xd8))
+// A command buffer object's gr_list, in a table of our own (nothing in the game's object is free: +0xd0 / +0xd8 hold the game's memory callbacks, set by
+//   main+0x189cbc0.. after the object is made; using +0xd8 wrote into the game's code on the S25+). Each thread keeps its last lookup; a list freed anywhere
+//   (finalize) moves the generation, so no thread goes on with a freed list
+enum { OT = 1 << 14 };
+static pthread_mutex_t g_obj_mu = PTHREAD_MUTEX_INITIALIZER;
+static const void *g_obj_k[OT]; static gr_list *g_obj_v[OT]; static _Atomic uint64_t g_obj_gen = 1;
+static __thread const void *t_obj; static __thread gr_list *t_list; static __thread uint64_t t_gen;
+static uint32_t obj_slot(const void *o) { return (uint32_t)(((uintptr_t)o >> 4) * 0x9e3779b97f4a7c15ull >> 50) & (OT - 1); }
+static gr_list *obj_list(const void *o) {
+    uint64_t g = atomic_load_explicit(&g_obj_gen, memory_order_acquire);
+    if (t_obj == o && t_gen == g) return t_list;
+    pthread_mutex_lock(&g_obj_mu);
+    uint32_t s = obj_slot(o), k = 0; gr_list *l = NULL;
+    while (k < OT && g_obj_k[s]) { if (g_obj_k[s] == o) { l = g_obj_v[s]; break; } s = (s + 1) & (OT - 1); k++; }
+    pthread_mutex_unlock(&g_obj_mu);
+    t_obj = o; t_list = l; t_gen = g;
+    return l;
+}
+static void obj_set(const void *o, gr_list *l) {   // (l NULL: the object's list is gone; its key stays, so probes go on past it)
+    pthread_mutex_lock(&g_obj_mu);
+    uint32_t s = obj_slot(o), k = 0;
+    while (k < OT && g_obj_k[s] && g_obj_k[s] != o) { s = (s + 1) & (OT - 1); k++; }
+    if (k < OT) { g_obj_k[s] = o; g_obj_v[s] = l; }
+    else { static int red; if (!red++) LOG("[RED] DM_GR=2: more than %d command buffer objects: one is left without a list", OT); }
+    pthread_mutex_unlock(&g_obj_mu);
+    atomic_fetch_add_explicit(&g_obj_gen, 1, memory_order_release);
+}
+#define OBJ_LIST(o) obj_list(o)
 #define OBJ_HANDLE(o) (*(uint64_t *)((uint8_t *)(o) + 0xc0))
 gr_list *gr_list_of(const void *o) { return (gr_list *)(uintptr_t)OBJ_HANDLE(o); }
 
@@ -63,7 +91,7 @@ uint8_t *gr_nvn_alloc(void *cb, uint32_t size) {
 // main+0x189cbf0: begin recording (the object's list is reused: its chunks stay; a new serial)
 void grl_begin(uint8_t *o) {
     gr_list *l = OBJ_LIST(o);
-    if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; OBJ_LIST(o) = l; }
+    if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; obj_set(o, l); }
     l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1; l->cacheable = -1;
     l->serial = atomic_fetch_add(&g_serial, 1) + 1;
     OBJ_HANDLE(o) = 0; o[0] = 2;
@@ -79,7 +107,7 @@ void grl_end(uint8_t *o) {
 // main+0x189cb20: finalize (the list and its chunks go)
 void grl_finalize(uint8_t *o, void *device) {
     (void)device; gr_list *l = OBJ_LIST(o);
-    if (l) { uint8_t *c = l->first; while (c) { uint8_t *nx = *(uint8_t **)(c + CHUNK - 8); free(c); c = nx; } free(l); OBJ_LIST(o) = NULL; }
+    if (l) { uint8_t *c = l->first; while (c) { uint8_t *nx = *(uint8_t **)(c + CHUNK - 8); free(c); c = nx; } obj_set(o, NULL); free(l); }
     OBJ_HANDLE(o) = 0; o[0] = 0;
 }
 // main+0x189cb80 / +0x189cba0: the game's command / control memory: not needed (lists are host memory)

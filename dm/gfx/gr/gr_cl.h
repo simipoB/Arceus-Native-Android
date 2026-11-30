@@ -63,7 +63,7 @@ typedef struct { const void *dst, *src; int32_t r0[12], r1[12]; int32_t x, y, z;
 typedef struct { uint64_t dst, src, size; } grc_copy_buffer;
 
 // Stages and enums in the records are NVN's (the game's own translation helpers turn nn::gfx's into them at record time), as the native renderer takes them.
-// A command buffer object keeps its gr_list at +0xd8 (nn::gfx's memory-callback word: zeroed when the object is initialized, used only by NVN's memory callback,
-//   which never runs once recording is ours); its handle word +0xc0 holds the list while recorded (0 while recording), as NVN's handle did
+// A command buffer object's gr_list is kept in gr_rec.c's own table (+0xd0 / +0xd8 hold the game's memory callbacks: no word of the object is free),
+//   and its handle word +0xc0 holds the list while recorded (0 while recording), as NVN's handle did
 gr_list *gr_list_of(const void *cmd_obj);
 void gr_exec_submit(const gr_list *l);             // gr_exec.c: run a frame's list (queue ExecuteCommand)
