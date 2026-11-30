@@ -1215,6 +1215,9 @@ static void sub_run(NVNqueue *q, int n, const NVNcommandHandle *h);
 //   replay has Auto off, as before)
 int nvn_vk_quirk_default(int q) __attribute__((weak)); int nvn_vk_quirk_note(int q, int value, int from_env) __attribute__((weak));
 static int rq_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ASYNC");
+    // (Auto before the device exists: off for now, decided at a later call. The table answers -1 until then, and the game renderer's first submission (gr_rec.c
+    //   grl_execute → nvn_rq_gr) comes before it: S25+ 11-30 Auto came out "off for this GPU" with DM_GR=2. Nothing was queued while off, so turning on later is safe)
+    if (!(e && *e) && (!nvn_vk_quirk_default || nvn_vk_quirk_default(Q_NVN_ASYNC) < 0)) return 0;
     int autoon = !(e && *e) && nvn_vk_quirk_default && nvn_vk_quirk_default(Q_NVN_ASYNC) > 0;
     v = autoon || (e && *e && strcmp(e, "off") && strcmp(e, "0"));
 #if DM_GAME_ENG_NVN_ASYNC_NEVER   // (profile engine_quirks nvn_async_never, Legends: Arceus: the game crashed at loading screens with it, Arceus-Native-Android#3; android_main.c drops the setting too.
