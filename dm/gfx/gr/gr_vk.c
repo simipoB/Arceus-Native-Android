@@ -181,7 +181,7 @@ void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with ev
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
-static struct { int open; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; } P;
+static struct { int open, rp; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9]; } P;   // (rp: begun as a render pass, nr_rp.c)
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, t); nr_img_gpu_write(x);
@@ -198,20 +198,20 @@ static VkClearColorValue clear_color(uint32_t fmt, const float rgba[4]) {
 }
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
-    memset(P.cfmt, 0, sizeof P.cfmt); P.dfmt = 0; P.ncolor = 0; P.hd = P.hs = 0; P.w = P.h = 0xffffffffu; P.layers = 0xffffffffu; P.samples = 1;
+    memset(P.cfmt, 0, sizeof P.cfmt); P.dfmt = 0; P.ncolor = 0; P.hd = P.hs = 0; P.w = P.h = 0xffffffffu; P.layers = 0xffffffffu; P.samples = 1; memset(P.ax, 0, sizeof P.ax);
     VkRenderingAttachmentInfo ca[8], da, sa; memset(ca, 0, sizeof ca);
     for (int i = 0; rt && i < rt->n && i < 8; i++) {
         ca[i] = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
         if (!rt->color[i]) continue;
         nr_img *x; uint32_t w, h, l, f; VkImageView v = att_view(rt->color[i], &rt->cview[i], rt->has_cview[i], &x, &w, &h, &l, &f);
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
+        P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples; P.ax[i] = x; P.aw[i] = w; P.ah[i] = h; P.al[i] = l;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
         for (int k = 0; k < nclear; k++) if (clears[k].index == i) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, clears[k].rgba); }
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
     VkImageView dv = VK_NULL_HANDLE;
     if (rt && rt->depth) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
-        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
+        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.ax[8] = x; P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
     if (P.w == 0xffffffffu) { P.w = P.h = 1; NRED_ONCE(201, "DM_GR=2: a pass with no attachments: drawn 1x1"); }
     if (P.layers == 0xffffffffu || !P.layers) P.layers = 1;
@@ -221,13 +221,14 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     if (cds && cds->stencil_mask) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
-    nrv.vkCmdBeginRendering(PRI(), &ri);
+    P.rp = nr_rp_on() && nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
     if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
     P.open = 1;
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; nrv.vkCmdEndRendering(PRI()); nr_barrier_all(PRI()); P.open = 0; }
+void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_barrier_all(PRI()); P.open = 0; }
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
@@ -240,6 +241,9 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
         .depthAttachmentFormat = P.hd ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = P.hs ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED,
         .rasterizationSamples = (VkSampleCountFlagBits)(P.samples ? P.samples : 1) };
     VkCommandBufferInheritanceInfo ii = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .pNext = &ir };
+    if (P.rp) {   // (a render pass: the secondary inherits its compatible pass, nr_rp.c; the colour formats of empty slots 0 as there)
+        uint32_t kc[8] = { 0 }; for (int i = 0; i < P.ncolor; i++) kc[i] = P.ax[i] ? P.cfmt[i] : 0;
+        ii.pNext = NULL; ii.subpass = 0; ii.renderPass = nr_rp_compat(kc, (uint32_t)P.ncolor, P.ax[8] ? P.dfmt : 0, P.samples); }
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, .pInheritanceInfo = &ii };
     nrv.vkBeginCommandBuffer(c->cb, &bi);
     return c;

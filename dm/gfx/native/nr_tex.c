@@ -102,6 +102,7 @@ static nr_img *img_make(const tex_t *t) {
     x->usage = use;
     if (x->cube_ok) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (x->is3d) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    x->cflags = ci.flags;
     VkResult r = nrv.vkCreateImage(N.dev, &ci, NULL, &x->img);
     if (r) { NLOG("[RED] image %ux%ux%u (%u layers, %u levels, format %d) not made (%d)", x->w, x->h, x->depth, x->layers, x->levels, x->fmt, r); free(x); return NULL; }
     VkMemoryRequirements mr; nrv.vkGetImageMemoryRequirements(N.dev, x->img, &mr);
@@ -297,6 +298,7 @@ static nr_img *dummy_make(int kind, VkFormat f) {
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = x->cube_ok ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, .imageType = x->is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
         .format = f, .extent = { 1, 1, 1 }, .mipLevels = 1, .arrayLayers = x->layers, .samples = (VkSampleCountFlagBits)x->samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (x->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? (x->samples > 1 ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT) : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) };
+    x->cflags = ci.flags;
     if (nrv.vkCreateImage(N.dev, &ci, NULL, &x->img)) { free(x); return NULL; }
     VkMemoryRequirements mr; nrv.vkGetImageMemoryRequirements(N.dev, x->img, &mr);
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = nr_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };

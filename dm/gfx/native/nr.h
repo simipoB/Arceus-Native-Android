@@ -49,7 +49,8 @@
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdResolveImage) \
     X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
-    X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference)
+    X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) \
+    X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
 #define NR_X_DECL(n) PFN_##n n;
 typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; } nr_vkfn;
 extern nr_vkfn nrv;
@@ -71,6 +72,7 @@ typedef struct {
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
     int divisor;              // VK_EXT_vertex_attribute_divisor
+    int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
     VkBuffer zero_buf;        // 64 KB of zeros: unbound buffers and vertex attributes read 0, as on the Switch
@@ -140,7 +142,8 @@ typedef struct nr_img {
     uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
     VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
     int gpu, uploaded;
-    VkImageUsageFlags usage; uint8_t fixed; VkFormat twin;   // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
+    VkImageUsageFlags usage; VkImageCreateFlags cflags; uint8_t fixed; VkFormat twin;   // (cflags: as made, for imageless framebuffers, nr_rp.c)
+      // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
     nr_view *views; int nviews;
     struct nr_img *next;
@@ -154,6 +157,12 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
 VkFormat nr_vkfmt(int nvn_format, uint8_t swz[4]);
 int nr_fmt_is_int(VkFormat f);                  // 0 float / normalized, 1 uint, 2 sint
 int nr_fmt_depth(VkFormat f), nr_fmt_stencil(VkFormat f);
+// ---------- Render passes in place of dynamic rendering (nr_rp.c; DM_NR_RENDERPASS, Adreno by default, only with imageless framebuffers) ----------
+int nr_rp_on(void);
+VkRenderPass nr_rp_compat(const uint32_t *cfmt, uint32_t ncolor, uint32_t dfmt, uint32_t samples);   // (pipelines and secondaries: load / store ops do not matter)
+int nr_rp_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *cfmt, uint32_t dfmt, uint32_t samples, nr_img *const ax[9],
+                const uint32_t aw[9], const uint32_t ah[9], const uint32_t al[9], VkSubpassContents contents);   // 0: not begun (begin dynamic rendering)
+void nr_rp_end(VkCommandBuffer cb);
 void nr_tex_cpu_written(const tex_t *t);
 void nr_tex_init(const tex_t *t);
 void nr_tex_release(tex_t *t);
