@@ -46,3 +46,7 @@
     { 2, { 0x189e310, -144, 0x640c4e71, (void *)grl_set_constant_buffer, "grl_set_constant_buffer" } },
     { 2, { 0x189e380, -144, 0x640c4e71, (void *)grl_set_storage_buffer, "grl_set_storage_buffer" } },
     { 2, { 0x18a2c20, -144, 0x7f18011a, (void *)grl_execute, "grl_execute" } },
+    { 2, { 0x189d470, -144, 0xb0e9e233, (void *)grl_copy_image, "grl_copy_image" } },
+    { 2, { 0x189d600, -144, 0x02769463, (void *)grl_buffer_to_image, "grl_buffer_to_image" } },
+    { 2, { 0x189d7e0, -144, 0x02769463, (void *)grl_image_to_buffer, "grl_image_to_buffer" } },
+    { 2, { 0x189d9c0, -144, 0x74d1cadd, (void *)grl_blit, "grl_blit" } },

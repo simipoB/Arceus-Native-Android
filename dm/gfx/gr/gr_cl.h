@@ -55,7 +55,9 @@ typedef struct { uint32_t bits; } grc_bits;                                    /
 typedef struct { uint64_t addr; } grc_timestamp;
 typedef struct { float w; } grc_line_width;
 // copies keep the game's region structs whole (their layouts: galar-re/ghidra-out/gfl-gfx-api.md); gr_exec reads them
-typedef struct { const void *dst, *src; uint8_t region[64]; uint32_t flags; } grc_copy;
+// (the game's regions: int arrays, TextureCopyRegion read to [8] (36 bytes kept), BufferTextureCopyRegion to [10] (44 bytes kept): decompiles of +0x189d470 / +0x189d600;
+//   dst / src: the nn::gfx texture and buffer objects; copy-image's destination offset (TextureSubresource + x, y, z) goes in r0 / x, y, z)
+typedef struct { const void *dst, *src; int32_t r0[12], r1[12]; int32_t x, y, z; uint32_t flags; } grc_copy;
 typedef struct { uint64_t dst, src, size; } grc_copy_buffer;
 
 // Stages and enums in the records are NVN's (the game's own translation helpers turn nn::gfx's into them at record time), as the native renderer takes them.

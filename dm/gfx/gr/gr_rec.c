@@ -162,6 +162,22 @@ void grl_invalidate_memory(void *o, uint32_t bits) { gr_list *l = rec(o); if (l)
 void grl_write_timestamp(void *o, const gaddr *a) { gr_list *l = rec(o); if (l) PUT(l, GRC_TIMESTAMP, grc_timestamp)->addr = a->addr; }   // +0x189e000
 void grl_set_line_width(void *o, float w) { gr_list *l = rec(o); if (l) PUT(l, GRC_LINE_WIDTH, grc_line_width)->w = w; }           // +0x189e040
 void grl_resolve(void *o, const uint8_t *dst, int32_t a2, const void *a3, const uint8_t *src_view) {                 // +0x189ded0 (array index / region unused, as the NVN backend)
-    (void)a2; (void)a3; gr_list *l = rec(o); if (!l) return; grc_copy *c = PUT(l, GRC_RESOLVE, grc_copy);
-    c->dst = *(void *const *)(dst + 8); c->src = *(void *const *)(src_view + 8); c->flags = 0;
+    (void)a2; (void)a3; gr_list *l = rec(o); if (!l) return; grc_copy *c = PUT(l, GRC_RESOLVE, grc_copy); memset(c, 0, sizeof *c);
+    c->dst = dst; c->src = src_view;
+}
+// Image copies: the game's region structs kept whole (gr_exec reads them as the NVN backend did)
+static grc_copy *copy_rec(void *o, int op, const void *dst, const void *src) {
+    gr_list *l = rec(o); if (!l) return NULL; grc_copy *c = PUT(l, op, grc_copy); memset(c, 0, sizeof *c); c->dst = dst; c->src = src; return c;
+}
+// +0x189d470: (cb, dst texture, dst subresource, dst x, y, z, src texture, src region)
+void grl_copy_image(void *o, const void *dst, const int32_t *dsub, int32_t x, int32_t y, int32_t z, const void *src, const int32_t *sreg) {
+    grc_copy *c = copy_rec(o, GRC_COPY_IMAGE, dst, src); if (!c) return;
+    memcpy(c->r0, dsub, 16); memcpy(c->r1, sreg, 36); c->x = x; c->y = y; c->z = z;
+}
+// +0x189d600 / +0x189d7e0: buffer → image / image → buffer (cb, the image or buffer destination, the source, a BufferTextureCopyRegion)
+void grl_buffer_to_image(void *o, const void *dst_tex, const void *src_buf, const int32_t *reg) { grc_copy *c = copy_rec(o, GRC_BUFFER_TO_IMAGE, dst_tex, src_buf); if (c) memcpy(c->r0, reg, 44); }
+void grl_image_to_buffer(void *o, const void *dst_buf, const void *src_tex, const int32_t *reg) { grc_copy *c = copy_rec(o, GRC_IMAGE_TO_BUFFER, dst_buf, src_tex); if (c) memcpy(c->r0, reg, 44); }
+// +0x189d9c0: blit (cb, dst texture, dst region, src texture, src region, flags: bit0 linear filter)
+void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, const int32_t *sreg, uint32_t flags) {
+    grc_copy *c = copy_rec(o, GRC_BLIT, dst, src); if (!c) return; memcpy(c->r0, dreg, 36); memcpy(c->r1, sreg, 36); c->flags = flags & 1;
 }

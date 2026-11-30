@@ -26,7 +26,10 @@ void grl_set_texel_fetch(void *o, int32_t slot, uint32_t stage, const uint32_t *
 void grl_clear_color(void *o, const void *view, const float *rgba, const int32_t *range); void grl_clear_depth_stencil(void *o, const void *view, float depth, int32_t stencil, int32_t mode);
 void grl_copy_buffer(void *o, const uint8_t *dst, int64_t doff, const uint8_t *src, int64_t soff, uint64_t size); void grl_flush_memory(void *o, uint32_t bits);
 void grl_invalidate_memory(void *o, uint32_t bits); void grl_write_timestamp(void *o, const void *a); void grl_set_line_width(void *o, float w);
-void grl_resolve(void *o, const uint8_t *dst, int32_t a2, const void *a3, const uint8_t *src_view); void grl_call(void *o, const void *other); void grl_execute(void *queue, const void *o, void *fence);
+void grl_resolve(void *o, const uint8_t *dst, int32_t a2, const void *a3, const uint8_t *src_view); void grl_call(void *o, const void *other);
+void grl_copy_image(void *o, const void *dst, const int32_t *dsub, int32_t x, int32_t y, int32_t z, const void *src, const int32_t *sreg);
+void grl_buffer_to_image(void *o, const void *dst_tex, const void *src_buf, const int32_t *reg); void grl_image_to_buffer(void *o, const void *dst_buf, const void *src_tex, const int32_t *reg);
+void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, const int32_t *sreg, uint32_t flags); void grl_execute(void *queue, const void *o, void *fence);
 
 static const gr_hook_m k_hooks[] = {
 #include "gr_hooks.inc"

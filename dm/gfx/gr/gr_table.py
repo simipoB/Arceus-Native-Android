@@ -49,7 +49,8 @@ HOOKS2 = [
     ('grl_set_texel_fetch',          0x189e290, G), ('grl_set_constant_buffer',    0x189e310, G),
     ('grl_set_storage_buffer',       0x189e380, G),
     ('grl_execute',                  0x18a2c20, G),
-    # still to come before stage 2 can run: the image copies (+0x189d470 / +0x189d600 / +0x189d7e0 / +0x189d9c0)
+    ('grl_copy_image',               0x189d470, G), ('grl_buffer_to_image',        0x189d600, G),
+    ('grl_image_to_buffer',          0x189d7e0, G), ('grl_blit',                   0x189d9c0, G),
 ]
 HOOKS = [h + (1,) for h in HOOKS1] + [h + (2,) for h in HOOKS2]
 
