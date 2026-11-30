@@ -37,6 +37,7 @@ typedef struct gr_list {
     uint32_t bytes, ncmd, ndraw;
     uint8_t recording;
     int8_t cacheable;         // gr_exec: -1 not yet known for this recording, 0 / 1 (reset at every begin)
+    int8_t vol_hint;          // gr_exec: its secondary read the game's memory once (one frame only): from then on recorded into the pass's own (kept across recordings)
 } gr_list;
 
 // Payloads (immediately after the header)

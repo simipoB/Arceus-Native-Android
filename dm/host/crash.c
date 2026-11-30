@@ -138,6 +138,7 @@ static void crash_gate(int sig) {
 __attribute__((weak)) int dm_crypto_emu(ucontext_t *uc);
 __attribute__((weak)) int dm_lse_emu(ucontext_t *uc);   // crypto_emu.c: LSE swaps on ARMv8.0 CPUs (#33)   // crypto_emu.c (Linux / Android on ARM64)
 __attribute__((weak)) void dm_crash_log_copy(void);   // android_main.c: the log copied to Download/ now (its copy there is refreshed every 5 s: a crash's record was missing from it, #57); open / read / write only
+__attribute__((weak)) void gr_crash_note(void);   // gr_vk.c (DM_GR=2): the last draws recorded, for a crash in the driver
 __attribute__((weak)) void dm_crash_note(int in_game);   // android_main.c: "this run crashed" for the next start (boot_state), and whether the pc was in the game's own code; only write() inside
 #ifdef __ANDROID__
 // Android's own crash report after ours: the handler that was there before crash_install (bionic's debuggerd handler, handed over by ART's libsigchain) runs once
@@ -176,6 +177,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     if (dm_crash_note) dm_crash_note(module_of((void *)DM_UC_SS(uc).__pc) != NULL);
     crash_first_line(sig, si, uc);
     if (dm_crash_log_copy) dm_crash_log_copy();   // (that line into the copy a player finds at once, in case the record below cannot finish)
+    if (gr_crash_note) gr_crash_note();
     // The stderr lock may be held by another thread (stuck or suspended): the fprintf below would hang with it, the time limit's SIGALRM could not end the run, and the log would get nothing.
     // If it still cannot be taken after 1 s, write a single line with write() (pc / lr as module offsets) and exit. When this thread itself holds the lock, ftrylockfile still succeeds (file locks are recursive), unaffected
     for (int i = 0; ftrylockfile(stderr); i++) {

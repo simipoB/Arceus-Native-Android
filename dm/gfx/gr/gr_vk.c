@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <unistd.h>
+#include <stdio.h>
 
 static PFN_vkCmdExecuteCommands p_vkCmdExecuteCommands;
 static PFN_vkFreeDescriptorSets p_vkFreeDescriptorSets;
@@ -43,20 +45,28 @@ static VkDescriptorPool dpool_new(void) {
     VkDescriptorPool p = VK_NULL_HANDLE;
     if (nrv.vkCreateDescriptorPool(N.dev, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     if (g_ndpool < 256) g_dpools[g_ndpool++] = p;
+    else { p_vkDestroyDescriptorPool(N.dev, p, NULL); NRED_ONCE(208, "DM_GR=2: 256 descriptor pools, all full"); return VK_NULL_HANDLE; }
+    if (!(g_ndpool & 7)) NLOG("[gr] descriptor pools %d", g_ndpool);
     return p;
 }
 static VkDescriptorSet cb_set(gr_vk_cb *c, VkDescriptorSetLayout l) {
-    for (int tries = 0; tries < 2; tries++) {
-        if (!g_ndpool && !dpool_new()) return VK_NULL_HANDLE;
-        // (the newest pool first; a full one gives an error and a new pool follows)
-        VkDescriptorPool p = g_dpools[g_ndpool - 1];
+    // (the pool that gave the last set first, then the others, newest first: sets freed in older pools are used again. Only the newest was tried before, so
+    //   pools piled up to the cap of 256 and the sets ran out: a draw with none bound crashed Adreno in vkCmdDrawIndexed, S25+ 11-30)
+    static int cur = -1;
+    if (!g_ndpool && !dpool_new()) return VK_NULL_HANDLE;
+    if (cur < 0 || cur >= g_ndpool) cur = g_ndpool - 1;
+    for (int k = 0, n0 = g_ndpool; k <= n0 + 1; k++) {
+        int i = k == 0 ? cur : n0 - k;
+        if (k == n0 + 1) { if (!dpool_new()) return VK_NULL_HANDLE; i = g_ndpool - 1; }
+        if (k && i == cur) continue;
+        VkDescriptorPool p = g_dpools[i];
         VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = p, .descriptorSetCount = 1, .pSetLayouts = &l };
         VkDescriptorSet s = VK_NULL_HANDLE;
         if (nrv.vkAllocateDescriptorSets(N.dev, &ai, &s) == VK_SUCCESS) {
+            cur = i;
             if (c->nsets == c->capsets) { int nc = c->capsets ? c->capsets * 2 : 64; gr_dset *ns = realloc(c->sets, sizeof *ns * (size_t)nc); if (!ns) return s; c->sets = ns; c->capsets = nc; }
             c->sets[c->nsets++] = (gr_dset){ p, s }; return s;
         }
-        if (!dpool_new()) return VK_NULL_HANDLE;
     }
     return VK_NULL_HANDLE;
 }
@@ -102,21 +112,23 @@ static void *cb_arena(gr_vk_cb *c, VkDeviceSize n, VkDeviceSize align, VkBuffer 
     VkDeviceSize o = (k->used + align - 1) & ~(align - 1); k->used = o + n; *b = k->buf; *off = k->base + o;
     return k->map + o;
 }
-// Freed secondaries' command buffers are begun again (the pool resets each one at its begin) rather than freed: the driver backs each with memory of its own
-static VkCommandBuffer g_cb_free[1024]; static int g_ncb_free; static PFN_vkResetCommandBuffer p_vkResetCommandBuffer;   // (parked with their memory given back: RELEASE_RESOURCES)
 
 static gr_vk_cb *g_dead; static uint64_t g_frame_fence;
+int gr_vk_live, gr_vk_dead_n;   // (secondaries alive, and of them waiting for the GPU: DM_GR_MAPS)
 static void cb_destroy(gr_vk_cb *c) {
-    if (c->cb) { if (p_vkResetCommandBuffer && g_ncb_free < (int)(sizeof g_cb_free / sizeof g_cb_free[0]) && p_vkResetCommandBuffer(c->cb, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS) g_cb_free[g_ncb_free++] = c->cb;
-        else nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb); }
+    gr_vk_live--; gr_vk_dead_n--;
+    if (c->cb) nrv.vkFreeCommandBuffers(N.dev, g_pool, 1, &c->cb);   // (freed, not kept to begin again: a reused one, reset with RELEASE_RESOURCES, crashed Adreno at its first index buffer bind, S25+ 11-30)
     for (int i = 0; i < c->nsets; i++) p_vkFreeDescriptorSets(N.dev, c->sets[i].pool, 1, &c->sets[i].set);
     free(c->sets);
     for (gr_chunk *k = c->arena, *nx; k; k = nx) { nx = k->next; chunk_put(k); }
     free(c);
 }
+static PFN_vkTrimCommandPool p_vkTrimCommandPool;
 static void sweep_dead(void) {   // (the secondaries whose last submission the GPU has finished)
-    gr_vk_cb **pp = &g_dead;
-    while (*pp) { gr_vk_cb *c = *pp; if (nr_wait(c->fence, 0)) { *pp = c->next; cb_destroy(c); } else pp = &c->next; }
+    gr_vk_cb **pp = &g_dead; int n = 0;
+    while (*pp) { gr_vk_cb *c = *pp; if (nr_wait(c->fence, 0)) { *pp = c->next; cb_destroy(c); n++; } else pp = &c->next; }
+    // (freed command buffers' memory stays with the pool at its high-water mark: Adreno kept four mappings for each of thousands after they went, S25+ 11-30)
+    static int since; since += n; if (since >= 256 && p_vkTrimCommandPool) { p_vkTrimCommandPool(N.dev, g_pool, 0); since = 0; }
 }
 
 // ---------- Frame ----------
@@ -126,7 +138,7 @@ static int setup(void) {
     p_vkCmdExecuteCommands = (PFN_vkCmdExecuteCommands)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdExecuteCommands");
     p_vkFreeDescriptorSets = (PFN_vkFreeDescriptorSets)nrv.vkGetDeviceProcAddr(N.dev, "vkFreeDescriptorSets");
     p_vkDestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)nrv.vkGetDeviceProcAddr(N.dev, "vkDestroyDescriptorPool");
-    p_vkResetCommandBuffer = (PFN_vkResetCommandBuffer)nrv.vkGetDeviceProcAddr(N.dev, "vkResetCommandBuffer");
+    p_vkTrimCommandPool = (PFN_vkTrimCommandPool)nrv.vkGetDeviceProcAddr(N.dev, N.props.apiVersion >= VK_API_VERSION_1_1 ? "vkTrimCommandPool" : "vkTrimCommandPoolKHR");
     VkCommandPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
     if (!p_vkCmdExecuteCommands || !p_vkFreeDescriptorSets || nrv.vkCreateCommandPool(N.dev, &ci, NULL, &g_pool) != VK_SUCCESS) { NLOG("[RED] DM_GR=2: no command pool for the game renderer"); return 0; }
     NLOG("[gr] the game renderer runs on the native renderer's device");
@@ -152,6 +164,8 @@ static void cpuw_flush(void) {
 }
 void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); cpuw_flush(); }
 void gr_vk_frame_end(void) { if (g_nr_sub) nr_sub_commit(); }
+void gr_vk_drain(void);
+void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with everything submitted: what waited for it goes now)
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
@@ -205,8 +219,8 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     gr_vk_cb *c = calloc(1, sizeof *c); if (!c) return NULL;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
-    if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
-    else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
+    if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { free(c); return NULL; }
+    gr_vk_live++;
     VkFormat cf[8]; for (int i = 0; i < 8; i++) cf[i] = (VkFormat)P.cfmt[i];
     VkCommandBufferInheritanceRenderingInfo ir = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachmentFormats = cf,
         .depthAttachmentFormat = P.hd ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = P.hs ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED,
@@ -218,7 +232,7 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
 }
 void gr_vk_secondary_end(gr_vk_cb *c) { if (c) nrv.vkEndCommandBuffer(c->cb); }
 void gr_vk_execute(gr_vk_cb *c) { if (c && P.open) p_vkCmdExecuteCommands(PRI(), 1, &c->cb); }
-void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; }
+void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; gr_vk_dead_n++; }
 
 // ---------- Descriptors (nr_exec.c's stage_writes, on gr's bindings and the secondary's own sets and memory) ----------
 static uint32_t ubo_word(gr_vk_cb *c, const gr_bindings *B, int st, int reg, int off) {
@@ -228,7 +242,19 @@ static uint32_t ubo_word(gr_vk_cb *c, const gr_bindings *B, int st, int reg, int
     c->volatile_ = 1;   // (read from the game's memory now: its next frame may hold another value)
     return h;
 }
-static uint32_t g_draw_binst, g_dispatch_dim[3]; static int g_logdraw; static uint64_t g_ndraw;   // (DM_NR_LOGDRAW: the same lines as nr_exec.c logs, to compare a draw between the two)
+static uint32_t g_draw_binst, g_dispatch_dim[3]; static int g_logdraw; static uint64_t g_ndraw;
+// The last draws recorded, written by the crash handler (host/crash.c gr_crash_note) when the driver crashes in one: what it was given
+typedef struct { uint64_t n; const char *vs, *fs; int prim, count, inst, base_vertex, itype, quads, nattr; uint32_t vbm, nsets; VkBuffer ib; VkDeviceSize io; uint64_t ibuf; uint32_t attrbind; int stage; } gr_ring_ent;
+static gr_ring_ent g_ring[32]; static unsigned g_ringi;
+void gr_crash_note(void);
+void gr_crash_note(void) {
+    char b[400];
+    for (unsigned k = 0; k < 32; k++) { const gr_ring_ent *e = &g_ring[(g_ringi + k) & 31]; if (!e->n) continue;
+        int m = snprintf(b, sizeof b, "[gr] crash: draw %llu stage %d vs %.16s fs %.16s prim %d count %d inst %d basev %d itype %d quads %d attrs %d (bindings %#x) vbufs %#x ib %#llx+%llu (game %#llx) sets %u\n",
+            (unsigned long long)e->n, e->stage, e->vs ? e->vs : "-", e->fs ? e->fs : "-", e->prim, e->count, e->inst, e->base_vertex, e->itype, e->quads, e->nattr, e->attrbind, e->vbm,
+            (unsigned long long)(uintptr_t)e->ib, (unsigned long long)e->io, (unsigned long long)e->ibuf, e->nsets);
+        if (m > 0 && write(2, b, (size_t)(m < (int)sizeof b ? m : (int)sizeof b - 1)) < 0) {} }
+}   // (DM_NR_LOGDRAW: the same lines as nr_exec.c logs, to compare a draw between the two)
 static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
     VkWriteDescriptorSet w[64]; VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64]; VkBufferView bv[64]; uint32_t nw = 0;
@@ -378,10 +404,18 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_ndraw, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
         dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
     g_ndraw++;
+    { static int mp = -1; if (mp < 0) mp = getenv("DM_GR_MAPS") != NULL;   // (inside a long submission too: a load's ran out of mappings between submissions' samples)
+      if (mp && !(g_ndraw % 1000)) { extern int gr_maps_report(int) __attribute__((weak)); int t = gr_maps_report ? gr_maps_report(3000) : 0; if (t > 30000) NLOG("[gr]   (at draw %llu, %d descriptor sets in this secondary)", (unsigned long long)g_ndraw, c->nsets); } }
+    gr_ring_ent *re = &g_ring[g_ringi++ & 31];
+    { uint32_t ab = 0; int na = 0; for (int l = 0; l < 32; l++) if (k.attr[l].used) { na++; if (k.attr[l].bind < 32) ab |= 1u << k.attr[l].bind; }
+      *re = (gr_ring_ent){ .n = g_ndraw, .vs = pr->sh[0]->hex, .fs = pr->sh[1] ? pr->sh[1]->hex : NULL, .prim = dw ? dw->prim : di->prim, .count = dw ? dw->count : di->count,
+          .inst = dw ? dw->instances : di->instances, .base_vertex = di ? di->base_vertex : dw->first, .itype = di ? di->itype : -1, .nattr = na, .attrbind = ab, .vbm = vbm,
+          .nsets = (uint32_t)c->nsets, .ibuf = di ? di->ibuf : 0, .stage = 1 }; }
     VkCommandBuffer cb = c->cb;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = cb_set(c, pr->dsl);
-    if (set) { for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL); }
+    if (!set) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); return 0; }
+    for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; }
     float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
@@ -398,6 +432,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (getenv("DM_DYNLOG")) { NLOG("   dyn vp %g %g %g %g dr %g %g sc %d %d %u %u bias %d %g %g %g st %x/%x %x/%x %u/%u bc %g %g %g %g sop %u %u %u %u / %u %u %u %u dt %u dw %u dcmp %u st %u", v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bias_on, S->po.units, S->po.clamp, S->po.factor, S->st_vmask[0], S->st_vmask[1], S->st_wmask[0], S->st_wmask[1], S->st_ref[0], S->st_ref[1], S->blend_color[0], S->blend_color[1], S->blend_color[2], S->blend_color[3], k.sop[0][0], k.sop[0][1], k.sop[0][2], k.sop[0][3], k.sop[1][0], k.sop[1][1], k.sop[1][2], k.sop[1][3], k.dt, k.dw, k.dcmp, k.st);
       for (int s2 = 0; s2 < 2; s2++) for (int q = 0; q < 16; q++) if (B->ubo[s2][q].addr) NLOG("   ubo %d %d %#llx %llu", s2, q, (unsigned long long)B->ubo[s2][q].addr, (unsigned long long)B->ubo[s2][q].size);
       for (int q = 0; q < 16; q++) if (B->vbuf[q]) NLOG("   vb %d %#llx", q, (unsigned long long)B->vbuf[q]); }
+    re->stage = 2;
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
         if (b < 16 && B->vbuf[b] && !nr_pool_buf(B->vbuf[b], &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; }
@@ -409,7 +444,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
             uint32_t nq = (uint32_t)dw->count / 4; if (!nq) return 0;
             VkBuffer ib; VkDeviceSize io; uint32_t *ix = cb_arena(c, (VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) return 0;
             for (uint32_t q = 0; q < nq; q++) { uint32_t b0 = q * 4; ix[q * 6] = b0; ix[q * 6 + 1] = b0 + 1; ix[q * 6 + 2] = b0 + 2; ix[q * 6 + 3] = b0; ix[q * 6 + 4] = b0 + 2; ix[q * 6 + 5] = b0 + 3; }
-            nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32);
+            re->ib = ib; re->io = io; re->quads = 1; re->stage = 3;
+            nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32); re->stage = 4;
             nrv.vkCmdDrawIndexed(cb, nq * 6, inst, 0, dw->first, (uint32_t)dw->base_instance);
         } else nrv.vkCmdDraw(cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     } else {
@@ -426,7 +462,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
             #undef IDX
             it = VK_INDEX_TYPE_UINT32; count = n; c->volatile_ = 1;
         }
-        nrv.vkCmdBindIndexBuffer(cb, ib, io, it);
+        re->ib = ib; re->io = io; re->quads = quads; re->itype = it; re->stage = 3;
+        nrv.vkCmdBindIndexBuffer(cb, ib, io, it); re->stage = 4;
         if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return 0; nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }

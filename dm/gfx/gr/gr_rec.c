@@ -147,9 +147,16 @@ void grl_call(void *o, const void *other) {
 }
 // main+0x18a2c20: queue ExecuteCommand (queue, command buffer object, fence): the frame's list runs; the fence follows the submission (gr_exec)
 // DM_GR_MAPS: the mapping count, and the kinds most of them are (name, protection and size), to find what makes them
-static void maps_report(void) {
+int gr_maps_report(int quiet_below);
+static int maps_report_locked(int quiet_below);
+int gr_maps_report(int quiet_below) {   // (from more than one thread: one at a time, the others skip)
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; if (pthread_mutex_trylock(&mu)) return 0;
+    int r = maps_report_locked(quiet_below); pthread_mutex_unlock(&mu); return r;
+}
+static int maps_report_locked(int quiet_below) {
+    static int last_total;
     enum { K = 1024 }; static char nm[K][48]; static unsigned long sz[K]; static int cnt[K]; int nk = 0, total = 0;
-    FILE *f = fopen("/proc/self/maps", "r"); char ln[512]; if (!f) return;
+    FILE *f = fopen("/proc/self/maps", "r"); char ln[512]; if (!f) return 0;
     while (fgets(ln, sizeof ln, f)) { unsigned long s0, e0; char pr[8]; total++;
         if (sscanf(ln, "%lx-%lx %7s", &s0, &e0, pr) != 3) continue;
         char *name = strchr(ln, '/'); if (!name) name = strchr(ln, '['); char key[48]; snprintf(key, sizeof key, "%.30s %s", name ? name : "anon", pr);
@@ -159,9 +166,12 @@ static void maps_report(void) {
         if (i == nk) { if (nk == K) continue; nk++; strcpy(nm[i], key); sz[i] = z; cnt[i] = 0; }
         cnt[i]++; }
     fclose(f);
-    LOG("[gr] mappings %d", total);
+    if (quiet_below && total - last_total < quiet_below && last_total - total < quiet_below) return total;
+    last_total = total;
+    extern int gr_vk_live, gr_vk_dead_n; LOG("[gr] mappings %d; secondaries alive %d (%d waiting for the GPU)", total, gr_vk_live, gr_vk_dead_n);
     for (int r = 0; r < 5; r++) { int b = -1; for (int i = 0; i < nk; i++) if (cnt[i] > 0 && (b < 0 || cnt[i] > cnt[b])) b = i; if (b < 0) break;
         LOG("[gr]   %d x %lu KB %s", cnt[b], sz[b] >> 10, nm[b]); cnt[b] = -cnt[b]; }
+    return total;
 }
 void grl_execute(void *queue, const void *o, uint8_t *fence) {
     const gr_list *l = gr_list_of(o);
@@ -169,7 +179,7 @@ void grl_execute(void *queue, const void *o, uint8_t *fence) {
       if (lg && atomic_fetch_add(&n, 1) < 400) LOG("[gr] submit tid %d queue %p object %p list %p (%u commands, %u draws, recording %d) fence %p", (int)gettid(), queue, o, (const void *)l,
           l ? l->ncmd : 0, l ? l->ndraw : 0, l ? l->recording : -1, (void *)fence); }
     { static int mp = -1; if (mp < 0) mp = getenv("DM_GR_MAPS") != NULL; static _Atomic int n;   // (DM_GR_MAPS: the process's mapping count every 600 submissions)
-      if (mp && atomic_fetch_add(&n, 1) % 600 == 0) maps_report(); }
+      if (mp && atomic_fetch_add(&n, 1) % 100 == 0) gr_maps_report(1500); }
     if (l) gr_exec_submit(l);
     else { const uint8_t *h = gr_nvn_handle_of(o); if (h) gr_exec_submit_nvn(h); }
     // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
