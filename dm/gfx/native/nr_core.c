@@ -387,6 +387,38 @@ void nr_barrier_all(VkCommandBuffer cb) {
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
+// ---------- A submission's pool resets off the render thread: a helper waits for its fence and resets its command and descriptor pools, so the next use of the
+// slot finds them ready (on Adreno vkResetCommandPool was ~8 % of the render thread). DM_NR_ASYNC_RESET=0: reset at the slot's next use, as before.
+// Slots are never destroyed and the pools are only touched between nr_sub_begin and nr_sub_commit, which wait for the helper first.
+static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;
+static int g_rring[NSUB], g_rst[NSUB]; static unsigned g_rhead, g_rtail;   // g_rst: 0 = reset at next use, 1 = queued for the helper, 2 = reset done
+static int areset_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ASYNC_RESET"); v = !(e && !strcmp(e, "0")); } return v; }
+static void pools_reset(nr_sub *s) {
+    nrv.vkResetCommandPool(N.dev, s->pool, 0);
+    for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
+}
+static void *reset_main(void *a) {
+    (void)a; pthread_mutex_lock(&g_rmu);
+    for (;;) {
+        while (g_rhead == g_rtail) pthread_cond_wait(&g_rcv, &g_rmu);
+        int i = g_rring[g_rhead % NSUB]; pthread_mutex_unlock(&g_rmu);
+        VkResult r = nrv.vkWaitForFences(N.dev, 1, &g_subs[i].fence, VK_TRUE, UINT64_MAX);   // (fences complete in submission order: the queue's head is the next to finish)
+        if (r == VK_SUCCESS) pools_reset(&g_subs[i]);
+        pthread_mutex_lock(&g_rmu); g_rst[i] = r == VK_SUCCESS ? 2 : 0; g_rhead++; pthread_cond_broadcast(&g_rcv);
+    }
+    return NULL;
+}
+static void reset_queue(nr_sub *s) {   // (at commit, under g_smu: a slot is queued at most once until its next nr_sub_begin, so the ring of NSUB never overflows)
+    static int started, ok; int i = (int)(s - g_subs);
+    if (!started) { started = 1; pthread_t t; ok = !pthread_create(&t, NULL, reset_main, NULL); if (ok) pthread_detach(t); NLOG("pool resets on a helper thread%s", ok ? "" : ": [RED] thread not started, on the render thread"); }
+    if (!ok) return;
+    pthread_mutex_lock(&g_rmu); g_rst[i] = 1; g_rring[g_rtail++ % NSUB] = i; pthread_cond_signal(&g_rcv); pthread_mutex_unlock(&g_rmu);
+}
+static void reset_take(nr_sub *s) {   // at the slot's next use: wait for the helper if it is still on it, or reset here
+    int i = (int)(s - g_subs), done = 0;
+    pthread_mutex_lock(&g_rmu); while (g_rst[i] == 1) pthread_cond_wait(&g_rcv, &g_rmu); done = g_rst[i] == 2; g_rst[i] = 0; pthread_mutex_unlock(&g_rmu);
+    if (!done) pools_reset(s);
+}
 void nr_sub_begin(void) {
     nr_init(); if (!N.dev) return;
 #ifndef __ANDROID__
@@ -396,8 +428,7 @@ void nr_sub_begin(void) {
     nr_sub *s = &g_subs[g_subi]; g_subi = (g_subi + 1) % NSUB;
     if (!s->pool) sub_make(s);
     sub_poll(s, UINT64_MAX);
-    nrv.vkResetCommandPool(N.dev, s->pool, 0);
-    for (int i = 0; i < s->ndp; i++) nrv.vkResetDescriptorPool(N.dev, s->dp[i], 0);
+    reset_take(s);
     s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0;
     for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -447,6 +478,7 @@ uint64_t nr_sub_commit(void) {
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
     s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
+    if (!r && areset_on()) reset_queue(s);   // (a failed submit never signals its fence: reset at the next use instead)
     pthread_mutex_unlock(&g_smu);
     return s->value;
 }
