@@ -31,6 +31,9 @@ $(OUT)/obj/gfx/nvn/nvn_vk.o: $(GFXD)/rsel/rsel_vk_rename.h
 $(OUT)/obj/gfx/rsel/rsel_select.o: CFLAGS += -I$(GFXD)/native
 $(OUT)/obj/gfx/native/%.o: CFLAGS += -I$(GFXD)/native
 endif
+# The game renderer (dm/gfx/gr, DM_GR=1 at run time): host versions of Sword and Shield's own graphics functions, which the loader sends there (loader.c gr_hooks)
+SRC += $(wildcard $(GFXD)/gr/*.c)
+$(OUT)/obj/gfx/gr/%.o: CFLAGS += -I$(GFXD)/gr
 LOCAL = compat/compat.c compat/apkfs.c compat/aaudio_unit.c compat/audio_converter.c host/movie_avc_android.c host/front_null.c $(if $(filter null,$(GFX)),host/null_gfx.c)
 ASM = $(HOST)/entry.S $(GFXD)/nvn/nvn_entry.S $(GFXD)/nvn/nvn_thunks.S
 ASM_ELF = $(patsubst %.S,$(OUT)/asm/%.S,$(notdir $(ASM)))

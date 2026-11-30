@@ -1073,6 +1073,7 @@ static int galar_pool_dump(module_t *m, int64_t p0, int64_t p1) {
 //   its start). One entry whose words differ and none is applied: the table is all-or-nothing, as the game renderer needs all of it
 typedef struct { uint64_t off; int64_t sword_d; uint32_t check; void *fn; const char *name; } gr_hook_t;
 __attribute__((weak)) const gr_hook_t *gr_hook_table(int *n);
+__attribute__((weak)) void gr_set_main(uint8_t *base, int game);
 static uint32_t gr_words_check(const uint8_t *p) {
     uint32_t h = 2166136261u;
     for (int i = 0; i < 8; i++) { uint32_t w; memcpy(&w, p + 4 * i, 4);
@@ -1090,6 +1091,7 @@ static int gr_hooks(module_t *m, int64_t p0, int64_t p1) {
         if (off + 32 > m->text_end || overlaps_rewrite(m, off, 16, p0, p1) || gr_words_check(m->base + off) != t[i].check) {
             LOG("[RED] %s: DM_GR: %s (main+%#llx) differs from the table: the game renderer is not applied", m->name, t[i].name, (unsigned long long)off); return 0; }
     }
+    if (gr_set_main) gr_set_main(m->base, gi);
     for (int i = 0; i < n; i++) {
         uint64_t off = t[i].off + (gi == 2 ? (uint64_t)t[i].sword_d : 0), a = (uint64_t)(uintptr_t)t[i].fn;
         uint32_t w[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)a, (uint32_t)(a >> 32) };   // LDR X16, #8 / BR X16 / .quad fn
