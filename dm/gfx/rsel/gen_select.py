@@ -96,7 +96,7 @@ def main():
     src = sources(); fns = []
     for n in NAMES:
         d = find_def(src, n)
-        if not d: sys.exit(f'gen_select: no definition of {n} in nvn_vk.c or what it includes')
+        if not d: print(f'gen_select: {n} is not defined by this engine (nvn_vk.c and what it includes): left out'); continue   # (Arceus / Paldea: mtl_pool_add_ex)
         ret, args = d; al = [] if args in ('', 'void') else split_args(args)
         if any(a == '...' for a in al): sys.exit(f'gen_select: {n} takes varargs: cannot forward')
         fns.append((n, ret, args or 'void', [arg_name(a) for a in al]))
