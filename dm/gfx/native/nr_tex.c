@@ -237,7 +237,10 @@ static VkSampler samp_make(const samp_par *p, int nearest) {
     ci.mipmapMode = p->minf >= 4 && !nearest ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = wrapm(p->ws); ci.addressModeV = wrapm(p->wt); ci.addressModeW = wrapm(p->wr);
     ci.minLod = p->lod_min < 0 ? 0 : p->lod_min; ci.maxLod = p->minf <= 1 ? 0.25f : p->lod_max; ci.mipLodBias = p->lod_bias;   // (no mip filter: the base level only)
-    if (p->aniso > 1 && N.aniso && !nearest) { ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = p->aniso > N.props.limits.maxSamplerAnisotropy ? N.props.limits.maxSamplerAnisotropy : p->aniso; }
+    // anisotropic filtering capped at 8x (DM_VK_MAX_ANISO, as the older engine): past 8x the texture units fetch far more at glancing angles for little to see
+    { static float cap = -1; if (cap < 0) { const char *e = getenv("DM_VK_MAX_ANISO"); cap = e ? (float)atof(e) : 8.0f; if (cap < 1) cap = 1; }
+      float want = p->aniso > cap ? cap : p->aniso;
+      if (want > 1 && N.aniso && !nearest) { ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = want > N.props.limits.maxSamplerAnisotropy ? N.props.limits.maxSamplerAnisotropy : want; } }
     if (p->cmp_mode) { ci.compareEnable = VK_TRUE; ci.compareOp = (VkCompareOp)(p->cmp_func - 1); }
     VkSamplerReductionModeCreateInfo rd = { .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, .reductionMode = p->reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX };
     VkSamplerCustomBorderColorCreateInfoEXT bc = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT, .format = VK_FORMAT_UNDEFINED };
@@ -307,19 +310,26 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     uint8_t fsw[4]; VkFormat f = nr_vkfmt(fmt_n, fsw);
     if (!fmt_class_same(x->fmt, f)) f = x->fmt;
     uint32_t lvl = hv && v.set_levels ? v.base_level : 0, nl = hv && v.set_levels ? v.nlevels : 0;
-    uint32_t lay = hv && v.set_layers ? v.min_layer : 0, nlay = hv && v.set_layers ? v.nlayers : 0;
+    uint32_t L = x->is3d ? 1 : x->layers, lay = hv && v.set_layers ? v.min_layer : 0, nlay = hv && v.set_layers && v.nlayers ? v.nlayers : L - (lay < L ? lay : 0);
+    if (lvl >= x->levels || lay >= L) return VK_NULL_HANDLE;
+    int k = vkind(r);
+    if ((k == 4) != (x->is3d != 0)) { NRED_ONCE(26, "a shader's texture dimension (3D or not) differs from texture ID %d's: reads 0", tid); return VK_NULL_HANDLE; }
+    if ((k == 5) != (x->samples > 1)) { NRED_ONCE(27, "a shader's multisampling differs from texture ID %d's: reads 0", tid); return VK_NULL_HANDLE; }
+    if (k == 0 || k == 5) nlay = 1;
+    if (k == 2 || k == 3) {   // a cube view's layer count may be in cubes (Shield registers its environment cubes as 1 layer of a 6-face texture)
+        if (nlay < 6 && L - lay >= 6) { uint32_t nc = nlay ? nlay : 1; nlay = nc * 6 <= L - lay ? nc * 6 : (L - lay) / 6 * 6; }
+        if (!x->cube_ok || nlay < 6) { NRED_ONCE(28, "a shader reads a cube, texture ID %d has %u layers: reads 0", tid, nlay); return VK_NULL_HANDLE; }
+        nlay = k == 2 ? 6 : nlay / 6 * 6;
+    }
     // swizzle: the view's (or the texture's) on top of the format's own
     uint8_t user[4] = { 2, 3, 4, 5 };
     if (hv && v.set_swizzle) memcpy(user, v.swz, 4);
     else if (t.set_swz) for (int i = 0; i < 4; i++) user[i] = (uint8_t)(t.swz >> (3 * i) & 7);
-    uint8_t sw[4]; for (int i = 0; i < 4; i++) { uint8_t u = user[i]; sw[i] = u >= 2 && u <= 5 ? fsw[u - 2] : u; }
+    uint8_t sw[4]; for (int i = 0; i < 4; i++) { uint8_t u = user[i] > 5 ? (uint8_t)(2 + i) : user[i]; sw[i] = u >= 2 && u <= 5 ? fsw[u - 2] : u; }
     VkImageAspectFlags asp = 0;
-    if (x->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+    if (x->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         asp = hv && v.set_dsmode && v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL && (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT
             : (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
-        if (asp == VK_IMAGE_ASPECT_DEPTH_BIT) { sw[1] = sw[2] = 0; sw[3] = 1; sw[0] = 2; }   // (depth read as (d, 0, 0, 1))
-    }
-    if (r->sclass != 0 && nr_fmt_is_int(f) == 0 && !(asp & VK_IMAGE_ASPECT_STENCIL_BIT)) NRED_ONCE(25, "an integer sampler on a float-class texture (format %d): read as it is", f);
     if (storage) for (int i = 0; i < 4; i++) sw[i] = (uint8_t)(2 + i);   // (storage views take no swizzle)
     VkImageView view = nr_view_get(x, VT[vkind(r)], f, lvl, nl, lay, nlay, sw, asp);
     if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT));

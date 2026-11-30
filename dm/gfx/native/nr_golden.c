@@ -96,21 +96,37 @@ int nr_golden_tex_fill(const golden_texi *h, const uint8_t *data, size_t n) {
 
 // DM_NR_IMGSTATS=1 (diagnosis): at the picture, each image the GPU wrote that holds 8 / 16-bit channels: its size, format and per-channel nonzero counts and maxima
 void nr_img_each(void (*fn)(nr_img *x, void *u), void *u);
+#include "nvn_tex.h"
+// raw bytes of level 0 / layer 0, any colour format (block-compressed included): a byte sum and a hash, for comparing uploads
+static void img_raw(nr_img *x) {
+    if (!x->img || x->samples > 1 || x->is3d || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
+    int bw = 1, bh = 1, bpb = nvn_fmt_bpb(x->d.format, &bw, &bh); if (!bpb) return;
+    VkDeviceSize n = (VkDeviceSize)((x->w + bw - 1) / bw) * ((x->h + bh - 1) / bh) * bpb; void *map; VkDeviceMemory mem; VkBuffer rb = nr_buf_make(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &map, &mem);
+    VkCommandBuffer cb = nr_once_begin();
+    VkBufferImageCopy rg = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { x->w, x->h, 1 } };
+    nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &rg); nr_once_end(cb);
+    uint64_t sum = 0, h = 1469598103934665603ull; const uint8_t *p = map; for (VkDeviceSize i = 0; i < n; i++) { sum += p[i]; h = (h ^ p[i]) * 1099511628211ull; }
+    NLOG("raw %ux%u nvn %#x layers %u levels %u: sum %llu hash %016llx", x->w, x->h, x->d.format, x->layers, x->levels, (unsigned long long)sum, (unsigned long long)h);
+    nrv.vkDestroyBuffer(N.dev, rb, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
+}
+
 static void img_stats(nr_img *x, void *u) {
-    (void)u;
-    if (!x->gpu || !x->img || x->aspect != VK_IMAGE_ASPECT_COLOR_BIT || x->samples > 1 || x->is3d) return;
-    int bpe = x->fmt == VK_FORMAT_R16G16B16A16_UINT || x->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : x->fmt == VK_FORMAT_R8G8B8A8_UNORM || x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? 4 : 0;
+    (void)u; if (getenv("DM_NR_RAW")) { img_raw(x); return; }
+    if (getenv("DM_NR_IMGLIST")) NLOG("img %p %ux%ux%u L%u lv%u fmt %d gpu %d up %d", (const void *)x->mem, x->w, x->h, x->depth, x->layers, x->levels, x->fmt, x->gpu, x->uploaded);
+    if (!x->img || x->samples > 1 || x->is3d) return;
+    int dep = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    int bpe = x->fmt == VK_FORMAT_R16G16B16A16_UINT || x->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : x->fmt == VK_FORMAT_R8G8B8A8_UNORM || x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || dep ? 4 : 0;
     if (!bpe) return;
     VkDeviceSize n = (VkDeviceSize)x->w * x->h * bpe; void *map; VkDeviceMemory mem;
     VkBuffer rb = nr_buf_make(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &map, &mem);
     VkCommandBuffer cb = nr_once_begin();
-    VkBufferImageCopy rg = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { x->w, x->h, 1 } };
+    VkBufferImageCopy rg = { .imageSubresource = { dep ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { x->w, x->h, 1 } };
     nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &rg); nr_once_end(cb);
-    uint64_t nz[4] = {0}; uint32_t mx[4] = {0}; const uint8_t *p = map;
+    uint64_t nz[4] = {0}, sum[4] = {0}; uint32_t mx[4] = {0}; const uint8_t *p = map;
     for (VkDeviceSize i = 0; i < (VkDeviceSize)x->w * x->h; i++) for (int c = 0; c < 4; c++) {
-        uint32_t v = bpe == 8 ? ((const uint16_t *)p)[i * 4 + c] : x->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? (c < 3 ? (((const uint32_t *)p)[i] >> (c == 0 ? 0 : c == 1 ? 11 : 22)) & (c == 2 ? 0x3ff : 0x7ff) : 0) : p[i * 4 + c];
-        if (v) { nz[c]++; if (v > mx[c]) mx[c] = v; } }
-    NLOG("image %p %ux%u fmt %d: nonzero %llu %llu %llu %llu, max %u %u %u %u", (const void *)x->mem, x->w, x->h, x->fmt, (unsigned long long)nz[0], (unsigned long long)nz[1], (unsigned long long)nz[2], (unsigned long long)nz[3], mx[0], mx[1], mx[2], mx[3]);
+        uint32_t v = dep ? (c ? 0 : (((const uint32_t *)p)[i] >> 8)) : bpe == 8 ? ((const uint16_t *)p)[i * 4 + c] : x->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? (c < 3 ? (((const uint32_t *)p)[i] >> (c == 0 ? 0 : c == 1 ? 11 : 22)) & (c == 2 ? 0x3ff : 0x7ff) : 0) : p[i * 4 + c];
+        if (v) { nz[c]++; sum[c] += v; if (v > mx[c]) mx[c] = v; } }
+    NLOG("image %p %ux%u fmt %d: nonzero %llu %llu %llu %llu, max %u %u %u %u, sum %llu %llu %llu %llu", (const void *)x->mem, x->w, x->h, x->fmt, (unsigned long long)nz[0], (unsigned long long)nz[1], (unsigned long long)nz[2], (unsigned long long)nz[3], mx[0], mx[1], mx[2], mx[3], (unsigned long long)sum[0], (unsigned long long)sum[1], (unsigned long long)sum[2], (unsigned long long)sum[3]);
     nrv.vkDestroyBuffer(N.dev, rb, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
 }
 void nr_debug_img_stats(void) { if (getenv("DM_NR_IMGSTATS")) nr_img_each(img_stats, NULL); }

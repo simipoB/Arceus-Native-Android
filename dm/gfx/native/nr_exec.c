@@ -176,7 +176,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                 NLOG("   st %d %s: tid %d (%p) sid %d %s fmt %#x %ux%u target %d%s view fmt %#x, shader dim %d arr %d depth %d class %d", st, r->name, tid, ok ? (const void *)tt.mem : NULL, sid, v ? "view" : "DUMMY", ok ? tt.d.format : 0, ok ? tt.d.width : 0, ok ? tt.d.height : 0, ok ? tt.d.target : -1,
                      ok && hv && vv.set_format ? "(view format set)" : "", ok && hv ? vv.format : 0, r->dim, r->arrayed, r->depth, r->sclass); }
             if (!v) v = nr_dummy_view(r, storage);
-            if (!storage && !smp) smp = nr_dummy_samp();
+            if (!storage && !smp) { smp = nr_dummy_samp(); if (v && tid) NRED_ONCE(65, "a texture (ID %d) with sampler ID %d, which is not registered: the stand-in sampler", tid, sid); }
             ii[nw] = (VkDescriptorImageInfo){ storage ? VK_NULL_HANDLE : smp, v, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
         }
         case SPV_RES_SAMP: ii[nw] = (VkDescriptorImageInfo){ nr_dummy_samp(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; NRED_ONCE(64, "separate sampler binding %s not resolved", r->name); break;
@@ -215,6 +215,7 @@ static VkCompareOp cmp_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkCompareOp)
 static VkStencilOp sop_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkStencilOp)(nvn - 1) : VK_STENCIL_OP_KEEP; }
 static nr_prog *cur_prog(void) { if (S.prog_dirty) { S.prog = nr_prog_get(S.bst); S.prog_dirty = 0; } return S.prog; }
 static void draw(const p_draw *dw, const p_draw_idx *di) {
+    { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return; }   // (diagnosis: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     if (mdi) { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); if ((uint32_t)mdi_i >= n) return; }
@@ -254,6 +255,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     { static const char *skip = (const char *)1; if (skip == (const char *)1) skip = getenv("DM_NR_SKIPFS");
       if (skip && pr->sh[1] && strstr(skip, pr->sh[1]->hex)) return; }
     { static int on = -1; if (on < 0) on = getenv("DM_NR_LOGDRAW") != NULL; g_logdraw = on; }
+    if (g_logdraw) for (int l = 0; l < 32; l++) if (k.attr[l].used) NLOG("   attr %d: vk fmt %u bind %u off %u inst %u div %u stride %u", l, k.attr[l].fmt, k.attr[l].bind, k.attr[l].off, k.attr[l].inst, k.attr[l].div, k.attr[l].bind < 16 ? k.stride[k.attr[l].bind] : 0);
     if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_draws, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
         dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
     VkCommandBuffer cb = CB();
@@ -387,13 +389,16 @@ static void copy_t2t(const p_copy_t2t *c) {
     nr_barrier_all(cb);
 }
 static void clear_tex(const p_clear_tex *c) {
-    nr_img *x = nr_img_for(c->tex); if (!x || !x->img) return;
+    nr_img *x = nr_img_for(c->tex);
+    if (getenv("DM_NR_LOGPASS")) NLOG("clear texture %p fmt %#x %ux%u (%s)", c->tex ? (const void *)c->tex->mem : NULL, c->tex ? c->tex->d.format : 0, c->tex ? c->tex->d.width : 0, c->tex ? c->tex->d.height : 0, x && x->img ? "image" : "no image");
+    if (!x || !x->img) return;
     nr_img_gpu_write(x);
     uint32_t lvl = c->has_view && c->view.set_levels ? c->view.base_level : 0, lay = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageSubresourceRange r = { x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect, lvl, 1, x->is3d ? 0 : lay + (uint32_t)c->r.zoffset, x->is3d ? 1 : (uint32_t)(c->r.depth ? c->r.depth : 1) };
-    if (r.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue v; if (c->is_uint) memcpy(v.uint32, c->c.u, 16); else v = clear_color(x->fmt, c->c.f); nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r); }
-    else { VkClearDepthStencilValue v = { c->c.f[0], c->c.u[1] }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r); }
+    // the clear value's bits as they are (a float clear of an integer texture writes the floats' bits, as the Switch does: the outline IDs' target is cleared so)
+    if (r.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue v; memcpy(&v, c->c.u, 16); nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r); }
+    else { VkClearDepthStencilValue v = { c->c.f[0], x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? c->c.u[1] : c->c.u[0] }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r); }
     if (c->r.xoffset || c->r.yoffset || (uint32_t)c->r.width < (x->w >> lvl) || (uint32_t)c->r.height < (x->h >> lvl)) NRED_ONCE(96, "a partial texture clear: the whole level cleared");
     nr_barrier_all(cb);
 }
@@ -417,6 +422,7 @@ static void op(uint32_t o, const void *a) {
         if (rt->depth) { P.dt = *rt->depth; P.rtc.depth = &P.dt; }
         P.rt = &P.rtc; break; }
     case OP_CLEAR_COLOR: { const p_clear_color *c = a;
+        if (getenv("DM_NR_LOGPASS")) NLOG("clear colour %d mask %#x (%g %g %g %g) on %s", c->index, c->mask, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3], P.open ? "the open pass" : "a pass to begin");
         if (c->index < 0 || c->index >= 8) break;
         if (!pass_begin() || c->index >= P.ncolor || !P.cfmt[c->index]) break;
         if ((c->mask & 0xf) != 0xf) NRED_ONCE(98, "a colour clear of some channels only: all cleared");
