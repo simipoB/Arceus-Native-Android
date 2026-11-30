@@ -26,6 +26,7 @@ void nr_debug_img_stats(void);
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path) {
     nr_finish(); nr_debug_img_stats();
     nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return 0;
+    NLOG("golden: shot of %p (%ux%u, format %d, gpu %d)", (const void *)x->mem, x->w, x->h, x->fmt, x->gpu);
     int32_t cx = 0, cy = 0; uint32_t w = x->w, h = x->h;
     if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; w = (uint32_t)crop[2]; h = (uint32_t)crop[3]; }
     int srgb = x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B8G8R8A8_SRGB;
@@ -58,6 +59,7 @@ int nr_golden_shot(const tex_t *t, const int crop[4], const char *path) {
 // an image's content from the frames before the recorded one (render targets, copies), level by level (golden_fmt.h golden_texi)
 int nr_golden_tex_fill(const golden_texi *h, const uint8_t *data, size_t n) {
     nr_img *x = nr_img_for(&h->t);
+    { const char *nf = getenv("DM_NR_NOFILL"); if (nf && x && (!strcmp(nf, "all") || strtoull(nf, NULL, 16) == (uint64_t)(uintptr_t)x->mem)) { NLOG("golden: %p not filled (DM_NR_NOFILL)", (const void *)x->mem); return 1; } }   // (debug: what the replay itself draws there)
     if (!x || !x->img) { NLOG("[RED] golden: no image for texture ser=%llu (format %#x)", (unsigned long long)h->t.serial, h->nvnfmt); return 0; }
     int depth = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, stencil = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     uint32_t nlay = x->is3d ? 1 : x->layers;
