@@ -243,7 +243,8 @@ static VkPipeline pso_make(const nr_pkey *k) {
     VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthClampEnable = k->clamp && N.depth_clamp, .rasterizerDiscardEnable = k->discard,
         .polygonMode = !N.nonsolid ? VK_POLYGON_MODE_FILL : k->poly == 1 ? VK_POLYGON_MODE_LINE : k->poly == 2 ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_FILL,
         .cullMode = k->cull, .frontFace = (VkFrontFace)k->front, .depthBiasEnable = VK_TRUE, .lineWidth = 1 };
-    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1), .alphaToCoverageEnable = k->a2c };
+    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1),
+        .alphaToCoverageEnable = k->a2c && fs && !k->discard && fs->out_cls[0] != 255 };   // (alpha to coverage needs an output at location 0 to take the alpha from, VUID 08891)
     VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = k->dt, .depthWriteEnable = k->dw, .depthCompareOp = (VkCompareOp)k->dcmp, .stencilTestEnable = k->st,
         .front = { (VkStencilOp)k->sop[0][0], (VkStencilOp)k->sop[0][1], (VkStencilOp)k->sop[0][2], (VkCompareOp)k->sop[0][3], 0, 0, 0 },
         .back = { (VkStencilOp)k->sop[1][0], (VkStencilOp)k->sop[1][1], (VkStencilOp)k->sop[1][2], (VkCompareOp)k->sop[1][3], 0, 0, 0 } };
