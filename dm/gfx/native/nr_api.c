@@ -166,3 +166,14 @@ void nr_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNco
     for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (const uint8_t *)m + ((size_t)z * hb + y) * wb, wb);
     nrv.vkDestroyBuffer(N.dev, b, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
 }
+
+// ---------- Driver rules the game layer asks for (vk_quirks.h): only Q_NVN_ASYNC, the replay on a thread of its own ("Faster rendering", hle_nvn.c rq_on). Its
+// Auto: on for Adreno, Arm's own Mali driver, PowerVR and Xclipse, as the older engine's table says (on the S25+ the translation, 20 ms a Sword / Shield frame, left the
+// game's thread: game thread 9.5 ms). A game whose profile says nvn_async_never stays off (rq_on). Every other rule: -1, undecided, as the older engine answers before its device
+#include "vk_quirks.h"
+int nr_quirk_default(int q) {
+    if (q != Q_NVN_ASYNC) return -1;
+    nr_init(); if (!N.dev) return -1;
+    const char *nm = N.props.deviceName; uint32_t v = N.props.vendorID;
+    return strstr(nm, "Adreno") != NULL || (v == VEN_ARM && !strstr(nm, "Panfrost") && !strstr(nm, "PanVK")) || v == VEN_IMG || v == VEN_SAMSUNG;
+}
