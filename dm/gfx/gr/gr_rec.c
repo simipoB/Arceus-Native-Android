@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <unistd.h>
 
 // ---------- Lists ----------
 enum { CHUNK = 64 << 10 };
@@ -119,7 +120,11 @@ void grl_call(void *o, const void *other) {
 }
 // main+0x18a2c20: queue ExecuteCommand (queue, command buffer object, fence): the frame's list runs; the fence follows the submission (gr_exec)
 void grl_execute(void *queue, const void *o, uint8_t *fence) {
-    const gr_list *l = gr_list_of(o); if (l) gr_exec_submit(l);
+    const gr_list *l = gr_list_of(o);
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOG") != NULL; static _Atomic int n;   // (DM_GR_LOG: every submission's thread, list and fence, the first 400)
+      if (lg && atomic_fetch_add(&n, 1) < 400) LOG("[gr] submit tid %d queue %p object %p list %p (%u commands, %u draws, recording %d) fence %p", (int)gettid(), queue, o, (const void *)l,
+          l ? l->ncmd : 0, l ? l->ndraw : 0, l ? l->recording : -1, (void *)fence); }
+    if (l) gr_exec_submit(l);
     // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
     //   queue fence takes the last submission's fence, which is gr's (a sync object, not a draw)
     if (fence) { *(void **)(fence + 8) = fence + 0x10; GR_NVN(0x2614a70, void (*)(void *, void *, int, int))(*(void **)((uint8_t *)queue + 8), fence + 0x10, 0, 1); }
