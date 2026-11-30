@@ -147,6 +147,7 @@ static void init_once(void) {
     if (N.custom_border) CHAIN(fcb);
     if (N.divisor) CHAIN(fvd);
     nrv.vkGetPhysicalDeviceFeatures2(N.pd, &f2);
+    N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
     N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;

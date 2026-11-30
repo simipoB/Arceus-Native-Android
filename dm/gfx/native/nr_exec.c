@@ -27,7 +27,7 @@ static void state_reset(void) {
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.dr[1] = 1;
 }
 
-static uint64_t g_draws, g_skips;
+static uint64_t g_draws, g_skips, g_nsnap, g_nmdi;
 // ---------- Render pass: the render targets the game set, begun at the first draw or clear ----------
 static struct {
     const p_set_rt *rt; p_set_rt rtc; tex_t ct[8], dt; int open;   // rtc / ct / dt: copies (the record's memory may be reused once its submission is in)
@@ -106,7 +106,7 @@ static void outside(void) { pass_end(); }   // (work that may not run inside a p
 
 uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
 uint64_t nr_sub_splits(void);
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped); }
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -239,7 +239,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                     else if (r->kind == SPV_RES_UBO || !h->rw) {   // misaligned: a snapshot of the memory now (what the GPU wrote earlier in this submission is not in it)
                         VkDeviceSize m = r->kind == SPV_RES_UBO ? want : (size && size < want ? size : want); if (m > (1u << 20)) m = 1u << 20;
                         uint8_t *dd = nr_arena(m, al, &b, &o); if (dd) { memcpy(dd, (const void *)(uintptr_t)addr, m); n = m; } else { b = N.zero_buf; o = 0; n = 65536; }
-                        NRED_ONCE(61, "a buffer at a misaligned offset (%llu, the device wants %llu): bound as a snapshot", (unsigned long long)po, (unsigned long long)al);
+                        NRED_ONCE(61, "a buffer at a misaligned offset (%llu, the device wants %llu): bound as a snapshot", (unsigned long long)po, (unsigned long long)al); g_nsnap++;
                     } else NRED_ONCE(62, "a writable storage buffer at a misaligned offset: bound to zeros");
                 } else if (addr) NRED_ONCE(63, "stage %d %s slot %d at %#llx is in no memory pool", st, r->kind == SPV_RES_UBO ? "uniform" : "storage", h->reg, (unsigned long long)addr);
                 (void)size;
@@ -360,7 +360,13 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return; }   // (diagnosis: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
-    if (mdi) { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); if ((uint32_t)mdi_i >= n) return; }
+    // an indirect-count multi-draw (hle_nvn.c: one record a draw, pad = max | stride << 16): where the GPU can read the count (vkCmdDraw*IndirectCount) the group's first
+    // record makes all its draws in order with the count the GPU wrote, and the others are left out; else the count is read now (as written so far: DM_NR_MDI_CPU=1 forces that)
+    int mgroup = 0; uint32_t mmax = 0, mstride = 0;
+    if (mdi) { g_nmdi++; uint32_t pd = dw ? (uint32_t)dw->pad : (uint32_t)di->pad; mmax = pd & 0xffffu; mstride = pd >> 16;
+        static int cpu = -1; if (cpu < 0) cpu = getenv("DM_NR_MDI_CPU") != NULL;
+        if (!cpu && N.mdic && nrv.vkCmdDrawIndirectCount && nrv.vkCmdDrawIndexedIndirectCount && mmax && mstride >= (dw ? 16u : 20u) && !(mstride & 3) && !(mdi & 3)) { if (mdi_i) return; mgroup = 1; }
+        else { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); if ((uint32_t)mdi_i >= n) return; } }
     if (S.rast_discard) { if (S.tf_on) tf_draw(dw, di); return; }   // (rasterizer discard without capturing changes nothing)
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0]) { g_skips++; NRED_ONCE(73, "a draw without a vertex shader"); return; }
@@ -425,7 +431,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     if (dw) {
-        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL)) return; if (quads) { NRED_ONCE(75, "an indirect quad draw: not drawn"); return; } nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
+        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL)) return; if (quads) { NRED_ONCE(75, "an indirect quad draw: not drawn"); return; } if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
         else if (quads) {   // quads as triangles: an index list made here
             uint32_t nq = (uint32_t)dw->count / 4; if (!nq) return;
             VkBuffer ib; VkDeviceSize io; uint32_t *ix = nr_arena((VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) return;
@@ -448,7 +454,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
             it = VK_INDEX_TYPE_UINT32; count = n;
         }
         nrv.vkCmdBindIndexBuffer(cb, ib, io, it);
-        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return; nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
+        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
     g_draws++; g_nr_draws_total++;
