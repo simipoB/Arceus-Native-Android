@@ -283,6 +283,10 @@ static VkPipeline pso_make(const nr_pkey *k) {
         .depthAttachmentFormat = nr_fmt_depth(dsf) ? dsf : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = nr_fmt_stencil(dsf) ? dsf : VK_FORMAT_UNDEFINED };
     VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = nst, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
         .pTessellationState = pr->sh[3] ? &ts : NULL, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &bs, .pDynamicState = &dy, .layout = pr->pl };
+    if (nr_rp_on()) {   // render passes in place of dynamic rendering (nr_rp.c): made against the compatible pass of the same shape
+        uint32_t kc[8] = { 0 }; for (uint32_t i = 0; i < ncb; i++) kc[i] = (uint32_t)cf[i];
+        gi.pNext = NULL; gi.subpass = 0; gi.renderPass = nr_rp_compat(kc, ncb, (uint32_t)dsf, (uint32_t)ms.rasterizationSamples);
+        if (!gi.renderPass) return VK_NULL_HANDLE; }
     if (!g_pcache) { VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }; nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache); }
     VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, g_pcache, 1, &gi, NULL, &p);
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }

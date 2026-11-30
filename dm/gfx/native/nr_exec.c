@@ -37,6 +37,8 @@ static struct {
     int pidx; nr_img *sx[9], *dx; uint8_t skip[9];   // the pass's place in the frame, the image in each slot, whose stores are left out
     uint64_t draws0;   // (g_draws when the pass began: DM_NR_PASSGPU's draw count)
     uint8_t pc_on[8]; float pc_rgba[8][4]; VkImageAspectFlags pds_asp; float pd; uint32_t ps;
+    int rp;   // (begun as a render pass, nr_rp.c)
+    uint32_t aw[9], ah[9], al[9];   // (each slot's view size and layers: nr_rp.c's framebuffers)
 } P;
 static VkCommandBuffer CB(void) { return g_nr_sub->cb; }
 static int pass_begin(void);
@@ -48,7 +50,7 @@ static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need; }
 static int g_pidx; static uint64_t g_st_skipped, g_st_late;
 static void pass_end(void) {
     if (!P.open) { if (!pend_any()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: a pass of their own)
-    nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0)); nr_barrier_all(CB()); P.open = 0;
+    if (P.rp) nr_rp_end(CB()); else nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0)); nr_barrier_all(CB()); P.open = 0;
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
         x->wr_p = P.pidx + 1; x->wr_s = (uint8_t)s; x->wr_skipped = P.skip[s];
         if (P.pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[P.pidx][s]; uint32_t f = s == 8 ? P.dfmt : P.cfmt[s];
@@ -114,6 +116,8 @@ static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img *
     uint32_t lvl = has_v && v->set_levels ? v->base_level : 0, lay = has_v && v->set_layers ? v->min_layer : 0, nl = has_v && v->set_layers && v->nlayers ? v->nlayers : 1;
     if (x->is3d) { lay = 0; nl = 1; }   // (a 3D target: its first slice; layered 3D rendering is not done yet)
     VkFormat f = nr_vkfmt(has_v && v->set_format ? v->format : t->d.format, NULL); if (!f || (x->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) f = x->fmt;
+    { static int ri = -1; if (ri < 0) ri = getenv("DM_NR_TEST_REINTERP") != NULL;   // (a test, off: colour targets drawn through their sRGB / linear twin view, so reinterpreting views reach the passes; the picture changes)
+      if (ri && x->aspect == VK_IMAGE_ASPECT_COLOR_BIT && x->twin != x->fmt && f == x->fmt) f = x->twin; }
     *w = x->w >> lvl; *h = x->h >> lvl; if (!*w) *w = 1; if (!*h) *h = 1; *layers = nl; *fmt = (uint32_t)f;
     return nr_view_get(x, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
 }
@@ -129,6 +133,7 @@ static int pass_begin(void) {
         if (!rt->color[i]) continue;
         nr_img *x; uint32_t w, h, l, f; VkImageView v = att_view(rt->color[i], &rt->cview[i], rt->has_cview[i], &x, &w, &h, &l, &f);
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        P.aw[i] = w; P.ah[i] = h; P.al[i] = l;
         // the pass's count ends at its last real target, as the pipelines' does (nr_shader.c pso_make: the last format set): the two must be equal without
         // dynamicRenderingUnusedAttachments, and Adreno draws nothing for a pipeline whose count differs (empty slots up to the game's 8 made it 8 against 5 or 6)
         P.ncolor = i + 1; ca[i].imageView = v; P.cv[i] = v; P.cfmt[i] = f; P.samples = x->samples;
@@ -140,7 +145,7 @@ static int pass_begin(void) {
     }
     VkImageView dv = VK_NULL_HANDLE;
     if (rt && rt->depth) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
-        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.dx = x; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
+        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dx = x; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
     P.dv = dv;
     if (P.w == 0xffffffffu) {   // nothing attached: the viewport's size (draws still write buffers and images)
@@ -157,7 +162,10 @@ static int pass_begin(void) {
     VkRenderingInfo ri ={ .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { P.w, P.h } }, .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca,
                            .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     nr_pass_ts_begin(CB(), P.w, P.h, P.cfmt[0], P.dfmt); P.draws0 = g_draws;
-    nrv.vkCmdBeginRendering(CB(), &ri);
+    P.rp = nr_rp_on();
+    if (P.rp) { nr_img *ax[9]; memcpy(ax, P.sx, sizeof ax); ax[8] = P.dx;   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
+        if (!nr_rp_begin(CB(), &ri, P.cfmt, P.dfmt, P.samples, ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(140, "a render pass could not begin: its draws left out"); nr_pass_ts_end(CB(), 0); return 0; } }
+    else nrv.vkCmdBeginRendering(CB(), &ri);
     if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
     P.open = 1;
     return 1;
@@ -333,7 +341,10 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
     pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1 };
-    nrv.vkCmdBeginRendering(cb, &ri);
+    nr_img *nx[9] = { 0 }; uint32_t nz[9] = { 0 }; uint32_t ncf[8] = { 0 };
+    int tfrp = nr_rp_on();   // (nr_rp.c: no attachments)
+    if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, k.samples ? k.samples : 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(141, "a capture's render pass could not begin: left out"); return; }
+    if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = nr_desc_alloc(pr->dsl);
     if (set) {
@@ -353,7 +364,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
         if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     nrv.vkCmdDraw(cb, (uint32_t)dw->count, 1, (uint32_t)dw->first, (uint32_t)dw->base_instance);
-    nrv.vkCmdEndRendering(cb); nr_barrier_all(cb);
+    if (tfrp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb); nr_barrier_all(cb);
     for (int b = 0; b < 4; b++) if (tb[b]) S.tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b];
 }
 static void draw(const p_draw *dw, const p_draw_idx *di) {

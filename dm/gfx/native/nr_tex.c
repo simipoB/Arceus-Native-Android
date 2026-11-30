@@ -102,6 +102,7 @@ static nr_img *img_make(const tex_t *t) {
     x->usage = use;
     if (x->cube_ok) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (x->is3d) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    x->cflags = ci.flags;
     VkResult r = nrv.vkCreateImage(N.dev, &ci, NULL, &x->img);
     if (r) { NLOG("[RED] image %ux%ux%u (%u layers, %u levels, format %d) not made (%d)", x->w, x->h, x->depth, x->layers, x->levels, x->fmt, r); free(x); return NULL; }
     VkMemoryRequirements mr; nrv.vkGetImageMemoryRequirements(N.dev, x->img, &mr);
@@ -190,6 +191,20 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
 }
 
 // ---------- Views ----------
+// the usages a view in format fmt has (nr_view_get makes it so; nr_rp.c's imageless framebuffers must state the same): the image's, or for a reinterpreting
+// view only what its own format supports (0 there: the image's)
+static VkImageUsageFlags view_usage_own(const nr_img *x, VkFormat fmt) {
+    VkFormatFeatureFlags ff = fmt_feat(fmt); VkImageUsageFlags u = 0;
+    if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) u |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && x->samples == 1) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+    return u & x->usage;   // (never more than the image has: VUID-VkImageViewCreateInfo-pNext-02662)
+}
+VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt) {
+    if (x->fixed && fmt != x->fmt && fmt != x->twin) fmt = x->fmt;   // (as nr_view_get: such a view is made in the image's own format)
+    VkImageUsageFlags u = fmt != x->fmt ? view_usage_own(x, fmt) : 0;
+    return u ? u : x->usage;
+}
 VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect) {
     if (!x || !x->img) return VK_NULL_HANDLE;
     if (lvl >= x->levels) lvl = x->levels - 1; if (!nlvl || lvl + nlvl > x->levels) nlvl = x->levels - lvl;
@@ -212,13 +227,7 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
         .subresourceRange = { aspect, lvl, nlvl, lay, nlay } };
     if (swz) { ci.components.r = SW[swz[0] < 6 ? swz[0] : 2]; ci.components.g = SW[swz[1] < 6 ? swz[1] : 3]; ci.components.b = SW[swz[2] < 6 ? swz[2] : 4]; ci.components.a = SW[swz[3] < 6 ? swz[3] : 5]; }
     VkImageViewUsageCreateInfo vu = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
-    if (fmt != x->fmt) {   // a reinterpreting view gets only the usages its own format supports
-        VkFormatFeatureFlags ff = fmt_feat(fmt); vu.usage = 0;
-        if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) vu.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) vu.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && x->samples == 1) vu.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        if (vu.usage) ci.pNext = &vu;
-    }
+    if (fmt != x->fmt && (vu.usage = view_usage_own(x, fmt))) ci.pNext = &vu;   // a reinterpreting view gets only the usages its own format supports
     VkImageView v = VK_NULL_HANDLE; VkResult r = nrv.vkCreateImageView(N.dev, &ci, NULL, &v);
     if (r) { NRED_ONCE(23, "image view (type %d, format %d on an image of format %d) not made (%d)", vt, fmt, x->fmt, r); v = VK_NULL_HANDLE; }
     x->views = realloc(x->views, (x->nviews + 1) * sizeof *x->views); memcpy(x->views[x->nviews].key, key, sizeof key); x->views[x->nviews].v = v; x->nviews++;
@@ -297,6 +306,7 @@ static nr_img *dummy_make(int kind, VkFormat f) {
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = x->cube_ok ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, .imageType = x->is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
         .format = f, .extent = { 1, 1, 1 }, .mipLevels = 1, .arrayLayers = x->layers, .samples = (VkSampleCountFlagBits)x->samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (x->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? (x->samples > 1 ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT) : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) };
+    x->cflags = ci.flags;
     if (nrv.vkCreateImage(N.dev, &ci, NULL, &x->img)) { free(x); return NULL; }
     VkMemoryRequirements mr; nrv.vkGetImageMemoryRequirements(N.dev, x->img, &mr);
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = nr_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
