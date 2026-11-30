@@ -1088,7 +1088,9 @@ static int gr_hooks(module_t *m, int64_t p0, int64_t p1) {
     if (!gi && !strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) gi = 3;   // (Legends: Arceus 1.1.1: its own table entries, no shift)
     if (!gi) { LOG("[RED] %s: DM_GR: the game renderer is for Sword and Shield 1.3.2 and Legends: Arceus 1.1.1 only", m->name); return 0; }
     int n = 0; const gr_hook_t *t = gr_hook_table(&n, gi);
-    if (!n) { LOG("[RED] %s: DM_GR=%s: no table entries for this game at this stage", m->name, e); return 0; }
+    if (!n) {
+        if (t && gi == 3 && atoi(e) == 2 && gr_set_main) { gr_set_main(m->base, gi); LOG("%s: DM_GR=2: Legends: Arceus 1.1.1: its command buffers record into the game renderer's lists (no function hooked at this stage)", m->name); return 0; }
+        LOG("[RED] %s: DM_GR=%s: no table entries for this game at this stage", m->name, e); return 0; }
     for (int i = 0; i < n; i++) {
         uint64_t off = t[i].off + (gi == 2 ? (uint64_t)t[i].sword_d : 0);
         if (off + 32 > m->text_end || overlaps_rewrite(m, off, 16, p0, p1) || gr_words_check(m->base + off) != t[i].check) {

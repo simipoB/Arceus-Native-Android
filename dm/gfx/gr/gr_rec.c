@@ -101,8 +101,10 @@ static void reg_set(const void *cb, gr_list *l) {   // l NULL: remove
     }
     pthread_mutex_unlock(&g_reg_mu);
 }
+static int nvn_mode(void); static gr_list *cb_list(const void *cb, int make);
 uint8_t *gr_nvn_alloc(void *cb, uint32_t size);
 uint8_t *gr_nvn_alloc(void *cb, uint32_t size) {
+    if (nvn_mode()) { gr_list *l = cb_list(cb, 0); return l && l->recording ? put(l, GRC_NVN, sizeof(grc_hdr) + size) : NULL; }   // (Legends: Arceus: every command buffer, below)
     if (!atomic_load_explicit(&g_nreg, memory_order_relaxed)) return NULL;
     pthread_mutex_lock(&g_reg_mu);
     uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
@@ -313,4 +315,69 @@ void grl_image_to_buffer(void *o, const void *dst_buf, const void *src_tex, cons
 // +0x189d9c0: blit (cb, dst texture, dst region, src texture, src region, flags: bit0 linear filter)
 void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, const int32_t *sreg, uint32_t flags) {
     grc_copy *c = copy_rec(o, GRC_BLIT, dst, src); if (!c) return; memcpy(c->r0, dreg, 36); memcpy(c->r1, sreg, 36); c->flags = flags & 1;
+}
+
+// ---------- Legends: Arceus (DM_GR=2, game 3): Game Freak's renderer records NVN command buffers itself (main+0x2aac564 a draw object's, +0x2abda10 a pass's),
+//   with no nn::gfx object around them. Each NVN command buffer records into a gr list of its own instead (hle_nvn.c BeginRecording / EndRecording /
+//   CallCommands / QueueSubmitCommands ask here): its records go in as GRC_NVN (gr_nvn_alloc), a call of another list becomes GRC_CALL, and EndRecording's handle
+//   is the list. Game Freak re-records a draw object's buffer only when it changed (its ring slots' dirty bytes), so a called list keeps its serial across frames
+//   and gr can keep its secondary. Its functions then move from NVN records to gr's own commands one by one (gr_api_arc.c), as Sword / Shield's did.
+static int nvn_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); v = e && atoi(e) == 2 && g_gr_game == 3; if (v) LOG("[gr] Legends: Arceus: its NVN command buffers record into gr lists"); } return v; }
+enum { CBN = 1 << 15 };
+static pthread_mutex_t g_cbmu = PTHREAD_MUTEX_INITIALIZER;
+static const void *g_cbk[CBN]; static gr_list *g_cbl[CBN];
+static gr_list *cb_list(const void *cb, int make) {   // the gr list an NVN command buffer records into (kept for its next recordings: its chunks are reused)
+    uint32_t s = (uint32_t)(((uintptr_t)cb >> 4) * 0x9e3779b97f4a7c15ull >> 49) & (CBN - 1); gr_list *l = NULL;
+    pthread_mutex_lock(&g_cbmu);
+    for (uint32_t k = 0; k < CBN; k++, s = (s + 1) & (CBN - 1)) {
+        if (g_cbk[s] == cb) { l = g_cbl[s]; break; }
+        if (!g_cbk[s]) { if (make) { l = calloc(1, sizeof *l); if (!l) abort(); l->magic = GR_LIST_MAGIC; l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; g_cbk[s] = cb; g_cbl[s] = l; } break; }
+    }
+    pthread_mutex_unlock(&g_cbmu);
+    if (make && !l) { static int once; if (!once++) LOG("[RED] DM_GR=2: more than %d NVN command buffers: the rest record as NVN", CBN); }
+    return l;
+}
+int gr_nvn_begin(void *cb);
+int gr_nvn_begin(void *cb) {
+    if (!nvn_mode()) return 0;
+    gr_list *l = cb_list(cb, 1); if (!l) return 0;
+    l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1; l->cacheable = -1;
+    l->serial = atomic_fetch_add(&g_serial, 1) + 1;
+    return 1;
+}
+uint64_t gr_nvn_end(void *cb);
+uint64_t gr_nvn_end(void *cb) {   // 0: not recording into a gr list
+    if (!nvn_mode()) return 0;
+    gr_list *l = cb_list(cb, 0); if (!l || !l->recording) return 0;
+    grc_hdr *h = (grc_hdr *)l->cur; h->op = GRC_END; h->size = 8;
+    l->recording = 0;
+    return (uint64_t)(uintptr_t)l;
+}
+static const gr_list *as_list(uint64_t h) { const gr_list *g = (const gr_list *)(uintptr_t)h; return g && g->magic == GR_LIST_MAGIC ? g : NULL; }
+int gr_nvn_call(void *cb, uint64_t handle);
+int gr_nvn_call(void *cb, uint64_t handle) {   // 1: recorded as a call of a gr list (else hle_nvn records an NVN call)
+    if (!nvn_mode()) return 0;
+    const gr_list *g = as_list(handle); if (!g) return 0;
+    gr_list *l = cb_list(cb, 0); if (!l || !l->recording) { static int once; if (!once++) LOG("[RED] DM_GR=2: a gr list called from an NVN command buffer that is not recording into gr: left out"); return 1; }
+    PUT(l, GRC_CALL, grc_call)->list = g;
+    return 1;
+}
+// QueueSubmitCommands: the n handles become one submission (a list of calls, from a ring that outlives the replay queue's lag), in order with fences and presents
+int gr_nvn_submit(int n, const uint64_t *h);
+int gr_nvn_submit(int n, const uint64_t *h) {
+    if (!nvn_mode()) return 0;
+    enum { SR = 16 }; static gr_list *ring[SR]; static unsigned ri; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    gr_list *l = ring[ri % SR]; if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->magic = GR_LIST_MAGIC; l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; ring[ri % SR] = l; } ri++;
+    l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1; l->cacheable = -1; l->serial = atomic_fetch_add(&g_serial, 1) + 1;
+    for (int i = 0; i < n; i++) {
+        const gr_list *g = as_list(h[i]);
+        if (g) PUT(l, GRC_CALL, grc_call)->list = g;
+        else if (h[i]) { uint8_t *p = put(l, GRC_NVN, sizeof(grc_hdr) + 16); op_hdr oh = { OP_CALL, 16 }; memcpy(p, &oh, 8); memcpy(p + 8, &h[i], 8); }   // (an NVN list: called as NVN's own)
+    }
+    grc_hdr *e = (grc_hdr *)l->cur; e->op = GRC_END; e->size = 8; l->recording = 0;
+    pthread_mutex_unlock(&mu);
+    extern int nvn_rq_gr(const void *l, const void *nvn, uint64_t serial) __attribute__((weak));
+    if (!(nvn_rq_gr && nvn_rq_gr(l, NULL, l->serial))) gr_exec_submit(l);
+    return 1;
 }

@@ -868,22 +868,27 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
     uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size); return p;
 }
+// The game renderer for Legends: Arceus (DM_GR=2, gr_rec.c): every command buffer records into a gr list; its handle is the list (0 / not handled: not that mode)
+__attribute__((weak)) int gr_nvn_begin(void *cb); __attribute__((weak)) uint64_t gr_nvn_end(void *cb); __attribute__((weak)) int gr_nvn_call(void *cb, uint64_t handle);
+__attribute__((weak)) int gr_nvn_submit(int n, const uint64_t *h);
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
     if (o->recording) LOG("[RED] BeginRecording re-entered");
     o->recording = 1;
+    if (gr_nvn_begin && gr_nvn_begin(o)) { o->begin = NULL; return; }
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_BEGIN, 8); o->begin = p;
 }
 static uint64_t trace_cb_begin(uint64_t c) { return c ? (uint64_t)(uintptr_t)((cmd_t *)(uintptr_t)c)->begin : 0; }
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
+    if (gr_nvn_end) { uint64_t gl = gr_nvn_end(o); if (gl) { o->recording = 0; return (NVNcommandHandle)gl; } }
     uint8_t *p = cmd_alloc(o, 8); put_hdr(p, OP_END, 8);
     o->recording = 0;
     return (NVNcommandHandle)o->begin;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
 NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
-    for (int i = 0; i < n; i++) { uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
+    for (int i = 0; i < n; i++) { if (gr_nvn_call && gr_nvn_call(CB(c), (uint64_t)h[i])) continue; uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
 }
 NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventSignalMode m, NVNeventSignalLocation loc, int flags, uint32_t v) {
     (void)loc; (void)flags;
@@ -1271,6 +1276,7 @@ void sync_fence_now(sync_t *s) {   // this sync is signalled by what has been su
 }
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     NVN_WHERE();
+    if (gr_nvn_submit && gr_nvn_submit(n, (const uint64_t *)h)) { ((queue_t *)q)->submits++; return; }   // (the game renderer: in order with fences and presents through the replay queue)
     if (rq_on()) { uint64_t *c = malloc((size_t)(n ? n : 1) * sizeof *c); if (!c) die("replay queue allocation failed"); memcpy(c, h, (size_t)n * sizeof *c); rq_push((rq_item){ .kind = RQ_SUBMIT, .n = n, .h = c, .q = q }); return; }
     sub_run(q, n, h);
 }
