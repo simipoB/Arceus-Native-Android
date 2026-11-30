@@ -1072,7 +1072,7 @@ static int galar_pool_dump(module_t *m, int64_t p0, int64_t p1) {
 //   two builds); its start becomes LDR X16, #8 / BR X16 / the host function's address (16 bytes; every entry is a whole function of at least that size, entered only at
 //   its start). One entry whose words differ and none is applied: the table is all-or-nothing, as the game renderer needs all of it
 typedef struct { uint64_t off; int64_t sword_d; uint32_t check; void *fn; const char *name; } gr_hook_t;
-__attribute__((weak)) const gr_hook_t *gr_hook_table(int *n);
+__attribute__((weak)) const gr_hook_t *gr_hook_table(int *n, int game);
 __attribute__((weak)) void gr_set_main(uint8_t *base, int game);
 static uint32_t gr_words_check(const uint8_t *p) {
     uint32_t h = 2166136261u;
@@ -1084,8 +1084,11 @@ static uint32_t gr_words_check(const uint8_t *p) {
 }
 static int gr_hooks(module_t *m, int64_t p0, int64_t p1) {
     const char *e = getenv("DM_GR"); if (!e || atoi(e) <= 0 || !gr_hook_table) return 0;
-    int64_t d0; int gi = galar_shift(m, &d0); if (!gi) { LOG("[RED] %s: DM_GR: the game renderer is for Sword and Shield 1.3.2 only", m->name); return 0; }
-    int n = 0; const gr_hook_t *t = gr_hook_table(&n);
+    int64_t d0; int gi = galar_shift(m, &d0);
+    if (!gi && !strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) gi = 3;   // (Legends: Arceus 1.1.1: its own table entries, no shift)
+    if (!gi) { LOG("[RED] %s: DM_GR: the game renderer is for Sword and Shield 1.3.2 and Legends: Arceus 1.1.1 only", m->name); return 0; }
+    int n = 0; const gr_hook_t *t = gr_hook_table(&n, gi);
+    if (!n) { LOG("[RED] %s: DM_GR=%s: no table entries for this game at this stage", m->name, e); return 0; }
     for (int i = 0; i < n; i++) {
         uint64_t off = t[i].off + (gi == 2 ? (uint64_t)t[i].sword_d : 0);
         if (off + 32 > m->text_end || overlaps_rewrite(m, off, 16, p0, p1) || gr_words_check(m->base + off) != t[i].check) {
@@ -1097,7 +1100,7 @@ static int gr_hooks(module_t *m, int64_t p0, int64_t p1) {
         uint32_t w[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)a, (uint32_t)(a >> 32) };   // LDR X16, #8 / BR X16 / .quad fn
         memcpy(m->base + off, w, 16); mod_page_note(m, off, 16);
     }
-    LOG("%s: DM_GR: the game renderer: %d of %s's graphics functions go to the host", m->name, n, gi == 1 ? "Shield 1.3.2" : "Sword 1.3.2");
+    LOG("%s: DM_GR: the game renderer: %d of %s's graphics functions go to the host", m->name, n, gi == 1 ? "Shield 1.3.2" : gi == 2 ? "Sword 1.3.2" : "Legends: Arceus 1.1.1");
     return n;
 }
 static int builtin_patches(module_t *m, uint64_t lim, int64_t p0, int64_t p1, int modded) {

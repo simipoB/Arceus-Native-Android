@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// main's base in this process (set by the loader before it applies the hooks), and the game build: 1 Shield 1.3.2, 2 Sword 1.3.2
+// main's base in this process (set by the loader before it applies the hooks), and the game build: 1 Shield 1.3.2, 2 Sword 1.3.2, 3 Legends: Arceus 1.1.1
 extern uint8_t *g_gr_main;
 extern int g_gr_game;
 void gr_set_main(uint8_t *base, int game);
@@ -16,6 +16,9 @@ void gr_set_main(uint8_t *base, int game);
 //   start), and the slot holds the function (ADRP / LDR X8, [X8, #got] / LDR Xn, [X8]: checked in main+0x189cd70). The GOT entries are data, at the same offsets in
 //   both builds (checked: slots.py). Typed at the call: GR_NVN(0x2614918, void (*)(void *, int))(cb, 3)
 #define GR_NVN(got, type) ((type)(**(void *const *const *)(void *)(g_gr_main + (got))))
+// Legends: Arceus 1.1.1: an NVN function from Game Freak's own table (main+0x42f0000, filled at start by main+0x2a8e180): the entry holds the function
+//   (ADRP / LDR X8, [X8, #slot] / BLR X8: checked in main+0x2a9cd4c and +0x2aaa8b0). GR_GFN(0x42f0c18, void (*)(void *, ...))(cb, ...)
+#define GR_GFN(slot, type) ((type)(*(void *const *)(void *)(g_gr_main + (slot))))
 // A function of the game's nn::gfx block (main+0x189c000.., 0x90 earlier in Sword), called as it is (its small translation helpers)
 #define GR_FN(off, type) ((type)(void *)(g_gr_main + (off) - (g_gr_game == 2 ? 0x90 : 0)))
 
