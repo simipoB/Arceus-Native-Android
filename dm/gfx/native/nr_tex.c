@@ -82,13 +82,24 @@ static nr_img *img_make(const tex_t *t) {
     VkImageUsageFlags use = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) use |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) use |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-                                                if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && x->samples == 1) use |= VK_IMAGE_USAGE_STORAGE_BIT; }
+                                                if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && x->samples == 1 && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) use |= VK_IMAGE_USAGE_STORAGE_BIT; }   // (storage only where the game asked for an image texture: storage usage turns framebuffer compression off)
     else if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) use |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     x->cube_ok = !x->is3d && x->layers >= 6 && x->w == x->h && x->samples == 1;
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = x->is3d ? VK_IMAGE_TYPE_3D : x->h == 1 && (d->target == NVN_TEXTURE_TARGET_1D || d->target == NVN_TEXTURE_TARGET_1D_ARRAY) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
         .format = x->fmt, .extent = { x->w, x->h, x->depth }, .mipLevels = x->levels, .arrayLayers = x->layers, .samples = (VkSampleCountFlagBits)x->samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
-    if (x->aspect == VK_IMAGE_ASPECT_COLOR_BIT) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // Mutable formats with no list turn Adreno's framebuffer compression (UBWC) and Mali's AFBC off: a colour image that can be a render target is mutable within its
+    // format and its sRGB / linear twin only (the reinterpretations NVN makes of render targets), or not at all when it has no twin, as the older engine does (DM_NR_NO_FMT_LIST=1: mutable, unlisted)
+    VkFormat twin = x->fmt == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : x->fmt == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM :
+                    x->fmt == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_B8G8R8A8_SRGB : x->fmt == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : x->fmt;
+    VkFormat fl[2] = { x->fmt, twin }; VkImageFormatListCreateInfo fli = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = fl };
+    static int nolist = -1; if (nolist < 0) nolist = getenv("DM_NR_NO_FMT_LIST") != NULL;
+    x->twin = twin; x->fixed = 0;
+    if (x->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+        if (!nolist && !x->is3d && (use & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) { if (twin != x->fmt) { ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; ci.pNext = &fli; x->fixed = 2; } else x->fixed = 1; }
+        else ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    } else x->fixed = 1;   // (depth / stencil: views keep the format)
+    x->usage = use;
     if (x->cube_ok) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (x->is3d) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     VkResult r = nrv.vkCreateImage(N.dev, &ci, NULL, &x->img);
@@ -190,6 +201,7 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
     if (!x->is3d && vt == VK_IMAGE_VIEW_TYPE_3D) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (x->samples > 1 && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) vt = VK_IMAGE_VIEW_TYPE_2D;
     if (!fmt || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) fmt = x->fmt;
+    if (x->fixed && fmt != x->fmt && fmt != x->twin) { NRED_ONCE(133, "a view in format %d of an image whose formats are fixed to %d / %d: its own format used (DM_NR_NO_FMT_LIST=1 to compare)", fmt, x->fmt, x->twin); fmt = x->fmt; }
     if (!aspect) aspect = x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     aspect &= x->aspect;
     uint32_t key[6] = { (uint32_t)vt | lvl << 8 | nlvl << 16, lay | nlay << 16, (uint32_t)fmt, swz ? (uint32_t)swz[0] | swz[1] << 8 | swz[2] << 16 | (uint32_t)swz[3] << 24 : 0x05040302u, aspect, 0 };
@@ -321,6 +333,7 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     if (!tid || !nr_treg(tid, &t, &v, &hv)) return VK_NULL_HANDLE;
     nr_img *x = nr_img_for(&t); if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, &t);
+    if (storage && !(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { NRED_ONCE(134, "a storage image over a texture made without the image flag (format %d): not bound", x->fmt); return VK_NULL_HANDLE; }
     if (storage) { nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);   // (store bookkeeping, nr_exec.c)
     int fmt_n = hv && v.set_format ? v.format : t.d.format;
     uint8_t fsw[4]; VkFormat f = nr_vkfmt(fmt_n, fsw);
