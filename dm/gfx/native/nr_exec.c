@@ -16,6 +16,7 @@ static struct {
     uint32_t st_vmask[2], st_wmask[2], st_ref[2];
     p_poly_offset po; float vp[16][4]; int has_vp; float dr[2]; int has_sc; p_scissor sc;
     int depth_clamp, rast_discard; float blend_color[4]; int64_t copy_stride, copy_img_stride;
+    p_tf_bind tf[4]; uint64_t tf_off[4]; int tf_on;   // transform feedback: the capture buffers, how far each is written, capturing
 } S;
 static void state_reset(void) {
     memset(&S, 0, sizeof S);
@@ -214,12 +215,64 @@ static VkFormat vfmt_for(int nvn_fmt, int cls) {
 static VkCompareOp cmp_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkCompareOp)(nvn - 1) : VK_COMPARE_OP_ALWAYS; }
 static VkStencilOp sop_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkStencilOp)(nvn - 1) : VK_STENCIL_OP_KEEP; }
 static nr_prog *cur_prog(void) { if (S.prog_dirty) { S.prog = nr_prog_get(S.bst); S.prog_dirty = 0; } return S.prog; }
+
+// ---------- Transform feedback: a draw with rasterizer discard while capturing (Legends: Arceus / Z-A skin their characters so): the vertex shader's capture
+// variant stores its outputs into the bound buffers (spv_tf_variant), in an empty pass of its own; each buffer's write position moves on by what was captured ----------
+static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
+    if (!dw || dw->ind || dw->mdi_cnt || dw->instances > 1 || dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLE_FAN || dw->prim == NVN_DRAW_PRIMITIVE_QUADS) {
+        (void)di; NRED_ONCE(110, "a transform feedback draw that is indexed, indirect, instanced or a fan / quad list: not captured"); return; }
+    if (dw->count <= 0) return;
+    nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0] || !pr->tf) { NRED_ONCE(111, "transform feedback with a vertex shader that has no capture variant: not captured"); return; }
+    nr_shader *vs = pr->sh[0];
+    VkBuffer tb[4] = {0}; VkDeviceSize to[4] = {0}, tr[4] = {0}; uint32_t pc[5] = { (uint32_t)dw->first, 0, 0, 0, 0 };
+    VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment ? N.props.limits.minStorageBufferOffsetAlignment : 256;
+    for (int b = 0; b < 4; b++) { if (!vs->tf_stride[b]) continue;
+        uint64_t n = (uint64_t)dw->count * vs->tf_stride[b], at = S.tf[b].addr + S.tf_off[b]; VkDeviceSize o;
+        if (!S.tf[b].addr || S.tf_off[b] + n > S.tf[b].size || !nr_pool_buf(at, &tb[b], &o, NULL)) { NRED_ONCE(112, "a transform feedback buffer unbound, too small or in no memory pool: not captured"); return; }
+        to[b] = o & ~(al - 1); tr[b] = o - to[b] + n; pc[1 + b] = (uint32_t)((o - to[b]) / 4); }   // (bound at an aligned offset; the shader starts that many words in)
+    nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr; k.tfcap = 1; k.discard = 1; k.topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; k.samples = 1; k.depth_zero = (uint8_t)N.depth_zero;
+    k.cull = VK_CULL_MODE_NONE; k.dcmp = VK_COMPARE_OP_ALWAYS; k.sop[0][3] = k.sop[1][3] = VK_COMPARE_OP_ALWAYS; uint32_t vbm = 0;
+    for (int i = 0; i < vs->nin; i++) {
+        uint32_t loc = vs->in[i].location; if (loc >= 32) continue;
+        k.attr[loc].used = 1;
+        if ((int)loc < S.nattr && loc < 16) { va_st a; memcpy(&a, &S.attr[loc], 4);
+            VkFormat f = a.fmt ? vfmt_for((int)a.fmt, vs->in[i].sclass) : VK_FORMAT_UNDEFINED;
+            if (f && a.stream < 16) { k.attr[loc].fmt = f; k.attr[loc].off = a.offset; k.attr[loc].bind = (uint8_t)a.stream; k.attr[loc].inst = S.stream[a.stream].divisor != 0; k.attr[loc].div = S.stream[a.stream].divisor;
+                                      k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
+        k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
+    }
+    VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
+    pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1 };
+    nrv.vkCmdBeginRendering(cb, &ri);
+    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDescriptorSet set = nr_desc_alloc(pr->dsl);
+    if (set) {
+        stage_writes(vs, 0, set);
+        VkWriteDescriptorSet w[4]; VkDescriptorBufferInfo bi[4]; uint32_t nw = 0;
+        for (int b = 0; b < 4; b++) if (tb[b]) { bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
+            w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nw] }; nw++; }
+        if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
+        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+    }
+    nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+    VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
+    nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
+        VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0;
+        if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
+        nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
+    nrv.vkCmdDraw(cb, (uint32_t)dw->count, 1, (uint32_t)dw->first, (uint32_t)dw->base_instance);
+    nrv.vkCmdEndRendering(cb); nr_barrier_all(cb);
+    for (int b = 0; b < 4; b++) if (tb[b]) S.tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b];
+}
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return; }   // (diagnosis: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     if (mdi) { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); if ((uint32_t)mdi_i >= n) return; }
-    if (S.rast_discard) { NRED_ONCE(72, "a draw with rasterizer discard (transform feedback): not drawn yet"); return; }
+    if (S.rast_discard) { if (S.tf_on) tf_draw(dw, di); return; }   // (rasterizer discard without capturing changes nothing)
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0]) { g_skips++; NRED_ONCE(73, "a draw without a vertex shader"); return; }
     int prim = dw ? dw->prim : di->prim;
@@ -468,7 +521,9 @@ static void op(uint32_t o, const void *a) {
     case OP_CLEAR_TEX: clear_tex((const p_clear_tex *)a); break;
     case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: break;
     case OP_RENDER_COND: NRED_ONCE(99, "conditional rendering: everything drawn"); break;
-    case OP_TF_BIND: case OP_TF_STATE: NRED_ONCE(100, "transform feedback: not done yet"); break;
+    case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) S.tf[b->index] = *b; break; }
+    case OP_TF_STATE: { const p_tf_state *b = a;   // begin writes from each buffer's start; pause / resume keep the positions (the game's control buffer is not used)
+        if (b->what == 0) { S.tf_on = 1; memset(S.tf_off, 0, sizeof S.tf_off); } else S.tf_on = b->what == 3; break; }
     default: NRED_ONCE(101, "command record %u not handled", o); break;
     }
 }

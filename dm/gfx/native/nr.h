@@ -43,7 +43,7 @@
     X(vkCreateCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCreateFence) X(vkResetFences) X(vkWaitForFences) X(vkGetFenceStatus) \
-    X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindVertexBuffers) \
+    X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdPushConstants) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindVertexBuffers) \
     X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdResolveImage) \
     X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
@@ -165,9 +165,12 @@ typedef struct nr_shader {
     uint32_t shift;                            // this stage's bindings start here in the program's one descriptor set
     uint8_t out_cls[8];
     uint8_t color_mask, color_known;           // fragment shaders: the colour outputs they write (reflection "colors")
+    int tf[4][2]; uint16_t tf_stride[4];        // vertex shaders: transform feedback captures (reflection "tf"): per buffer { output location, components }, bytes a vertex
+    VkShaderModule tfmod;                       // their capture variant (spv_tf_variant): the outputs stored into storage buffers NR_TF_BIND + b
 } nr_shader;
+enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute;
+    nr_shader *sh[6]; int compute, tf;   // tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;
@@ -178,6 +181,7 @@ typedef struct {
     nr_prog *prog;
     uint32_t cfmt[8], dfmt; uint8_t samples, topo, poly, cull, front, clamp, discard, depth_zero, a2c, logic_en, logic_op, blend_en, dt, dw, dcmp, st;
     uint8_t sop[2][4];   // fail, pass, depth fail, compare: Vulkan values
+    uint8_t tfcap, pad_[3];   // a transform feedback capture: the vertex stage's capture variant alone, rasterizer discard, no attachments
     uint32_t chmask; uint64_t blend[8];
     struct { uint8_t used, bind, inst, pad; uint32_t off, fmt, div; } attr[32];
     uint32_t stride[16];
