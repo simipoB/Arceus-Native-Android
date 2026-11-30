@@ -123,6 +123,33 @@ static void copy_buffer_image(const grc_copy *c, int to_buffer) {
     p_copy_stride rs = { row, 0 }, is = { img, 1 };
     gr_vk_copy_b2t(&o, &rs, &is, to_buffer);
 }
+// A TextureCopyRegion ([0..5] x y z w h d, [6] level, [7] [8] first layer and count) as NVN's region for a texture of this target (layers go in z / depth for
+//   2D-array and multisample-array targets, in y / height for 1D arrays), and its level as a view
+static NVNcopyRegion tex_region(const int32_t *r, int tg, view_t *v) {
+    NVNcopyRegion rg = { r[0], r[1], r[2], r[3], r[4], r[5] };
+    if (tg == 6 || tg == 4) { rg.zoffset = r[7]; rg.depth = r[8] < 2 ? 1 : r[8]; }
+    else if (tg == 3) { rg.yoffset = r[7]; rg.height = r[8] < 2 ? 1 : r[8]; }
+    memset(v, 0, sizeof *v); v->set_levels = 1; v->base_level = (uint8_t)r[6]; v->nlevels = 1;
+    return rg;
+}
+// +0x189d470 copy image: (dst texture, dst subresource {u16 level; u32 layer at +4}, dst x y z, src texture, src region). The destination's extent is the source's
+static void copy_image(const grc_copy *c) {
+    const tex_t *dt = *(const tex_t *const *)((const uint8_t *)c->dst + 8), *st = *(const tex_t *const *)((const uint8_t *)c->src + 8); if (!dt || !st) return;
+    p_copy_t2t o; memset(&o, 0, sizeof o); o.src = st; o.dst = dt;
+    o.sr = tex_region(c->r1, st->d.target, &o.sv); o.has_sv = 1;
+    const uint8_t *sub = (const uint8_t *)c->r0; uint16_t lvl; int32_t layer; memcpy(&lvl, sub, 2); memcpy(&layer, sub + 4, 4);
+    int tg = dt->d.target;
+    o.dr = (NVNcopyRegion){ c->x, tg == 3 ? layer : c->y, (tg | 2) == 6 ? layer : c->z, o.sr.width, o.sr.height, o.sr.depth };
+    o.dv.set_levels = 1; o.dv.base_level = (uint8_t)lvl; o.dv.nlevels = 1; o.has_dv = 1;
+    gr_vk_copy_t2t(&o);
+}
+// +0x189d9c0 blit: both regions whole, a linear filter when flags bit0 (NVN's copy flag 1)
+static void blit(const grc_copy *c) {
+    const tex_t *dt = *(const tex_t *const *)((const uint8_t *)c->dst + 8), *st = *(const tex_t *const *)((const uint8_t *)c->src + 8); if (!dt || !st) return;
+    p_copy_t2t o; memset(&o, 0, sizeof o); o.src = st; o.dst = dt;
+    o.dr = tex_region(c->r0, dt->d.target, &o.dv); o.sr = tex_region(c->r1, st->d.target, &o.sv); o.has_dv = o.has_sv = 1; o.flags = (int32_t)(c->flags & 1);
+    gr_vk_copy_t2t(&o);
+}
 // +0x189ded0 resolve: a multisample colour view into a texture, whole (the NVN backend's Downsample: the copy carries DM_COPY_RESOLVE)
 static void resolve(const grc_copy *c) {
     const uint8_t *dst = c->dst, *sv = c->src;
@@ -235,9 +262,8 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
         case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: if (!state_only && !into) { outside(); copy_buffer_image(a, h->op == GRC_IMAGE_TO_BUFFER); } break;
         case GRC_RESOLVE: if (!state_only && !into) { outside(); resolve(a); } break;
-        case GRC_COPY_IMAGE: case GRC_BLIT:
-            if (!state_only && !into) { outside(); static int red[GRC_COUNT_]; if (!red[h->op]++) LOG("[RED] DM_GR=2: command %d (image copy / blit) is not done yet: left out", h->op); }
-            break;
+        case GRC_COPY_IMAGE: if (!state_only && !into) { outside(); copy_image(a); } break;
+        case GRC_BLIT: if (!state_only && !into) { outside(); blit(a); } break;
         default: break;
         }
         p += h->size;
