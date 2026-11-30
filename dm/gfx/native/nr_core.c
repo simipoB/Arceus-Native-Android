@@ -1,6 +1,7 @@
 // Native renderer: the Vulkan device, the game's memory pools as buffers, submissions and their scratch memory (see nr.h)
 #define _GNU_SOURCE 1
 #include "nr.h"
+#include "../tex/nvn_fmt_vk.h"
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -157,6 +158,11 @@ static void init_once(void) {
          N.props.deviceName, VK_VERSION_MAJOR(N.props.apiVersion), VK_VERSION_MINOR(N.props.apiVersion), VK_VERSION_PATCH(N.props.apiVersion), N.props.driverVersion,
          N.host_import ? "imported where the game put them" : "[RED] not importable (no VK_EXT_external_memory_host): not drawn yet",
          N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : "[RED] not supported yet");
+    {   // the format table (dm/gfx/tex/nvn_fmt_vk.c) told what this device has: 24-bit depth where it renders to it, BC textures
+        VkFormatProperties a, b; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_X8_D24_UNORM_PACK32, &a); nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_D24_UNORM_S8_UINT, &b);
+        nvn_fmt_vk_depth24(!!(a.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT), !!(b.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
+        nvn_fmt_vk_bc(N.has_bc);
+    }
     void *m;
     N.zero_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
     N.support_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);

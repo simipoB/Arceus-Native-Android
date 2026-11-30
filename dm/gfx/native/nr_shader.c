@@ -94,6 +94,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     for (char *ln = strtok_r(meta, "\n", &sv); ln; ln = strtok_r(NULL, "\n", &sv)) {
         if (!strncmp(ln, "b ", 2) && nb < 96) { if (sscanf(ln + 2, "%47s %15s %d %d %d %d %d", b[nb].name, b[nb].kind, &b[nb].reg, &b[nb].off, &b[nb].bank, &b[nb].rw, &b[nb].n) == 7) nb++; }
         else if (!strncmp(ln, "c1 ", 3)) { const char *h = ln + 3; size_t l = strlen(h) / 2; c1 = malloc(l ? l : 1); for (size_t i = 0; i < l; i++) { unsigned v; sscanf(h + 2 * i, "%2x", &v); c1[i] = (uint8_t)v; } c1n = (uint32_t)l; }
+        else if (!strncmp(ln, "colors ", 7)) { int m, k; if (sscanf(ln + 7, "%d %d", &m, &k) == 2) { s->color_mask = (uint8_t)m; s->color_known = (uint8_t)k; } }
         else if (!strncmp(ln, "unfill ", 7)) NLOG("[RED] shader %s reads driver data the renderer cannot fill", hex);
     }
     for (int i = 0; i < s->nres; i++) {
@@ -195,15 +196,23 @@ static VkBlendFactor bfac_dev(int f) {   // without dual-source blending the sec
 }
 static VkBlendOp bop(int e) { switch (e) { case 2: return VK_BLEND_OP_SUBTRACT; case 3: return VK_BLEND_OP_REVERSE_SUBTRACT; case 4: return VK_BLEND_OP_MIN; case 5: return VK_BLEND_OP_MAX; } return VK_BLEND_OP_ADD; }
 
-// the fragment module for a vertex stage: inputs it never writes become (0, 0, 0, 1) (a variant per shader and mask, kept on the shader)
-typedef struct fvar { nr_shader *fs; uint64_t drop; VkShaderModule m; struct fvar *next; } fvar;
+// the fragment module a pipeline gets: inputs the vertex stage never writes become (0, 0, 0, 1) (the Switch reads that; Vulkan refuses the pipeline), and float
+// outputs into integer colour targets hand over their bits as integers (the translated shaders write an integer target's bits through a float output: the outline
+// IDs and packed normals). A variant per shader, dropped inputs and integer targets, kept
+typedef struct fvar { nr_shader *fs; uint64_t drop; uint32_t um, sm; VkShaderModule m; struct fvar *next; } fvar;
 static fvar *g_fvars;
-static VkShaderModule frag_module(nr_shader *fs, uint64_t written) {
-    uint64_t drop = fs->in_mask & ~written; if (!drop || !fs->code) return fs->mod;
-    for (fvar *v = g_fvars; v; v = v->next) if (v->fs == fs && v->drop == drop) return v->m;
-    size_t nw; uint32_t *c2 = spv_drop_inputs(fs->code, fs->nw, drop, &nw); VkShaderModule m = fs->mod;
-    if (c2) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = c2 }; if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = fs->mod; free(c2); }
-    fvar *v = calloc(1, sizeof *v); v->fs = fs; v->drop = drop; v->m = m; v->next = g_fvars; g_fvars = v;
+static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {
+    uint64_t drop = fs->in_mask & ~written; uint32_t um = 0, sm = 0;
+    for (int i = 0; i < 8; i++) { int c = cfmt[i] ? nr_fmt_is_int((VkFormat)cfmt[i]) : 0; if (c && fs->out_cls[i] == 0) { if (c == 1) um |= 1u << i; else sm |= 1u << i; } }
+    if ((!drop && !um && !sm) || !fs->code) return fs->mod;
+    for (fvar *v = g_fvars; v; v = v->next) if (v->fs == fs && v->drop == drop && v->um == um && v->sm == sm) return v->m;
+    uint32_t *code = fs->code; size_t nw = fs->nw; uint32_t *own = NULL;
+    if (drop) { size_t n2; uint32_t *c2 = spv_drop_inputs(code, nw, drop, &n2); if (c2) { own = c2; code = c2; nw = n2; } }
+    if (um | sm) { size_t n2; uint32_t *c2 = spv_int_outputs(code, nw, um, sm, &n2); if (c2) { free(own); own = c2; code = c2; nw = n2; } else NRED_ONCE(45, "shader %s: float outputs into integer targets could not be rewritten", fs->hex); }
+    VkShaderModule m = fs->mod;
+    if (own) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = own }; if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = fs->mod; free(own); }
+    if (getenv("DM_NR_LOGVAR")) NLOG("fragment %s variant: inputs dropped %#llx, uint outputs %#x, sint outputs %#x", fs->hex, (unsigned long long)drop, um, sm);
+    fvar *v = calloc(1, sizeof *v); v->fs = fs; v->drop = drop; v->um = um; v->sm = sm; v->m = m; v->next = g_fvars; g_fvars = v;
     return m;
 }
 static VkPipeline pso_make(const nr_pkey *k) {
@@ -233,7 +242,9 @@ static VkPipeline pso_make(const nr_pkey *k) {
     for (int i = 0; i < 8; i++) if (k->cfmt[i]) ncb = (uint32_t)i + 1;
     for (uint32_t i = 0; i < ncb; i++) {
         cf[i] = (VkFormat)k->cfmt[i]; memset(&cb[i], 0, sizeof cb[i]);
-        uint32_t m = k->chmask >> (4 * i) & 0xf; cb[i].colorWriteMask = cf[i] ? m : 0;
+        uint32_t m = k->chmask >> (4 * i) & 0xf;
+        if (fs && fs->color_known && !(fs->color_mask >> i & 1)) m = 0;   // (an output the shader never writes: the target keeps its content, as on the Switch)
+        cb[i].colorWriteMask = cf[i] ? m : 0;
         blend_st bl; memcpy(&bl, &k->blend[i], sizeof bl);
         if ((k->blend_en >> i & 1) && m && cf[i] && !nr_fmt_is_int(cf[i])) { cb[i].blendEnable = VK_TRUE;
             cb[i].srcColorBlendFactor = bfac_dev(bl.src_rgb); cb[i].dstColorBlendFactor = bfac_dev(bl.dst_rgb); cb[i].srcAlphaBlendFactor = bfac_dev(bl.src_a); cb[i].dstAlphaBlendFactor = bfac_dev(bl.dst_a);
@@ -248,8 +259,7 @@ static VkPipeline pso_make(const nr_pkey *k) {
     for (int i = 2; i <= 4; i++) if (pr->sh[i]) written = pr->sh[i]->out_mask;   // (the last stage before the fragment one)
     for (int i = 0; i < 5; i++) { nr_shader *s = pr->sh[i]; if (!s || (i == 1 && k->discard)) continue;
         if ((i == 2 && !N.geom) || ((i == 3 || i == 4) && !N.tess)) { NRED_ONCE(44, "a program with a geometry / tessellation stage this device lacks: not drawn"); return VK_NULL_HANDLE; }
-        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = i == 1 ? frag_module(s, written) : s->mod, .pName = "main" }; }
-    (void)fs;
+        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = i == 1 ? frag_module(s, written, k->cfmt) : s->mod, .pName = "main" }; }
     VkPipelineTessellationStateCreateInfo ts = { .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = 3 };
     VkFormat dsf = (VkFormat)k->dfmt;
     VkPipelineRenderingCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ncb, .pColorAttachmentFormats = cf,

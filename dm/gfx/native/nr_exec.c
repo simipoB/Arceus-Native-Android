@@ -74,6 +74,7 @@ static int pass_begin(void) {
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { P.w, P.h } }, .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca,
                            .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     nrv.vkCmdBeginRendering(CB(), &ri);
+    if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
     P.open = 1;
     return 1;
 }
@@ -109,7 +110,7 @@ static uint32_t ubo_word(int st, int reg, int off) {   // a bindless handle the 
 }
 
 // ---------- Descriptors: each of a stage's bindings filled the way the Switch's GPU would read it ----------
-static uint32_t g_draw_binst, g_dispatch_dim[3];
+static uint32_t g_draw_binst, g_dispatch_dim[3]; static int g_logdraw;
 static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
     VkWriteDescriptorSet w[64]; VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64]; VkBufferView bv[64]; uint32_t nw = 0;
@@ -171,6 +172,9 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
             else if (h->skind == NS_ID) sid = h->sreg;
             VkSampler smp = VK_NULL_HANDLE;
             VkImageView v = nr_tex_view(tid, r, storage, &smp, sid);
+            if (g_logdraw) { tex_t tt; view_t vv; int hv = 0; int ok = tid && nr_treg(tid, &tt, &vv, &hv);
+                NLOG("   st %d %s: tid %d (%p) sid %d %s fmt %#x %ux%u target %d%s view fmt %#x, shader dim %d arr %d depth %d class %d", st, r->name, tid, ok ? (const void *)tt.mem : NULL, sid, v ? "view" : "DUMMY", ok ? tt.d.format : 0, ok ? tt.d.width : 0, ok ? tt.d.height : 0, ok ? tt.d.target : -1,
+                     ok && hv && vv.set_format ? "(view format set)" : "", ok && hv ? vv.format : 0, r->dim, r->arrayed, r->depth, r->sclass); }
             if (!v) v = nr_dummy_view(r, storage);
             if (!storage && !smp) smp = nr_dummy_samp();
             ii[nw] = (VkDescriptorImageInfo){ storage ? VK_NULL_HANDLE : smp, v, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
@@ -247,6 +251,11 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) { g_skips++; return; }
+    { static const char *skip = (const char *)1; if (skip == (const char *)1) skip = getenv("DM_NR_SKIPFS");
+      if (skip && pr->sh[1] && strstr(skip, pr->sh[1]->hex)) return; }
+    { static int on = -1; if (on < 0) on = getenv("DM_NR_LOGDRAW") != NULL; g_logdraw = on; }
+    if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_draws, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
+        dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
     VkCommandBuffer cb = CB();
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = nr_desc_alloc(pr->dsl);
@@ -355,6 +364,8 @@ static void copy_t2t(const p_copy_t2t *c) {
     uint32_t dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0, dy = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
     VkImageAspectFlags sa = s->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : s->aspect, da = d->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : d->aspect;
     int snz = c->sr.depth ? c->sr.depth : 1, dnz = c->dr.depth ? c->dr.depth : 1;
+    if (getenv("DM_NR_LOGCOPY")) NLOG("copy %ux%u fmt %d lvl %u -> %ux%u fmt %d lvl %u: region %d,%d %dx%d -> %d,%d %dx%d flags %#x", s->w, s->h, s->fmt, sl, d->w, d->h, d->fmt, dl,
+        c->sr.xoffset, c->sr.yoffset, c->sr.width, c->sr.height, c->dr.xoffset, c->dr.yoffset, c->dr.width, c->dr.height, c->flags);
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageSubresourceLayers ss = { sa, sl, s->is3d ? 0 : sy + (uint32_t)c->sr.zoffset, s->is3d ? 1 : (uint32_t)snz }, ds = { da, dl, d->is3d ? 0 : dy + (uint32_t)c->dr.zoffset, d->is3d ? 1 : (uint32_t)dnz };
     if (c->flags & DM_COPY_RESOLVE) {

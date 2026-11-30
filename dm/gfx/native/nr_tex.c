@@ -120,6 +120,7 @@ nr_img *nr_img_for(const tex_t *t) {
     pthread_mutex_unlock(&g_tmu);
     return x;
 }
+void nr_img_each(void (*fn)(nr_img *x, void *u), void *u) { for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) fn(x, u); }
 void nr_img_gpu_write(nr_img *x) { if (x) { x->gpu = 1; x->uploaded = 1; } }
 
 // CPU textures: textures whose content the CPU wrote (packaged textures, WriteTexels) are uploaded from the game's memory

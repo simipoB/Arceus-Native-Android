@@ -157,6 +157,7 @@ typedef struct nr_shader {
     VkBuffer c1buf; VkDeviceSize c1off, c1len;
     uint32_t shift;                            // this stage's bindings start here in the program's one descriptor set
     uint8_t out_cls[8];
+    uint8_t color_mask, color_known;           // fragment shaders: the colour outputs they write (reflection "colors")
 } nr_shader;
 typedef struct nr_prog {
     nr_shader *sh[6]; int compute;
