@@ -32,6 +32,7 @@ typedef struct gr_list {
     uint8_t *first, *cur, *end;   // the first chunk; the one being written; its end
     uint32_t bytes, ncmd, ndraw;
     uint8_t recording;
+    int8_t cacheable;         // gr_exec: -1 not yet known for this recording, 0 / 1 (reset at every begin)
 } gr_list;
 
 // Payloads (immediately after the header)

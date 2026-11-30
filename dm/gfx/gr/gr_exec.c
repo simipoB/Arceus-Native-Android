@@ -1,9 +1,209 @@
-// The game renderer, stage 2: gr's lists (gr_cl.h) run in Vulkan on the native renderer (dm/gfx/native/nr_gr.h, e4's). Until that interface lands this only says
-//   so: DM_GR=2 draws nothing yet and is not for running
+// The game renderer, stage 2: a submitted gr list (gr_cl.h) run in Vulkan through the native renderer (gr_vk.h).
+//
+// - State is kept as the lists set it (gr_draw_state / gr_bindings), the way the NVN backend left it on the GPU: a nested list inherits its caller's state and
+//   leaves its own behind.
+// - Passes are all-secondary. A pass begins lazily at its first draw (or clear) after the targets are set; draws made directly in a list go into a one-time
+//   secondary for that stretch of the pass.
+// - A nested list (CallCommandBuffer) that only draws and sets state (the model renderer's static mesh lists) becomes a secondary of its own, kept in a cache keyed
+//   by (list, recording serial, the pass's targets, a hash of the state it was entered with), and reused while all of those match: most of the frame is then
+//   vkCmdExecuteCommands of secondaries made frames ago. On a hit the list is still walked for its state effects only (no Vulkan work), so what follows sees the
+//   state the list left. A nested list that sets targets, clears, copies or dispatches is walked inline.
 #include "gr_api.h"
 #include "gr_cl.h"
+#include "gr_vk.h"
 #include "../../host/dm.h"
+#include <stdlib.h>
+#include <string.h>
+
+// ---------- State ----------
+static gr_draw_state S;
+static gr_bindings B;
+static void state_reset(void) {
+    memset(&S, 0, sizeof S); memset(&B, 0, sizeof B);
+    for (int i = 0; i < 8; i++) S.blend[i] = (blend_st){ (uint64_t)i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD };
+    S.color = (color_st){ 0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS }; S.chmask.mask = 0xffffffffu;
+    S.poly = (poly_st){ NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0 };
+    S.ds = (ds_st){ 0, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_FUNC_ALWAYS, 1, 1, 1, 1, 1, 1 };
+    S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.line_width = 1;
+}
+
+// ---------- Passes ----------
+static struct {
+    p_set_rt rt; int rt_set;          // the targets the lists set (pending until the pass begins)
+    int open; gr_vk_cb *sec;          // a pass is open; the one-time secondary taking direct draws, if one is open
+    uint64_t rt_key;                  // the open pass's targets (part of the cache key)
+} P;
+static gr_vk_cb *g_transient[4096]; static int g_ntransient;   // this frame's one-time secondaries, freed at frame end
+static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr_vk_execute(P.sec); if (g_ntransient < 4096) g_transient[g_ntransient++] = P.sec; P.sec = NULL; }
+static void pass_end(void) { if (!P.open) return; sec_flush(); gr_vk_pass_end(); P.open = 0; }
+static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step: the state hash runs at every nested call whose entry state changed)
+    const uint8_t *b = p; size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 0x9e3779b97f4a7c15ull; h ^= h >> 29; }
+    for (; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+static int g_dirty = 1;   // the state changed since the state hash was last taken
+static uint64_t g_sk;
+static int pass_begin(const p_clear_ds *cds) {
+    if (P.open) return 1;
+    if (!gr_vk_pass_begin(&P.rt, NULL, 0, cds)) return 0;
+    P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull);
+    return 1;
+}
+static void set_rt_views(int n, const void *const *color, const void *depth) {
+    pass_end(); memset(&P.rt, 0, sizeof P.rt); P.rt.n = n;
+    // nn::gfx ColorTargetViewImpl / DepthStencilViewImpl: +8 the NVNtexture (the host's tex_t), +0x10 the NVNtextureView (the host's view_t)
+    for (int i = 0; i < n && i < 8; i++) { const uint8_t *v = color[i]; if (!v) continue;
+        P.rt.color[i] = *(const tex_t *const *)(v + 8); const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { P.rt.cview[i] = *tv; P.rt.has_cview[i] = 1; } }
+    if (depth) { const uint8_t *v = depth; P.rt.depth = *(const tex_t *const *)(v + 8); const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { P.rt.dview = *tv; P.rt.has_dview = 1; } }
+    P.rt_set = 1;
+}
+
+// ---------- State from nn::gfx objects (layouts: galar-re/ghidra-out/gfl-gfx-api.md, the NVN backend's binds) ----------
+static void apply_raster(const uint8_t *rs) {   // +0 NVNpolygonState, +4 NVNmultisampleState, +0x20 units, +0x24 clamp, +0x28 factor, +0x2d flags
+    memcpy(&S.poly, rs, sizeof S.poly); memcpy(&S.ms, rs + 4, sizeof S.ms);
+    S.po.factor = *(const float *)(rs + 0x28); S.po.units = *(const float *)(rs + 0x20); S.po.clamp = *(const float *)(rs + 0x24);
+    uint8_t f = rs[0x2d]; S.depth_clamp = !(f & 2); S.rast_discard = !(f & 4);
+}
+static void apply_blend(const uint8_t *bs) {    // +0 NVNblendState array (8 bytes each, its own target index), +0x25 count, +8 colour, +0xc channel mask, +0x10 blend colour
+    const blend_st *b = *(const blend_st *const *)bs; int n = bs[0x25];
+    for (int i = 0; i < n && b; i++) { int t = (int)b[i].target; if (t < 8) S.blend[t] = b[i]; }
+    memcpy(&S.chmask, bs + 0xc, sizeof S.chmask); memcpy(&S.color, bs + 8, sizeof S.color); memcpy(S.blend_color, bs + 0x10, 16);
+}
+static void apply_ds(const uint8_t *ds) {       // +0 NVNdepthStencilState, +8 value mask, +0xc write mask, +0x10 back reference, +0x14 front reference
+    memcpy(&S.ds, ds, sizeof S.ds);
+    S.st_vmask[0] = S.st_vmask[1] = *(const uint32_t *)(ds + 8); S.st_wmask[0] = S.st_wmask[1] = *(const uint32_t *)(ds + 0xc);
+    S.st_ref[1] = *(const uint32_t *)(ds + 0x10); S.st_ref[0] = *(const uint32_t *)(ds + 0x14);
+}
+static void apply_vertex(const uint8_t *vs) {   // +4 stream count, +8 attribute count, +0x10 the stream states, +0x18 the attribute states
+    int ns = *(const int32_t *)(vs + 4), na = *(const int32_t *)(vs + 8); if (ns > 16) ns = 16; if (na > 16) na = 16;
+    const void *st = *(void *const *)(vs + 0x10), *at = *(void *const *)(vs + 0x18);
+    S.nstream = ns; if (st && ns) memcpy(S.stream, st, 8 * (size_t)ns);
+    S.nattr = na; if (at && na) memcpy(S.attr, at, 4 * (size_t)na);
+}
+static void apply_vps(const uint8_t *v) {       // +0x10 viewport 0 (float x4), +0x20 / +0x28 its depth range (doubles), +0x30 scissor 0 (int x4); +8 count; +0 the rest
+    memcpy(S.vp[0], v + 0x10, 16); S.dr[0][0] = (float)*(const double *)(v + 0x20); S.dr[0][1] = (float)*(const double *)(v + 0x28); memcpy(S.sc[0], v + 0x30, 16);
+    int n = *(const int32_t *)(v + 8); if (n > 16) n = 16; S.nvp = S.nsc = n < 1 ? 1 : n;
+    if (n > 1) { const uint8_t *b = *(const uint8_t *const *)v; int m = n - 1;
+        for (int i = 0; i < m; i++) { memcpy(S.vp[1 + i], b + 16 * i, 16); memcpy(S.dr[1 + i], b + 16 * m + 8 * i, 8); memcpy(S.sc[1 + i], b + 24 * m + 16 * i, 16); } }
+}
+
+// ---------- The walk ----------
+typedef struct cache_ent { const gr_list *l; uint64_t serial, rt_key, state_key; gr_vk_cb *cb; struct cache_ent *next; } cache_ent;
+enum { CH = 4096 };
+static cache_ent *g_cache[CH];
+static uint64_t g_hits, g_misses, g_draws, g_inline_calls;
+static int cacheable(const gr_list *l);
+static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only);
+
+static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
+    if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
+    if (!P.open && !pass_begin(NULL)) return;
+    if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
+    gr_vk_draw(P.sec, &S, &B, dw, di); g_draws++;
+}
+static void call(const gr_list *n, int depth, gr_vk_cb *into, int state_only) {
+    if (!n || depth >= 8) return;
+    if (state_only || into || !cacheable(n)) { g_inline_calls++; walk(n, depth + 1, into, state_only); return; }
+    if (!P.open && !pass_begin(NULL)) return;
+    if (g_dirty) { g_sk = hash(&S, sizeof S, hash(&B, sizeof B, 0xcbf29ce484222325ull)); g_dirty = 0; }
+    uint64_t sk = g_sk;
+    uint32_t hb = (uint32_t)(((uintptr_t)n >> 4) * 0x9e3779b97f4a7c15ull >> 52) & (CH - 1);
+    cache_ent *e = g_cache[hb];
+    while (e && !(e->l == n && e->serial == n->serial && e->rt_key == P.rt_key && e->state_key == sk)) e = e->next;
+    sec_flush();
+    if (e) { g_hits++; gr_vk_execute(e->cb); walk(n, depth + 1, NULL, 1); return; }
+    g_misses++;
+    gr_vk_cb *cb = gr_vk_secondary_begin(); if (!cb) return;
+    walk(n, depth + 1, cb, 0);
+    gr_vk_secondary_end(cb); gr_vk_execute(cb);
+    // (stale entries for this list, from an older recording, go now: their secondaries are freed once the frame that may use them is done; kept simple: freed here)
+    cache_ent **pp = &g_cache[hb];
+    while (*pp) { if ((*pp)->l == n && (*pp)->serial != n->serial) { cache_ent *d = *pp; *pp = d->next; gr_vk_secondary_free(d->cb); free(d); } else pp = &(*pp)->next; }
+    e = malloc(sizeof *e); if (!e) return;
+    *e = (cache_ent){ n, n->serial, P.rt_key, sk, cb, g_cache[hb] }; g_cache[hb] = e;
+}
+// A list that only sets state, binds and draws (and calls lists that do the same) can be a secondary of its own (worked out once per recording, kept on the list)
+static int cacheable_walk(const gr_list *l);
+static int cacheable(const gr_list *l) {
+    if (l->cacheable < 0) ((gr_list *)l)->cacheable = (int8_t)cacheable_walk(l);
+    return l->cacheable;
+}
+static int cacheable_walk(const gr_list *l) {
+    const uint8_t *p = l->first;
+    for (int guard = 0; guard < 1 << 20; guard++) {
+        const grc_hdr *h = (const grc_hdr *)p;
+        switch (h->op) {
+        case GRC_END: return 1;
+        case GRC_NEXT: { const uint8_t *nx; memcpy(&nx, h + 1, 8); p = nx; continue; }
+        case GRC_RT: case GRC_CLEAR_COLOR: case GRC_CLEAR_DS: case GRC_COPY_BUFFER: case GRC_COPY_IMAGE: case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER:
+        case GRC_BLIT: case GRC_RESOLVE: case GRC_DISPATCH: case GRC_TIMESTAMP: return 0;
+        case GRC_CALL: { const grc_call *c = (const void *)(h + 1); if (c->list && !cacheable(c->list)) return 0; break; }
+        default: break;
+        }
+        p += h->size;
+    }
+    return 0;
+}
+static void outside(void) { pass_end(); }
+static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
+    const uint8_t *p = l->first;
+    for (;;) {
+        const grc_hdr *h = (const grc_hdr *)p; const void *a = h + 1;
+        if ((h->op >= GRC_VIEWPORT_SCISSOR && h->op <= GRC_POOL) || h->op == GRC_LINE_WIDTH || h->op == GRC_CLEAR_DS) g_dirty = 1;
+        switch (h->op) {
+        case GRC_END: return;
+        case GRC_NEXT: { const uint8_t *nx; memcpy(&nx, a, 8); p = nx; continue; }
+        case GRC_CALL: call(((const grc_call *)a)->list, depth, into, state_only); break;
+        case GRC_RT: { const grc_rt *r = a; if (!state_only) set_rt_views(r->n, r->color, r->depth); break; }
+        case GRC_VIEWPORT_SCISSOR: apply_vps(((const grc_obj *)a)->obj); break;
+        case GRC_VIEWPORTS: { const grc_viewports *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) { memcpy(S.vp[v->first + i], v->v[i], 16); memcpy(S.dr[v->first + i], v->v[i] + 4, 8); }
+            if (v->first + v->n > S.nvp) S.nvp = v->first + v->n; break; }
+        case GRC_SCISSORS: { const grc_scissors *s = a; for (int i = 0; i < s->n && s->first + i < 16; i++) memcpy(S.sc[s->first + i], s->r[i], 16);
+            if (s->first + s->n > S.nsc) S.nsc = s->first + s->n; break; }
+        case GRC_RASTER: apply_raster(((const grc_obj *)a)->obj); break;
+        case GRC_BLEND: apply_blend(((const grc_obj *)a)->obj); break;
+        case GRC_DEPTH_STENCIL: apply_ds(((const grc_obj *)a)->obj); break;
+        case GRC_VERTEX_STATE: apply_vertex(((const grc_obj *)a)->obj); break;
+        case GRC_SHADER: { const grc_shader *s = a; for (int st = 0; st < 6; st++) if (s->stages >> st & 1) S.bst[st] = s->shader; break; }
+        case GRC_VERTEX_BUFFER: { const grc_vbuf *v = a; if (v->slot >= 0 && v->slot < 16) { B.vbuf[v->slot] = v->addr; B.vbuf_size[v->slot] = v->size; } break; }
+        case GRC_CONSTANT_BUFFER: { const grc_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->slot >= 0 && b->slot < 16) B.ubo[b->stage][b->slot] = (gr_buf){ b->addr, b->size }; break; }
+        case GRC_STORAGE_BUFFER: { const grc_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->slot >= 0 && b->slot < 16) B.ssbo[b->stage][b->slot] = (gr_buf){ b->addr, b->size }; break; }
+        case GRC_TEXTURE: { const grc_tex *t = a; if (t->stage >= 0 && t->stage < 6 && t->slot >= 0 && t->slot < 128) B.tex[t->stage][t->slot] = t->handle; break; }
+        case GRC_POOL: { const uint8_t *pl = ((const grc_pool *)a)->pool; const void *np = *(void *const *)(pl + 0x10);   // (+1 kind: 1 texture, 2 sampler)
+            if (pl[1] == 1) B.tex_pool = np; else if (pl[1] == 2) B.samp_pool = np; break; }
+        case GRC_LINE_WIDTH: S.line_width = ((const grc_line_width *)a)->w; break;
+        case GRC_DRAW: if (!state_only) { const grc_draw *d = a; p_draw dw = { d->prim, d->first, d->count, d->instances, d->base_instance, 0, 0, 0, 0 }; draw_in(into, &dw, NULL); } break;
+        case GRC_DRAW_INDEXED: if (!state_only) { const grc_draw_indexed *d = a;
+            p_draw_idx di = { d->prim, d->itype, d->count, d->base_vertex, d->base_instance, d->instances, d->ib, 0, 0, 0, 0 }; draw_in(into, NULL, &di); } break;
+        case GRC_DISPATCH: if (!state_only && !into) { const grc_dispatch *d = a; outside(); p_dispatch pd = { d->x, d->y, d->z, 0, 0 }; gr_vk_dispatch(&S, &B, &pd); } break;
+        case GRC_FLUSH: case GRC_INVALIDATE: if (!state_only && !into && !P.open) {   // (inside a pass the pass's own dependencies order the work; at its end the native renderer barriers everything)
+            uint32_t f = ((const grc_bits *)a)->bits, bits = h->op == GRC_FLUSH ? ((f & 0x49c0) ? 1u : 0u) : (((f >> 6) & 0x48) | ((f & 0x4020) ? 0x10u : 0) | ((f & 0x2050) ? 0x20u : 0));
+            if (bits) gr_vk_barrier(bits); } break;
+        case GRC_CLEAR_DS: if (!state_only && !into) { const grc_clear_ds *c = a;   // as the NVN backend: depth-only targets, a full scissor, then the clear (as the pass's load)
+            set_rt_views(0, NULL, c->view); S.sc[0][0] = S.sc[0][1] = 0; S.sc[0][2] = S.sc[0][3] = 0x7fffffff; S.nsc = S.nsc < 1 ? 1 : S.nsc;
+            p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; pass_begin(&cd); } break;
+        case GRC_COPY_BUFFER: if (!state_only && !into) { const grc_copy_buffer *c = a; outside(); gr_vk_copy_buffer(c->dst, c->src, c->size); } break;
+        case GRC_TIMESTAMP: if (!state_only && !into) { outside(); gr_vk_timestamp(((const grc_timestamp *)a)->addr); } break;
+        case GRC_CLEAR_COLOR: case GRC_COPY_IMAGE: case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: case GRC_BLIT: case GRC_RESOLVE:
+            if (!state_only && !into) { outside(); static int red[GRC_COUNT_]; if (!red[h->op]++) LOG("[RED] DM_GR=2: command %d (clear / copy) is not done yet: left out", h->op); }
+            break;
+        default: break;
+        }
+        p += h->size;
+    }
+}
 
 void gr_exec_submit(const gr_list *l) {
-    static int once; if (!once++) LOG("[RED] DM_GR=2: gr_exec is not written yet (waits for nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw);
+    if (!gr_vk_frame_begin || !gr_vk_draw) { static int once; if (!once++) LOG("[RED] DM_GR=2: no Vulkan side yet (gr_vk.c / nr_gr.h): the frame's list of %u commands, %u draws, is dropped", l->ncmd, l->ndraw); return; }
+    static int init; if (!init++) state_reset();
+    gr_vk_frame_begin();
+    P.open = 0; P.sec = NULL;
+    walk(l, 0, NULL, 0);
+    pass_end();
+    gr_vk_frame_end();
+    for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
+    g_ntransient = 0;
+    static uint64_t frames; if (++frames % 300 == 0) LOG("[gr] frame %llu: %llu draws, nested lists: %llu cached hits, %llu built, %llu walked inline (totals)",
+        (unsigned long long)frames, (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
 }

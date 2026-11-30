@@ -34,7 +34,7 @@ static gr_list *rec(void *o) { gr_list *l = OBJ_LIST(o); return l && l->recordin
 void grl_begin(uint8_t *o) {
     gr_list *l = OBJ_LIST(o);
     if (!l) { l = calloc(1, sizeof *l); if (!l) abort(); l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; OBJ_LIST(o) = l; }
-    l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1;
+    l->cur = l->first; l->end = l->first + CHUNK - 8; l->bytes = l->ncmd = l->ndraw = 0; l->recording = 1; l->cacheable = -1;
     l->serial = atomic_fetch_add(&g_serial, 1) + 1;
     OBJ_HANDLE(o) = 0; o[0] = 2;
 }

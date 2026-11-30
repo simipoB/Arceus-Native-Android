@@ -1,0 +1,49 @@
+// The game renderer's Vulkan side: what gr_exec needs from the native renderer (dm/gfx/native). An adapter: gr_vk.c implements it on nr_gr.h (e4's interface) once
+//   that lands; until then the functions are weak and absent, and gr_exec says so. Everything handed over is the host's own NVN-shaped state (dm/gfx/nvn/nvn_obj.h),
+//   so the native renderer keys its pipelines exactly as for its own draws (one cache for both paths).
+#pragma once
+#include <stdint.h>
+#include "../nvn/nvn_obj.h"
+
+// The state a draw is made with (gr_exec keeps it as the lists set it)
+typedef struct {
+    const prog_t *bst[6];                                 // the program bound per stage (NVN stage bits: 1 vertex, 2 fragment, 4 geometry, 8 tess control, 0x10 tess eval, 0x20 compute)
+    blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
+    uint32_t st_vmask[2], st_wmask[2], st_ref[2];        // stencil value mask / write mask / reference, front and back
+    uint32_t attr[16]; int32_t nattr; vs_st stream[16]; int32_t nstream;
+    float blend_color[4]; p_poly_offset po; int32_t depth_clamp, rast_discard;
+    float vp[16][4], dr[16][2]; int32_t nvp; int32_t sc[16][4]; int32_t nsc;
+    float line_width;
+} gr_draw_state;
+
+// The resources bound per stage (0-4 graphics, 5 compute), as the shaders read them
+typedef struct { uint64_t addr, size; } gr_buf;
+typedef struct {
+    gr_buf ubo[6][16], ssbo[6][16];
+    uint64_t tex[6][128];
+    uint64_t vbuf[16], vbuf_size[16];
+    const void *tex_pool, *samp_pool;   // NVNtexturePool / NVNsamplerPool (dpool_t) last set
+} gr_bindings;
+
+typedef struct gr_vk_cb gr_vk_cb;   // a command buffer the native renderer hands out (a pass's secondary, or the frame's primary)
+
+// Frame: begin before a submitted list runs, end after (the native renderer submits)
+__attribute__((weak)) void gr_vk_frame_begin(void);
+__attribute__((weak)) void gr_vk_frame_end(void);
+// Passes (all-secondary on every GPU: Adreno needs a pass's contents to be either inline or secondary, and gr's are secondary)
+__attribute__((weak)) int  gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *clear_ds);
+__attribute__((weak)) void gr_vk_pass_end(void);
+__attribute__((weak)) gr_vk_cb *gr_vk_secondary_begin(void);            // inherits the open pass's formats
+__attribute__((weak)) void gr_vk_secondary_end(gr_vk_cb *cb);
+__attribute__((weak)) void gr_vk_execute(gr_vk_cb *cb);                // into the open pass
+__attribute__((weak)) void gr_vk_secondary_free(gr_vk_cb *cb);        // the native renderer frees it once the GPU has finished every submission that used it
+// Work inside a secondary
+__attribute__((weak)) int  gr_vk_draw(gr_vk_cb *cb, const gr_draw_state *st, const gr_bindings *b, const p_draw *dw, const p_draw_idx *di);
+// Work outside passes (the open pass, if any, is ended first by gr_exec)
+__attribute__((weak)) void gr_vk_dispatch(const gr_draw_state *st, const gr_bindings *b, const p_dispatch *d);
+__attribute__((weak)) void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t size);
+__attribute__((weak)) void gr_vk_copy_t2t(const p_copy_t2t *c);
+__attribute__((weak)) void gr_vk_copy_b2t(const p_copy_b2t *c, const p_copy_stride *row, const p_copy_stride *image, int to_buffer);
+__attribute__((weak)) void gr_vk_clear_tex(const p_clear_tex *c);
+__attribute__((weak)) void gr_vk_barrier(uint32_t nvn_bits);
+__attribute__((weak)) void gr_vk_timestamp(uint64_t addr);
