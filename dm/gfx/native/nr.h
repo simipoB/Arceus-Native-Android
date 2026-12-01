@@ -37,7 +37,7 @@
     X(vkGetBufferMemoryRequirements) X(vkGetImageMemoryRequirements) X(vkGetMemoryHostPointerPropertiesEXT) \
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkCreateBufferView) X(vkDestroyBufferView) \
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) \
-    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineCache) \
+    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) \
     X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) \
     X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
     X(vkCreateCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
@@ -219,6 +219,7 @@ typedef struct {
 VkPipeline nr_pso_get(const nr_pkey *k);
 VkPipeline nr_cpso_get(nr_prog *p);
 void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode);
+void nr_cache_save(void);   // the pipeline cache to disk if it grew (nr_shader.c: the app going to the background)
 
 // ---------- Command records (nr_exec.c) ----------
 void nr_exec(const uint8_t *handle);

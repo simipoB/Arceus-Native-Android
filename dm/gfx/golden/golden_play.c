@@ -200,6 +200,7 @@ int main(int argc, char **argv) {
         }
         free(d);
     }
+    { extern void nvn_vk_cache_save(void) __attribute__((weak)), nr_cache_save(void) __attribute__((weak)); if (getenv("DM_GOLDEN_PCACHE_SAVE")) { if (nr_cache_save) nr_cache_save(); else if (nvn_vk_cache_save) nvn_vk_cache_save(); } }   // (tests the pipeline cache kept on disk)
     if (!keep) { char cmd[1200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir); if (system(cmd)) {} }
     fflush(stderr);
     _exit(rc);   // (the replay's threads and driver are not torn down: nothing to keep)

@@ -193,7 +193,40 @@ nr_prog *nr_prog_get(const prog_t *const bst[6]) {
 }
 
 // ---------- Pipelines ----------
-static VkPipelineCache g_pcache;
+// The driver's pipeline cache, kept on disk between runs: nr_pipeline_cache.bin beside the older engine's cache (DM_VK_PCACHE; DM_NR_PCACHE names it, "0": none).
+// Read at the first pipeline made, written when the app goes to the background (nr_cache_save) if it grew. A file whose header is not this GPU's and driver's
+// (vendor, device, pipelineCacheUUID) is left out: the driver starts empty and the next save replaces it.
+static VkPipelineCache g_pcache; static pthread_once_t g_pc_once = PTHREAD_ONCE_INIT; static size_t g_pc_disk; static pthread_mutex_t g_pc_mu = PTHREAD_MUTEX_INITIALIZER;
+static int pcache_path(char *out, size_t n) {
+    const char *e = getenv("DM_NR_PCACHE"); if (e) { if (!*e || !strcmp(e, "0")) return 0; snprintf(out, n, "%s", e); return 1; }
+    const char *v = getenv("DM_VK_PCACHE"); if (!v) return 0;
+    snprintf(out, n, "%s", v); char *sl = strrchr(out, '/'); size_t at = sl ? (size_t)(sl + 1 - out) : 0;
+    snprintf(out + at, n - at, "nr_pipeline_cache.bin"); return 1;
+}
+static void pcache_open(void) {
+    char path[1100]; void *d = NULL; size_t n = 0;
+    if (pcache_path(path, sizeof path)) { FILE *f = fopen(path, "rb");
+        if (f) { fseek(f, 0, SEEK_END); long l = ftell(f); rewind(f); if (l > 32) { d = malloc((size_t)l); if (d) n = fread(d, 1, (size_t)l, f); } fclose(f); }
+        if (d && n > 32) { const uint8_t *h = d; uint32_t hs, ver, ven, dev; memcpy(&hs, h, 4); memcpy(&ver, h + 4, 4); memcpy(&ven, h + 8, 4); memcpy(&dev, h + 12, 4);
+            if (hs < 32 || hs > n || ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || ven != N.props.vendorID || dev != N.props.deviceID || memcmp(h + 16, N.props.pipelineCacheUUID, 16)) {
+                NLOG("pipeline cache %s is another GPU's or driver's: not used", path); free(d); d = NULL; n = 0; } }
+        else { free(d); d = NULL; n = 0; } }
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = d };
+    if (nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache)) { ci.initialDataSize = 0; ci.pInitialData = NULL; n = 0; nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache); }
+    free(d);
+    size_t have = 0; if (g_pcache) nrv.vkGetPipelineCacheData(N.dev, g_pcache, &have, NULL);
+    g_pc_disk = n ? have : 0;
+    if (n) NLOG("pipeline cache read: %.1f MB", n / 1048576.0);
+}
+void nr_cache_save(void) {   // (the app going to the background: rsel_select.c's nvn_vk_cache_save)
+    char path[1100]; if (!g_pcache || !N.dev || !pcache_path(path, sizeof path)) return;
+    pthread_mutex_lock(&g_pc_mu);
+    size_t n = 0; void *d = NULL;
+    if (!nrv.vkGetPipelineCacheData(N.dev, g_pcache, &n, NULL) && n && n != g_pc_disk && (d = malloc(n)) && !nrv.vkGetPipelineCacheData(N.dev, g_pcache, &n, d)) {
+        char tmp[1110]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
+        if (f) { int ok = fwrite(d, 1, n, f) == n; ok &= !fclose(f); if (ok && !rename(tmp, path)) { g_pc_disk = n; NLOG("pipeline cache saved: %.1f MB", n / 1048576.0); } else remove(tmp); } }
+    free(d); pthread_mutex_unlock(&g_pc_mu);
+}
 static VkBlendFactor bfac(int f) {
     switch (f) { case 1: return VK_BLEND_FACTOR_ZERO; case 2: return VK_BLEND_FACTOR_ONE; case 3: return VK_BLEND_FACTOR_SRC_COLOR; case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
         case 5: return VK_BLEND_FACTOR_SRC_ALPHA; case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; case 7: return VK_BLEND_FACTOR_DST_ALPHA; case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
@@ -289,7 +322,7 @@ static VkPipeline pso_make(const nr_pkey *k) {
         uint32_t kc[8] = { 0 }; for (uint32_t i = 0; i < ncb; i++) kc[i] = (uint32_t)cf[i];
         gi.pNext = NULL; gi.subpass = 0; gi.renderPass = nr_rp_compat(kc, ncb, (uint32_t)dsf, (uint32_t)ms.rasterizationSamples);
         if (!gi.renderPass) return VK_NULL_HANDLE; }
-    if (!g_pcache) { VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }; nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache); }
+    pthread_once(&g_pc_once, pcache_open);
     VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, g_pcache, 1, &gi, NULL, &p);
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
     return p;
@@ -324,7 +357,7 @@ VkPipeline nr_cpso_get(nr_prog *pr) {
     if (pr->cpipe || !pr->sh[5]) return pr->cpipe;
     VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pr->pl,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = pr->sh[5]->mod, .pName = "main" } };
-    if (!g_pcache) { VkPipelineCacheCreateInfo pc = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }; nrv.vkCreatePipelineCache(N.dev, &pc, NULL, &g_pcache); }
+    pthread_once(&g_pc_once, pcache_open);
     if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &pr->cpipe)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); pr->cpipe = VK_NULL_HANDLE; }
     return pr->cpipe;
 }
