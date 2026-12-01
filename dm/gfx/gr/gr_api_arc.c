@@ -201,3 +201,73 @@ void arc_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx) {
     }
     arc_pass_clear(ps, ctx);
 }
+
+// ---------- The material draw (main+0x2aaa398) and its transform-feedback version (main+0x2aaa488), read from the instructions; one function for both stages.
+//   ps: the draw's description (as main+0x2aaa8b0's d); slots: 0xc00 BindProgram, 0xc28 BindTransformFeedbackBuffer, 0xc88 / 0xc90 Begin / EndTransformFeedback,
+//   0xca8 DrawTransformFeedback, 0xde0 SetRasterizerDiscard. The draw itself goes through main+0x2aaa8b0's entry (hooked: arc_draw / arcl_draw) ----------
+// a ring object's entry for this frame (the device's frame counter +0x98 -> +0x138 modulo the count at +0xa0, a mask for 1 or 2; resolved by main+0x2ac0470)
+static const uint8_t *arc_ring(const uint8_t *obj) {
+    uint64_t fc = *(const uint64_t *)(*(const uint8_t *const *)(obj + 0x98) + 0x138); uint32_t rn = *(const uint32_t *)(obj + 0xa0);
+    uint32_t i = rn <= 2 ? (uint32_t)(fc & (uint32_t)(rn - 1)) : (uint32_t)(fc - fc / rn * rn);
+    return GR_FN(0x2ac0470, const uint8_t *(*)(int64_t, const uint8_t *))((int64_t)(int32_t)i, obj + 0x58);
+}
+static void arc_put_program(uint8_t *ctx, const void *prog, int32_t stages) {
+    void *cb = CTX_CB(ctx); grc_program *g = gr_nvn_put(cb, GRC_PROGRAM, sizeof *g);
+    if (g) { g->prog = prog; g->stages = stages; }
+    else GR_GFN(0x42f0c00, void (*)(void *, const void *, int32_t))(cb, prog, stages);   // nvnCommandBufferBindProgram
+}
+static void arc_put_rast_discard(uint8_t *ctx, uint8_t on) {
+    void *cb = CTX_CB(ctx); grc_rast_discard *g = gr_nvn_put(cb, GRC_RAST_DISCARD, sizeof *g);
+    if (g) g->on = on != 0;
+    else GR_GFN(0x42f0de0, void (*)(void *, uint32_t))(cb, on);   // nvnCommandBufferSetRasterizerDiscard
+}
+static void arc_put_tf_state(uint8_t *ctx, int32_t what, uint64_t ctl) {
+    void *cb = CTX_CB(ctx); grc_tf_state *g = gr_nvn_put(cb, GRC_TF_STATE, sizeof *g);
+    if (g) *g = (grc_tf_state){ what, 0, ctl };
+    else GR_GFN(what ? 0x42f0c90 : 0x42f0c88, void (*)(void *, uint64_t))(cb, ctl);   // nvnCommandBufferEnd / BeginTransformFeedback
+}
+// the programs: ps+0x00..+0x08 entries of 48 bytes {stage mask or 0; ...; +8 a program reference (byte: valid)}. Not valid: BindProgram(NULL, mask or 0x3f); valid: the
+//   program main+0x2a80638(*(*ctx + 0x6120), entry + 8) gives {program; ...; +0x10 its stage mask}, bound for the entry's mask or else its own. Then ps+0x38 (a capture):
+//   main+0x2aaa488, else the draw
+void arc_material_draw(const uint8_t *ps, uint8_t *ctx) {
+    for (const uint8_t *e = *(const uint8_t *const *)ps, *end = *(const uint8_t *const *)(ps + 8); e != end; e += 0x30) {
+        int32_t st = *(const int32_t *)e;
+        if (!e[8]) { arc_put_program(ctx, NULL, st ? st : 0x3f); continue; }
+        const uint8_t *r = GR_FN(0x2a80638, const uint8_t *(*)(void *, const uint8_t *))(*(void *const *)(*(const uint8_t *const *)ctx + 0x6120), e + 8);
+        arc_put_program(ctx, *(void *const *)r, st ? st : *(const int32_t *)(r + 0x10));
+    }
+    if (*(const void *const *)(ps + 0x38)) GR_FN(0x2aaa488, void (*)(const uint8_t *, uint8_t *))(ps, ctx);
+    else GR_FN(0x2aaa8b0, void (*)(const uint8_t *, uint8_t *))(ps, ctx);
+}
+// the capture: tfo = ps+0x38. Its control buffer (ring object tfo+0x20; cached in ctx+0x2e0 {valid; entry}, the address at ctx+0x2f0 = entry+0x40) taken anew when its
+//   entry is valid and not the cached one. tfo+0x28 set: DrawTransformFeedback(ctx+0x358, ctl) and nothing more. Else the buffers tfo+0x00..+0x18 (ring objects; cached
+//   in ctx+0x2f8 + 16 x k): when the entry differs from the cache (both valid and another object, or one of them valid), BindTransformFeedbackBuffer(k, entry+0x40,
+//   size of the NVN buffer entry+0x20) if the entry is valid, and the cache takes the entry; then rasterizer discard tfo+0x29, begin, the draw, end, discard off
+void arc_tf_draw(const uint8_t *ps, uint8_t *ctx) {
+    const uint8_t *tfo = *(const uint8_t *const *)(ps + 0x38);
+    const uint8_t *r = arc_ring(*(const uint8_t *const *)(tfo + 0x20));
+    if (r[0] && !(ctx[0x2e0] && *(const uint64_t *)(ctx + 0x2e8) == *(const uint64_t *)(r + 8))) {
+        *(uint64_t *)(ctx + 0x2f0) = *(const uint64_t *)(*(const uint8_t *const *)(r + 8) + 0x40); memcpy(ctx + 0x2e0, r, 16); }
+    if (tfo[0x28]) {   // (never seen called: the host's NVN draws nothing for it either)
+        GR_GFN(0x42f0ca8, void (*)(void *, uint32_t, uint64_t))(CTX_CB(ctx), *(const uint32_t *)(ctx + 0x358), *(const uint64_t *)(ctx + 0x2f0)); return; }
+    for (int k = 0; k < 4; k++) {
+        const uint8_t *buf = *(const uint8_t *const *)(tfo + 8 * k); if (!buf) continue;
+        const uint8_t *e = arc_ring(buf); uint8_t *c = ctx + 0x2f8 + 16 * k;
+        int upd = c[0] && e[0] ? *(const uint64_t *)(c + 8) != *(const uint64_t *)(e + 8) : (c[0] | e[0]) != 0;
+        if (!upd) continue;
+        if (e[0]) {
+            const uint8_t *o = *(const uint8_t *const *)(e + 8); uint64_t a = *(const uint64_t *)(o + 0x40);
+            uint64_t n = GR_GFN(0x42f04a0, uint64_t (*)(void *))(*(void *const *)(o + 0x20));   // (nvnBufferGetSize: a query)
+            void *cb = CTX_CB(ctx); grc_tf_bind *g = gr_nvn_put(cb, GRC_TF_BIND, sizeof *g);
+            if (g) *g = (grc_tf_bind){ k, 0, a, n };
+            else GR_GFN(0x42f0c28, void (*)(void *, int32_t, uint64_t, uint64_t))(cb, k, a, n);   // nvnCommandBufferBindTransformFeedbackBuffer
+        }
+        memcpy(c, e, 16);
+    }
+    uint64_t ctl = *(const uint64_t *)(ctx + 0x2f0);
+    arc_put_rast_discard(ctx, tfo[0x29]);
+    arc_put_tf_state(ctx, 0, ctl);
+    GR_FN(0x2aaa8b0, void (*)(const uint8_t *, uint8_t *))(ps, ctx);
+    arc_put_tf_state(ctx, 1, *(const uint64_t *)(ctx + 0x2f0));
+    arc_put_rast_discard(ctx, 0);
+}
