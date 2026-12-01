@@ -3,8 +3,8 @@
 //   pointers (main+0x46ff600..0x4700698, filled at boot by main+0xbe1110..; each a plain pointer: ADRP / LDR X8, [X8, #got] / LDR X8, [X8] / BR X8 through the GOT at
 //   main+0x46d2xxx). Read from the instructions (Ghidra scarlet_main.elf, address = main + 0x100000), not the decompile. One host function per game function for both
 //   stages: gr's own commands when the command buffer records into a gr list (DM_GR=2, gr_rec.c gr_nvn_put), else the NVN call the game made.
-// The game's conversions are called as they are (pure functions): main+0x8f1388 the primitive, +0x8f13dc the index format, +0x8f13fc a GpuAddress {u64; u64} to an NVN
-//   buffer address, +0x8f1398 the shader stage, +0x8f13a8 the stage bits.
+// The game's conversions are called as they are (pure functions): main+0x7f1388 the primitive, +0x7f13dc the index format, +0x7f13fc a GpuAddress {u64; u64} to an NVN
+//   buffer address, +0x7f1398 the shader stage, +0x7f13a8 the stage bits.
 #include "gr.h"
 #include "gr_cl.h"
 #include <string.h>
@@ -21,12 +21,12 @@ enum {
     PV_ST_VMASK = 0x4700398, PV_ST_WMASK = 0x47003a0, PV_ST_REF = 0x47003a8, PV_DEPTH_BOUNDS = 0x4700348,
     PV_BIND_PROGRAM = 0x47001d0, PV_BIND_VBUF = 0x47001d8, PV_TEX_HANDLE = 0x46ff650, PV_BIND_TEX = 0x4700228, PV_BIND_UBO = 0x47001e8, PV_BIND_SSBO = 0x4700210,
 };
-static uint32_t pal_prim(int32_t p) { return GR_FN(0x8f1388, uint32_t (*)(int32_t))(p); }
-static uint32_t pal_itype(int32_t f) { return GR_FN(0x8f13dc, uint32_t (*)(int32_t))(f); }
-static uint64_t pal_addr(const uint64_t *ga) { return GR_FN(0x8f13fc, uint64_t (*)(uint64_t, uint64_t))(ga[0], ga[1]); }
-static uint32_t pal_stage(int32_t s) { return GR_FN(0x8f1398, uint32_t (*)(int32_t))(s); }
+static uint32_t pal_prim(int32_t p) { return GR_FN(0x7f1388, uint32_t (*)(int32_t))(p); }
+static uint32_t pal_itype(int32_t f) { return GR_FN(0x7f13dc, uint32_t (*)(int32_t))(f); }
+static uint64_t pal_addr(const uint64_t *ga) { return GR_FN(0x7f13fc, uint64_t (*)(uint64_t, uint64_t))(ga[0], ga[1]); }
+static uint32_t pal_stage(int32_t s) { return GR_FN(0x7f1398, uint32_t (*)(int32_t))(s); }
 
-// main+0x8f09b4 Dispatch(x, y, z)
+// main+0x7f09b4 Dispatch(x, y, z)
 void pal_dispatch(uint8_t *o, uint32_t x, uint32_t y, uint32_t z) {
     void *cb = PAL_CB(o); grc_dispatch *g = gr_nvn_put(cb, GRC_DISPATCH, sizeof *g);
     if (g) *g = (grc_dispatch){ (int32_t)x, (int32_t)y, (int32_t)z };
@@ -38,34 +38,34 @@ void pal_draw(uint8_t *o, int32_t prim, int32_t count, int32_t first) {
     if (g) *g = (grc_draw){ (int32_t)p, count, first, 1, 0 };
     else GR_GFN(PV_DRAW_ARRAYS, void (*)(void *, uint32_t, int32_t, int32_t))(cb, p, first, count);   // nvnCommandBufferDrawArrays
 }
-// main+0x8f09c8 Draw(primitive, vertex count, first vertex, instance count, base instance)
+// main+0x7f09c8 Draw(primitive, vertex count, first vertex, instance count, base instance)
 void pal_draw_instanced(uint8_t *o, int32_t prim, int32_t count, int32_t first, int32_t inst, int32_t base_inst) {
     void *cb = PAL_CB(o); uint32_t p = pal_prim(prim); grc_draw *g = gr_nvn_put(cb, GRC_DRAW, sizeof *g);
     if (g) *g = (grc_draw){ (int32_t)p, count, first, inst, base_inst };
     else GR_GFN(PV_DRAW_ARRAYS_INST, void (*)(void *, uint32_t, int32_t, int32_t, int32_t, int32_t))(cb, p, first, count, base_inst, inst);   // nvnCommandBufferDrawArraysInstanced
 }
-// main+0x8f0a30 DrawIndexed(primitive, index format, index buffer, index count, base vertex)
+// main+0x7f0a30 DrawIndexed(primitive, index format, index buffer, index count, base vertex)
 void pal_draw_indexed(uint8_t *o, int32_t prim, int32_t fmt, const uint64_t *ga, int32_t count, int32_t base_vertex) {
     void *cb = PAL_CB(o); uint32_t p = pal_prim(prim), t = pal_itype(fmt); uint64_t a = pal_addr(ga);
     grc_draw_indexed *g = gr_nvn_put(cb, GRC_DRAW_INDEXED, sizeof *g);
     if (g) *g = (grc_draw_indexed){ (int32_t)p, (int32_t)t, count, base_vertex, 1, 0, a };
     else GR_GFN(PV_DRAW_ELEM_BV, void (*)(void *, uint32_t, uint32_t, int32_t, uint64_t, int32_t))(cb, p, t, count, a, base_vertex);   // nvnCommandBufferDrawElementsBaseVertex
 }
-// main+0x8f0ab0 DrawIndexed(primitive, index format, index buffer, index count, base vertex, instance count, base instance)
+// main+0x7f0ab0 DrawIndexed(primitive, index format, index buffer, index count, base vertex, instance count, base instance)
 void pal_draw_indexed_instanced(uint8_t *o, int32_t prim, int32_t fmt, const uint64_t *ga, int32_t count, int32_t base_vertex, int32_t inst, int32_t base_inst) {
     void *cb = PAL_CB(o); uint32_t p = pal_prim(prim), t = pal_itype(fmt); uint64_t a = pal_addr(ga);
     grc_draw_indexed *g = gr_nvn_put(cb, GRC_DRAW_INDEXED, sizeof *g);
     if (g) *g = (grc_draw_indexed){ (int32_t)p, (int32_t)t, count, base_vertex, inst, base_inst, a };
     else GR_GFN(PV_DRAW_ELEM_INST, void (*)(void *, uint32_t, uint32_t, int32_t, uint64_t, int32_t, int32_t, int32_t))(cb, p, t, count, a, base_vertex, base_inst, inst);   // nvnCommandBufferDrawElementsInstanced
 }
-// main+0x8f0b9c SetVertexBuffer(slot, address, stride, size): the stride is the vertex state's (not passed to NVN)
+// main+0x7f0b9c SetVertexBuffer(slot, address, stride, size): the stride is the vertex state's (not passed to NVN)
 void pal_set_vertex_buffer(uint8_t *o, int32_t slot, const uint64_t *ga, uint64_t stride, uint64_t size) {
     (void)stride; void *cb = PAL_CB(o); uint64_t a = pal_addr(ga);
     grc_vbuf *g = slot >= 0 && slot < 16 ? gr_nvn_put(cb, GRC_VERTEX_BUFFER, sizeof *g) : NULL;
     if (g) *g = (grc_vbuf){ slot, 0, a, size };
     else GR_GFN(PV_BIND_VBUF, void (*)(void *, int32_t, uint64_t, uint64_t))(cb, slot, a, size);   // nvnCommandBufferBindVertexBuffer
 }
-// main+0x8f1150 / +0x8f11bc SetConstantBuffer / SetUnorderedAccessBuffer(slot, stage, address, size)
+// main+0x7f1150 / +0x7f11bc SetConstantBuffer / SetUnorderedAccessBuffer(slot, stage, address, size)
 static void pal_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size, int storage) {
     void *cb = PAL_CB(o); uint32_t st = pal_stage(stage); uint64_t a = pal_addr(ga);
     grc_buf *g = gr_nvn_put(cb, storage ? GRC_STORAGE_BUFFER : GRC_CONSTANT_BUFFER, sizeof *g);
@@ -74,7 +74,7 @@ static void pal_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *
 }
 void pal_set_constant_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size) { pal_buffer(o, slot, stage, ga, size, 0); }
 void pal_set_storage_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size) { pal_buffer(o, slot, stage, ga, size, 1); }
-// main+0xc5afc0 SetTexture(slot, stage, texture descriptor slot, sampler descriptor slot): the handle from the device (*(o+8))'s NVNdevice
+// main+0xb5afc0 SetTexture(slot, stage, texture descriptor slot, sampler descriptor slot): the handle from the device (*(o+8))'s NVNdevice
 void pal_set_texture(uint8_t *o, int32_t slot, int32_t stage, const uint32_t *tex, const uint32_t *smp) {
     uint64_t h = GR_GFN(PV_TEX_HANDLE, uint64_t (*)(void *, uint32_t, uint32_t))(**(void **const *)(o + 8), *tex, *smp);   // nvnDeviceGetTextureHandle (a query)
     void *cb = PAL_CB(o); uint32_t st = pal_stage(stage);
@@ -82,18 +82,18 @@ void pal_set_texture(uint8_t *o, int32_t slot, int32_t stage, const uint32_t *te
     if (g) *g = (grc_tex){ slot, (int32_t)st, h };
     else GR_GFN(PV_BIND_TEX, void (*)(void *, uint32_t, int32_t, uint64_t))(cb, st, slot, h);   // nvnCommandBufferBindTexture
 }
-// main+0xd8d140 SetShader(shader, stage bits): NULL unbinds the stages; else the shader's NVNprogram (+8) for its own stages (+4) unless its flag byte +1 bit 0 asks for
+// main+0xc8d140 SetShader(shader, stage bits): NULL unbinds the stages; else the shader's NVNprogram (+8) for its own stages (+4) unless its flag byte +1 bit 0 asks for
 //   the stages given
 void pal_set_shader(uint8_t *o, const uint8_t *sh, int32_t bits) {
     const void *prog = NULL; uint32_t stages;
     if (sh && !(sh[1] & 1)) { prog = *(void *const *)(sh + 8); stages = *(const uint32_t *)(sh + 4); }
-    else { if (sh) prog = *(void *const *)(sh + 8); stages = GR_FN(0x8f13a8, uint32_t (*)(int32_t))(bits); }
+    else { if (sh) prog = *(void *const *)(sh + 8); stages = GR_FN(0x7f13a8, uint32_t (*)(int32_t))(bits); }
     void *cb = PAL_CB(o); grc_program *g = gr_nvn_put(cb, GRC_PROGRAM, sizeof *g);
     if (g) { g->prog = prog; g->stages = (int32_t)stages; }
     else GR_GFN(PV_BIND_PROGRAM, void (*)(void *, const void *, uint32_t))(cb, prog, stages);   // nvnCommandBufferBindProgram
 }
 
-// main+0x8f0b48 SetVertexState(state): +4 the stream count, +0x10 the NVNvertexStreamStates; +8 the attribute count, +0x18 the NVNvertexAttribStates (attributes first)
+// main+0x7f0b48 SetVertexState(state): +4 the stream count, +0x10 the NVNvertexStreamStates; +8 the attribute count, +0x18 the NVNvertexAttribStates (attributes first)
 void pal_set_vertex_state(uint8_t *o, const uint8_t *vs) {
     for (int k = 0; k < 2; k++) {
         int32_t n = *(const int32_t *)(vs + (k ? 4 : 8)); const void *st = *(const void *const *)(vs + (k ? 0x10 : 0x18)); void *cb = PAL_CB(o);
@@ -123,14 +123,14 @@ static void pal_put_depth_ranges(void *cb, int32_t first, int32_t n, const float
     float t[16 * 2]; int m = n < 0 ? 0 : n > 16 ? 16 : n; for (int i = 0; i < m; i++) memcpy(t + 2 * i, r + stride * i, 8);
     GR_GFN(PV_DEPTH_RANGES, void (*)(void *, int32_t, int32_t, const float *))(cb, first, n, t);   // nvnCommandBufferSetDepthRanges
 }
-// main+0xc6cf4c SetScissors(first, n, ScissorStateInfo[]: x, y at +0, w, h at +8, 0x20 bytes each)
+// main+0xb6cf4c SetScissors(first, n, ScissorStateInfo[]: x, y at +0, w, h at +8, 0x20 bytes each)
 void pal_set_scissors(uint8_t *o, int32_t first, int32_t n, const uint8_t *s) { pal_put_scissors(PAL_CB(o), first, n, (const int32_t *)s, 8); }
-// main+0xc6d064 SetViewports(first, n, ViewportStateInfo[]: x, y, w, h, min / max depth, 0x30 bytes each): the viewports, then the depth ranges
+// main+0xb6d064 SetViewports(first, n, ViewportStateInfo[]: x, y, w, h, min / max depth, 0x30 bytes each): the viewports, then the depth ranges
 void pal_set_viewports(uint8_t *o, int32_t first, int32_t n, const uint8_t *v) {
     pal_put_viewports(PAL_CB(o), first, n, (const float *)v, 12);
     pal_put_depth_ranges(PAL_CB(o), first, n, (const float *)(v + 0x10), 12);
 }
-// main+0xd8d198 SetViewportScissorState(state): SetDepthRange(+0x20, +0x28 as doubles), viewport 0 at +0x10, scissor 0 at +0x30; then for a count +8 above 1 the
+// main+0xc8d198 SetViewportScissorState(state): SetDepthRange(+0x20, +0x28 as doubles), viewport 0 at +0x10, scissor 0 at +0x30; then for a count +8 above 1 the
 //   others from the array *(+0): n - 1 viewports {x, y, w, h}, then n - 1 depth ranges {min, max}, then n - 1 scissors {x, y, w, h}
 void pal_set_viewport_scissor(uint8_t *o, const uint8_t *st) {
     void *cb = PAL_CB(o);
@@ -150,7 +150,7 @@ void pal_set_viewport_scissor(uint8_t *o, const uint8_t *st) {
 // ---------- The state objects: nn::gfx 13.3.13's layouts are 7.3.2's (gr_exec.c apply_raster / apply_blend / apply_ds read them, as for Sword / Shield), so gr's
 //   GRC_RASTER / GRC_BLEND / GRC_DEPTH_STENCIL take them by pointer. What the game also sets and the host's NVN does not keep (sample mask, conservative raster, depth
 //   bounds) is left out as there ----------
-// main+0xc6d118 SetRasterizerState: BindPolygonState(+0), SetPolygonOffsetClamp(+0x28 factor, +0x20 units, +0x24 clamp), BindMultisampleState(+4), SetSampleMask(+0x1c)
+// main+0xb6d118 SetRasterizerState: BindPolygonState(+0), SetPolygonOffsetClamp(+0x28 factor, +0x20 units, +0x24 clamp), BindMultisampleState(+4), SetSampleMask(+0x1c)
 //   when +0x2d bit 0, SetDepthClamp(!(+0x2d bit 1)), SetRasterizerDiscard(!(+0x2d bit 2)), SetConservativeRasterEnable(+0x2d bit 3) when the command buffer's +1 bit 1
 void pal_set_rasterizer(uint8_t *o, const uint8_t *rs) {
     void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_RASTER, sizeof *g);
@@ -163,7 +163,7 @@ void pal_set_rasterizer(uint8_t *o, const uint8_t *rs) {
     GR_GFN(PV_RAST_DISCARD, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 4));
     if (o[1] & 2) GR_GFN(PV_CONSERVATIVE, void (*)(void *, uint32_t))(cb, (rs[0x2d] >> 3) & 1);
 }
-// main+0xc5b260 SetBlendState: BindBlendState for each of the +0x25 states at *(+0) (8 bytes each), BindChannelMaskState(+0xc), BindColorState(+8), SetBlendColor(+0x10)
+// main+0xb5b260 SetBlendState: BindBlendState for each of the +0x25 states at *(+0) (8 bytes each), BindChannelMaskState(+0xc), BindColorState(+8), SetBlendColor(+0x10)
 void pal_set_blend(uint8_t *o, const uint8_t *bs) {
     void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_BLEND, sizeof *g);
     if (g) { g->obj = bs; return; }
@@ -173,7 +173,7 @@ void pal_set_blend(uint8_t *o, const uint8_t *bs) {
     GR_GFN(PV_COLOR, void (*)(void *, const void *))(cb, bs + 8);
     GR_GFN(PV_BLEND_COLOR, void (*)(void *, const void *))(cb, bs + 0x10);
 }
-// main+0xc5b0c4 SetDepthStencilState: BindDepthStencilState(+0), SetStencilValueMask(both, +8), SetStencilMask(both, +0xc), SetStencilRef(back, +0x10), SetStencilRef(front,
+// main+0xb5b0c4 SetDepthStencilState: BindDepthStencilState(+0), SetStencilValueMask(both, +8), SetStencilMask(both, +0xc), SetStencilRef(back, +0x10), SetStencilRef(front,
 //   +0x14), SetDepthBounds(off, 0, 1) unless +0x1a bit 3
 void pal_set_depth_stencil(uint8_t *o, const uint8_t *ds) {
     void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_DEPTH_STENCIL, sizeof *g);
