@@ -519,8 +519,15 @@ void gr_exec_submit(const gr_list *l) {
     { static int tids[8], nt; int me = (int)gettid(), seen = 0; for (int i = 0; i < nt; i++) seen |= tids[i] == me;   // (each thread that submits, once: is the frame's work submitted from more than one?)
       if (!seen && nt < 8) { tids[nt++] = me; LOG("[gr] submissions from thread %d (%d so far)", me, nt); } }
     uint64_t d0 = g_draws, b0 = g_misses, p0 = g_passes;
+    extern void nr_pso_stats(uint64_t *, uint64_t *) __attribute__((weak)); uint64_t pm0 = 0, pn0 = 0, pm1 = 0, pn1 = 0;
+    if (nr_pso_stats) nr_pso_stats(&pm0, &pn0);
     submit_locked(l, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t2);
+    if (nr_pso_stats) {   // (a long submission: how much of it was new pipelines; the frame-pacing work's measure)
+        nr_pso_stats(&pm1, &pn1);
+        double ms = ((t2.tv_sec - t1.tv_sec) * 1e9 + (t2.tv_nsec - t1.tv_nsec)) / 1e6;
+        if (ms > 20) LOG("[gr] long submission: %.1f ms, of which %.1f ms making %llu new pipelines (%llu draws)", ms, (pn1 - pn0) / 1e6, (unsigned long long)(pm1 - pm0), (unsigned long long)(g_draws - d0));
+    }
     {   // (where a frame's time goes in gr: recording and running the lists, and waiting for another thread's submission; each 300 submissions)
         static uint64_t ns_run, ns_wait, nd, nb, np, ns_max; static int n;
         uint64_t run = (uint64_t)(t2.tv_sec - t1.tv_sec) * 1000000000ull + (uint64_t)(t2.tv_nsec - t1.tv_nsec), wait = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);

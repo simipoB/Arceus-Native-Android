@@ -5151,7 +5151,8 @@ static void pcache_save_new(void) {
         pw_stamp_after_save(0, g_pcache_disk); return; }
     pcache_save();
 }
-void nvn_vk_cache_save(void) { if (g_dev) pcache_save(); }
+__attribute__((weak)) void nr_pcache_save(void);
+void nvn_vk_cache_save(void) { if (g_dev) pcache_save(); if (nr_pcache_save) nr_pcache_save(); }   // (the native renderer's own cache too)
 void *saver(void *a) { pcache_save(); atomic_store((atomic_int *)a, 0); return NULL; }   // the app calls it when going to the background
 static void pcache_open(void) {
     const char *path = getenv("DM_VK_PCACHE"); size_t n = 0; void *d = NULL; uint64_t t0 = mono_ns();
