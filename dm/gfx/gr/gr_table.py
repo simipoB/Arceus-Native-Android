@@ -67,6 +67,18 @@ ARC1 = [
     ('arc_material_draw',       0x2aaa398),
     ('arc_tf_draw',             0x2aaa488),
     ('arc_vertex',              0x2ab91c0),
+    ('arc2_set_render_targets', 0x2ab04cc),
+    ('arc2_state',              0x2ab8290),
+    ('arc2_state_default',      0x2ab8c1c),
+    ('arc2_copy',               0x2aa4fc0),
+    ('arc2_copy_texture',       0x2a9d180),
+    ('arc2_bake',               0x2aac564),
+    ('arc2_call',               0x2aac990),
+    ('arc2_pass',               0x2abda10),
+    ('arc2_device_init',        0x2a8c2a8),
+    ('arc2_add_command_memory', 0x2a9f690),
+    ('arc2_add_control_memory', 0x2a9faf0),
+    ('arc2_fence_acquire',      0x2aa2d6c),
 ]
 # stage 2 (DM_GR=2): the same functions recording gr's own commands (each command buffer records into a gr list then: gr_rec.c gr_nvn_begin)
 ARC2 = [
@@ -80,6 +92,18 @@ ARC2 = [
     ('arc_material_draw',        0x2aaa398),
     ('arc_tf_draw',              0x2aaa488),
     ('arc_vertex',               0x2ab91c0),
+    ('arc2_set_render_targets',  0x2ab04cc),
+    ('arc2_state',               0x2ab8290),
+    ('arc2_state_default',       0x2ab8c1c),
+    ('arc2_copy',                0x2aa4fc0),
+    ('arc2_copy_texture',        0x2a9d180),
+    ('arc2_bake',                0x2aac564),
+    ('arc2_call',                0x2aac990),
+    ('arc2_pass',                0x2abda10),
+    ('arc2_device_init',         0x2a8c2a8),
+    ('arc2_add_command_memory',  0x2a9f690),
+    ('arc2_add_control_memory',  0x2a9faf0),
+    ('arc2_fence_acquire',       0x2aa2d6c),
 ]
 ARC_FILE_D = 0x2000
 # leaf functions with no prologue, checked by hand (whole functions entered only by BL at their start)

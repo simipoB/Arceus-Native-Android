@@ -20,6 +20,12 @@ void arcl_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const u
 void arc_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx); void arc_pass_clear(const uint8_t *ps, uint8_t *ctx);   // (both stages)
 void arc_material_draw(const uint8_t *ps, uint8_t *ctx); void arc_tf_draw(const uint8_t *ps, uint8_t *ctx);
 void arc_vertex(const uint8_t *obj, uint8_t *ctx);
+void arc2_set_render_targets(const uint8_t *ps, uint8_t *ctx); void arc2_state(const uint8_t *ps, uint8_t *ctx, const uint8_t *def);
+void arc2_state_default(const void *unused, uint8_t *ctx, const uint8_t *def); void arc2_copy(const uint8_t *c, uint8_t *ctx);
+void arc2_copy_texture(uint8_t *ctx, const uint8_t *se, const uint8_t *sview, const int32_t *sreg, const uint8_t *de, const uint8_t *dview, const int32_t *dreg, int32_t flags);
+void arc2_bake(uint8_t *obj, uint8_t *dev, uint64_t frame); void arc2_call(uint8_t *obj, void *unused, uint8_t *ctx, const uint8_t *def, void *x4);
+void arc2_pass(uint8_t *obj, uint8_t *out, uint32_t index, const uint8_t *flags); int arc2_device_init(uint8_t *obj, const uint8_t *cfg);
+void arc2_add_command_memory(uint8_t *cb); void arc2_add_control_memory(uint8_t *cb); void arc2_fence_acquire(uint8_t *obj);
 void pal_dispatch(uint8_t *o, uint32_t x, uint32_t y, uint32_t z); void pal_draw(uint8_t *o, int32_t prim, int32_t count, int32_t first);
 void pal_draw_instanced(uint8_t *o, int32_t prim, int32_t count, int32_t first, int32_t inst, int32_t base_inst);
 void pal_draw_indexed(uint8_t *o, int32_t prim, int32_t fmt, const uint64_t *ga, int32_t count, int32_t base_vertex);
