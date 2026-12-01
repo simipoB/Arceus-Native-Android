@@ -387,7 +387,7 @@ void pale_pass_clear(const uint8_t *ps, uint8_t *ctx) {
         else GR_GFN(PS_CLEAR_COLOR, void (*)(void *, int32_t, const float *, int32_t))(cb, idx, rgba, 0xf);   // nvnCommandBufferClearColor
     }
     int32_t sm = *(const int32_t *)(ps + 0xcc);
-    if (!ps[0xc0]) { if (sm) GR_FN(0xb59d74, void (*)(uint8_t *, int32_t, int32_t))(ctx, *(const int32_t *)(ps + 0xc8), sm); return; }
+    if (!ps[0xc0]) { if (sm) { void paleg_stencil_clear(uint8_t *, int32_t, int32_t); paleg_stencil_clear(ctx, *(const int32_t *)(ps + 0xc8), sm); } return; }   // (main+0xb59d74 ported: gr_api_pal_eng.c; it starts with no prologue, so it is reached from here)
     if (!*(const void *const *)(ctx + 0xb0)) return;
     float d = *(const float *)(ps + 0xc4); int32_t sv = sm ? *(const int32_t *)(ps + 0xc8) : 0;
     void *cb = PALE_CB(ctx); grc_clear_bound_ds *g = gr_nvn_put(cb, GRC_CLEAR_BOUND_DS, sizeof *g);

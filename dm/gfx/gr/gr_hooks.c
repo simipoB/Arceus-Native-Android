@@ -49,6 +49,26 @@ palg_pair palg_queue_create(void *self, uint8_t *dev, const int32_t *desc); palg
 void palg_queue_finalize(const uint64_t *d, uint8_t *q);
 uint32_t palg_queue_submit(uint8_t *eng, const uint8_t *hq, int32_t n, const uint64_t *cmds);
 void palg_queue_fence(uint8_t *eng, const uint8_t *hq, const uint8_t *hs); void palg_present(uint8_t *eng, const uint8_t *hq, const uint8_t *hw);
+typedef struct { uint64_t ok; void *c; } pg_pair;
+void paleg_bake(uint8_t *mat, uint8_t *G, uint64_t frame); void paleg_state(const uint8_t *st, uint8_t *ctx, const uint8_t *def);
+void paleg_blend_color(const uint8_t *st, uint8_t *ctx, const uint8_t *def); void paleg_bind_blend(uint8_t *ctx, uint32_t idx, const uint8_t *ref);
+void paleg_bind_polygon(uint8_t *ctx, const uint8_t *ref); void paleg_bind_depth_stencil(uint8_t *ctx, const uint8_t *ref);
+void paleg_bind_channel_mask(uint8_t *ctx, const uint8_t *ref); void paleg_bind_multisample(uint8_t *ctx, const uint8_t *ref);
+void paleg_state_defaults(void *unused, uint8_t *ctx, const uint8_t *def); void paleg_tf_draw(const uint8_t *d, uint8_t *ctx);
+void paleg_set_render_targets(const uint8_t *ps, uint8_t *ctx);
+void paleg_copy_tex_tex(uint8_t *ctx, const uint8_t *src, const uint8_t *sview, const int32_t *sreg, const uint8_t *dst, const uint8_t *dview, const int32_t *dreg, int32_t flags);
+void paleg_copy_buf_tex(uint8_t *ctx, const uint8_t *src, const uint64_t *off, const uint8_t *dst, const uint8_t *dview, const int32_t *reg, int32_t flags);
+void paleg_copy_tex_buf(uint8_t *ctx, const uint8_t *src, const uint8_t *sview, const int32_t *reg, const uint8_t *dst, int32_t flags);
+void paleg_copy_buf_buf(uint8_t *ctx, const uint8_t *src, const uint8_t *dst, uint64_t size, int32_t flags);
+void paleg_counter_end(const uint8_t *q, uint8_t *ctx); void paleg_counter_begin(const uint8_t *q, uint8_t *ctx); void paleg_reset_counter(uint8_t *ctx, uint32_t type);
+void paleg_draw_tf(uint8_t *ctx);
+void paleg_multi_arrays_ind_count(uint8_t *ctx, const uint8_t *ind, uint64_t off, const uint8_t *cnt, uint64_t coff, uint32_t maxn, uint32_t stride);
+void paleg_multi_elements_ind_count(uint8_t *ctx, const uint8_t *ind, uint64_t off, const uint8_t *cnt, uint64_t coff, uint32_t maxn, uint32_t stride);
+void paleg_draw_arrays_ind(uint8_t *ctx, const uint8_t *ind, uint64_t off);
+void paleg_frame_begin(uint8_t *obj, uint8_t *out, uint32_t slot, const uint8_t *flags); void paleg_call_material(uint8_t *obj, uint8_t *ctx);
+void paleg_bind_tex_list(const uint8_t *m, uint8_t *ctx, void *t); void paleg_material_pass(uint8_t *P);
+void paleg_add_command_memory(uint8_t *o); void paleg_add_control_memory(uint8_t *o);
+pg_pair paleg_cb_create(uint8_t *M, const uint64_t *A); void paleg_cb_nodes_free(uint8_t *M2, uint8_t *n);
 void pale_draw(const uint8_t *d, uint8_t *ctx); void pale_bind_ubos(const uint8_t *mat, uint8_t *ctx); void pale_bind_ssbo(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e);
 void pale_bind_textures(const uint8_t *mat, uint8_t *ctx); void pale_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid);
 void pale_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e); void pale_vertex(const uint8_t *mat, uint8_t *ctx);
@@ -85,6 +105,13 @@ const gr_hook_t *gr_hook_table(int *n, int game) {
     const char *e = getenv("DM_GR"); int mode = e ? atoi(e) : 0;
     if (mode == 2) { const char *r = getenv("DM_RENDERER");   // (gr draws on the native renderer's device: the old engine would show none of it)
         if (!r || strcmp(r, "native")) { LOG("[RED] DM_GR=2 needs DM_RENDERER=native (the game renderer draws on the native renderer): not applied"); *n = 0; return NULL; } }
-    for (unsigned i = 0; i < sizeof k_hooks / sizeof k_hooks[0]; i++) if (k_hooks[i].mode == mode && k_hooks[i].game == g) sel[k++] = k_hooks[i].h;
+    const char *off = getenv("DM_GR_OFF");   // (DM_GR_OFF=name,name: those host functions left out, the game's own run; for finding a bad port on the phone)
+    for (unsigned i = 0; i < sizeof k_hooks / sizeof k_hooks[0]; i++) {
+        if (k_hooks[i].mode != mode || k_hooks[i].game != g) continue;
+        if (off) { const char *n = k_hooks[i].h.name, *p = off; size_t ln = strlen(n); int skip = 0;
+            while ((p = strstr(p, n))) { if ((p == off || p[-1] == ',') && (p[ln] == 0 || p[ln] == ',')) { skip = 1; break; } p += ln; }
+            if (skip) { LOG("[gr] DM_GR_OFF: %s left to the game", n); continue; } }
+        sel[k++] = k_hooks[i].h;
+    }
     *n = k; return sel;
 }
