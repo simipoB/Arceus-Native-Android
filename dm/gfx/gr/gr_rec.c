@@ -322,7 +322,7 @@ void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, co
 //   CallCommands / QueueSubmitCommands ask here): its records go in as GRC_NVN (gr_nvn_alloc), a call of another list becomes GRC_CALL, and EndRecording's handle
 //   is the list. Game Freak re-records a draw object's buffer only when it changed (its ring slots' dirty bytes), so a called list keeps its serial across frames
 //   and gr can keep its secondary. Its functions then move from NVN records to gr's own commands one by one (gr_api_arc.c), as Sword / Shield's did.
-static int nvn_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); v = e && atoi(e) == 2 && g_gr_game == 3; if (v) LOG("[gr] Legends: Arceus: its NVN command buffers record into gr lists"); } return v; }
+static int nvn_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); v = e && atoi(e) == 2 && g_gr_game >= 3; if (v) LOG("[gr] %s: its NVN command buffers record into gr lists", g_gr_game == 3 ? "Legends: Arceus" : "Scarlet / Violet"); } return v; }
 enum { CBN = 1 << 15 };
 static pthread_mutex_t g_cbmu = PTHREAD_MUTEX_INITIALIZER;
 static const void *g_cbk[CBN]; static gr_list *g_cbl[CBN];

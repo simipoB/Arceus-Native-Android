@@ -20,6 +20,14 @@ void arcl_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const u
 void arc_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx); void arc_pass_clear(const uint8_t *ps, uint8_t *ctx);   // (both stages)
 void arc_material_draw(const uint8_t *ps, uint8_t *ctx); void arc_tf_draw(const uint8_t *ps, uint8_t *ctx);
 void arc_vertex(const uint8_t *obj, uint8_t *ctx);
+void pal_dispatch(uint8_t *o, uint32_t x, uint32_t y, uint32_t z); void pal_draw(uint8_t *o, int32_t prim, int32_t count, int32_t first);
+void pal_draw_instanced(uint8_t *o, int32_t prim, int32_t count, int32_t first, int32_t inst, int32_t base_inst);
+void pal_draw_indexed(uint8_t *o, int32_t prim, int32_t fmt, const uint64_t *ga, int32_t count, int32_t base_vertex);
+void pal_draw_indexed_instanced(uint8_t *o, int32_t prim, int32_t fmt, const uint64_t *ga, int32_t count, int32_t base_vertex, int32_t inst, int32_t base_inst);
+void pal_set_vertex_buffer(uint8_t *o, int32_t slot, const uint64_t *ga, uint64_t stride, uint64_t size);
+void pal_set_constant_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size);
+void pal_set_storage_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size);
+void pal_set_texture(uint8_t *o, int32_t slot, int32_t stage, const uint32_t *tex, const uint32_t *smp); void pal_set_shader(uint8_t *o, const uint8_t *sh, int32_t bits);
 // stage 2 (gr_rec.c)
 void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c); void grl_finalize(uint8_t *o, void *device); void grl_begin(uint8_t *o); void grl_end(uint8_t *o);
 void grl_dispatch(void *o, int32_t x, int32_t y, int32_t z); void grl_draw(void *o, uint32_t prim, int32_t count, int32_t first);
