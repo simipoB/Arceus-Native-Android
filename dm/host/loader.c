@@ -1079,6 +1079,7 @@ static uint32_t gr_words_check(const uint8_t *p) {
     for (int i = 0; i < 8; i++) { uint32_t w; memcpy(&w, p + 4 * i, 4);
         if ((w & 0x7c000000u) == 0x14000000u) w &= 0xfc000000u;              // B / BL
         else if ((w & 0x1f000000u) == 0x10000000u) w &= 0x9f00001fu;         // ADR / ADRP
+        else if ((w & 0xff800000u) == 0x91000000u) w &= 0xffc003ffu;         // ADD Xd, Xn, #imm (an address's low half: Sword's strings move)
         for (int b = 0; b < 4; b++) { h ^= (w >> (8 * b)) & 0xff; h *= 16777619u; } }
     return h;
 }

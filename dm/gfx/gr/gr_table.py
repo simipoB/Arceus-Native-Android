@@ -112,7 +112,7 @@ SIG2 = [   # (host, Shield main offset, Sword shift); add to both HOOKS1 and HOO
     ('sig2_nn_color_view_init', 0x18a5aa0, G), ('sig2_nn_depth_view_init', 0x18a5bc0, G),
     ('sig2_nn_device_finalize', 0x18a5dd0, G), ('sig2_nn_view_set_format', 0x18a5e30, G),
     ('sig2_nn_buffer_label', 0x18a6000, G), ('sig2_nn_sampler_label', 0x18a6020, G),
-    # ('sig2_nn_device_init', 0x18a5d00, G),   # Sword's check hash differs (a string ADD in the first 8 instructions): needs the ADD immediate masked
+    ('sig2_nn_device_init', 0x18a5d00, G),   # (a string ADD in its first 8 instructions: the check masks ADD immediates)
 ]
 HOOKS = [h + (1,) for h in HOOKS1 + SIG + SIG2] + [h + (2,) for h in HOOKS2 + SIG + SIG2]
 # Legends: Arceus 1.1.1, stage 1 (DM_GR=1): copies of Game Freak's own NVN renderer that call NVN as the game did (gr_api_arc.c). (host function, main offset)
@@ -437,6 +437,7 @@ def check(b, off):
         w = int.from_bytes(b[off + 4 * i:off + 4 * i + 4], 'little')
         if (w & 0x7c000000) == 0x14000000: w &= 0xfc000000
         elif (w & 0x1f000000) == 0x10000000: w &= 0x9f00001f
+        elif (w & 0xff800000) == 0x91000000: w &= 0xffc003ff   # (ADD Xd, Xn, #imm: the low half of an address after ADRP; Sword's strings move)
         for k in range(4): h = ((h ^ ((w >> (8 * k)) & 0xff)) * 16777619) & 0xffffffff
     return h
 
