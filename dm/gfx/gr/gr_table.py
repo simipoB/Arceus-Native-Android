@@ -101,6 +101,13 @@ PAL = [
     ('pal_set_rasterizer',         0xc6d118),
     ('pal_set_blend',              0xc5b260),
     ('pal_set_depth_stencil',      0xc5b0c4),
+    ('pale_draw',                  0xb51ef8),   # (Game Freak's engine renderer, the descendant of Legends: Arceus's: its draw executor)
+    ('pale_bind_ubos',             0xb507dc),
+    ('pale_bind_ssbo',             0xb537f0),
+    ('pale_bind_textures',         0xb50644),
+    ('pale_bind_texture',          0xb60e30),
+    ('pale_bind_image',            0xb578d0),
+    ('pale_vertex',                0xb51920),
 ]
 
 def check(b, off):
