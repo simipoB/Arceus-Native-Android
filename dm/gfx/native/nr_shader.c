@@ -170,16 +170,20 @@ static VkDescriptorType desc_type(int kind) {
 }
 static nr_prog *g_progs[1024];
 // the program a draw runs: the shaders of the programs bound per stage (NVN binds programs to some stages only: a draw may combine several), made once per combination
+static nr_prog *prog_from(nr_shader *const sh[6]);
 nr_prog *nr_prog_get(const prog_t *const bst[6]) {
     nr_shader *sh[6] = {0}; int any = 0;
     for (int st = 0; st < 6; st++) { if (!bst[st]) continue;   // (a program's shaders are numbered in the order the game gave them: each one's stage is its SPIR-V's)
         for (unsigned i = 0; i < 6; i++) { uint8_t key[8]; if (!prog_key(bst[st], i, key)) break; nr_shader *s = shader_get(key); if (s && s->stage == st) { sh[st] = s; any = 1; break; } } }
     if (!any) return NULL;
+    return prog_from(sh);
+}
+static nr_prog *prog_from(nr_shader *const sh[6]) {   // (one program per combination of shaders, made once)
     uint32_t h = key_hash_p(sh) & 1023;
     pthread_mutex_lock(&g_shmu);
-    for (nr_prog *o = g_progs[h]; o; o = o->next) if (!memcmp(o->sh, sh, sizeof sh)) { pthread_mutex_unlock(&g_shmu); return o; }
+    for (nr_prog *o = g_progs[h]; o; o = o->next) if (!memcmp(o->sh, sh, 6 * sizeof *sh)) { pthread_mutex_unlock(&g_shmu); return o; }
     pthread_mutex_unlock(&g_shmu);
-    nr_prog *o = calloc(1, sizeof *o); memcpy(o->sh, sh, sizeof sh);
+    nr_prog *o = calloc(1, sizeof *o); memcpy(o->sh, sh, 6 * sizeof *sh);
     o->compute = o->sh[5] != NULL;
     VkDescriptorSetLayoutBinding b[384]; uint32_t n = 0;
     for (int st = 0; st < 6; st++) { nr_shader *s = o->sh[st]; if (!s) continue;
@@ -205,6 +209,7 @@ static VkPipelineCache g_pcache;
 #include <stdatomic.h>
 #include <time.h>
 static _Atomic uint64_t g_pso_made, g_pso_ns, g_pso_unsaved; static _Atomic int g_pc_saving; static uint64_t g_pc_last_ns; static size_t g_pc_disk;
+static void prewarm_start(void); static void j_save(void);
 static uint64_t pc_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static const char *pc_path(char *b, size_t n) {
     const char *e = getenv("DM_NR_PCACHE"); if (e && !strcmp(e, "0")) return NULL;
@@ -217,6 +222,7 @@ static void pc_open(void) {
     if (nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache)) { ci.initialDataSize = 0; ci.pInitialData = NULL; nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache); n = 0; }   // (another driver's: start empty)
     free(d); g_pc_disk = n; g_pc_last_ns = pc_now();
     if (path) NLOG("pipeline cache: %.1f MB from %s (%.0f ms)", n / 1048576.0, path, (pc_now() - t0) / 1e6);
+    prewarm_start();
 }
 static void *pc_save_main(void *a) {
     (void)a; char pb[1100]; const char *path = pc_path(pb, sizeof pb); uint64_t t0 = pc_now(); size_t n = 0;
@@ -226,6 +232,7 @@ static void *pc_save_main(void *a) {
             char tmp[1110]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
             if (f) { int ok = fwrite(d, 1, n, f) == n; ok &= !fclose(f); if (ok && !rename(tmp, path)) { g_pc_disk = n; NLOG("pipeline cache saved: %.1f MB in %.0f ms (on its own thread)", n / 1048576.0, (pc_now() - t0) / 1e6); } } }
         free(d); }
+    j_save();
     atomic_store(&g_pc_saving, 0); return NULL;
 }
 static void pc_save_async(void) {
@@ -234,6 +241,54 @@ static void pc_save_async(void) {
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&t, &at, pc_save_main, NULL)) atomic_store(&g_pc_saving, 0);
     pthread_attr_destroy(&at);
+}
+// The pipeline list (the cache path's ".list"): each pipeline this renderer made, its key with the program as its shaders' keys. Saved with the cache; at the next start
+//   a thread of its own makes them all again (through the cache: milliseconds each), from the first pipeline on, so an area's pipelines are there before the game
+//   first draws it (the first sight of an area then costs no hitch either, after the first run). DM_NR_PREWARM=0 leaves the prewarm out
+typedef struct { char magic[4]; uint32_t ver, size, pad; } jhdr;
+typedef struct { uint8_t key[6][8]; uint8_t has, pad[7]; nr_pkey k; } jrec;
+static jrec *g_j; static size_t g_nj, g_cj; static pthread_mutex_t g_jmu = PTHREAD_MUTEX_INITIALIZER; static __thread int t_prewarm;
+static void j_add(const nr_pkey *k) {   // (a new pipeline: into the list, unless the prewarm made it from the list)
+    if (t_prewarm || !k->prog) return;
+    jrec r; memset(&r, 0, sizeof r); r.k = *k; r.k.prog = NULL;
+    for (int i = 0; i < 6; i++) if (k->prog->sh[i]) { memcpy(r.key[i], k->prog->sh[i]->key, 8); r.has |= (uint8_t)(1u << i); }
+    pthread_mutex_lock(&g_jmu);
+    if (g_nj == g_cj) { size_t c = g_cj ? g_cj * 2 : 1024; jrec *n = realloc(g_j, c * sizeof *n); if (!n) { pthread_mutex_unlock(&g_jmu); return; } g_j = n; g_cj = c; }
+    g_j[g_nj++] = r; pthread_mutex_unlock(&g_jmu);
+}
+static void j_path(char *b, size_t n) { char pb[1100]; const char *p = pc_path(pb, sizeof pb); if (p) snprintf(b, n, "%s.list", p); else b[0] = 0; }
+static void j_save(void) {
+    char path[1200]; j_path(path, sizeof path); if (!path[0]) return;
+    pthread_mutex_lock(&g_jmu); size_t n = g_nj; jrec *c = n ? malloc(n * sizeof *c) : NULL; if (c) memcpy(c, g_j, n * sizeof *c); pthread_mutex_unlock(&g_jmu);
+    if (!c) return;
+    char tmp[1210]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
+    if (f) { jhdr h = { { 'N', 'R', 'P', 'L' }, 1, (uint32_t)sizeof(jrec), 0 }; int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(c, sizeof *c, n, f) == n; ok &= !fclose(f); if (ok) rename(tmp, path); }
+    free(c);
+}
+static VkPipeline nr_pso_find(const nr_pkey *k);
+static void *prewarm_main(void *a) {
+    (void)a; t_prewarm = 1;
+    char path[1200]; j_path(path, sizeof path); FILE *f = path[0] ? fopen(path, "rb") : NULL; if (!f) return NULL;
+    jhdr h; if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "NRPL", 4) || h.ver != 1 || h.size != sizeof(jrec)) { fclose(f); NLOG("pipeline list %s: another version's: not used", path); return NULL; }
+    uint64_t t0 = pc_now(); size_t made = 0, skipped = 0; jrec r;
+    while (fread(&r, sizeof r, 1, f) == 1) {
+        pthread_mutex_lock(&g_jmu);   // (kept in the list: the next save writes it again)
+        if (g_nj == g_cj) { size_t c = g_cj ? g_cj * 2 : 1024; jrec *n = realloc(g_j, c * sizeof *n); if (n) { g_j = n; g_cj = c; } }
+        if (g_nj < g_cj) g_j[g_nj++] = r;
+        pthread_mutex_unlock(&g_jmu);
+        nr_shader *sh[6] = { 0 }; int ok = 1;
+        for (int i = 0; i < 6 && ok; i++) if (r.has >> i & 1) { sh[i] = shader_get(r.key[i]); ok = sh[i] != NULL; }
+        nr_prog *pr = ok ? prog_from(sh) : NULL; if (!pr) { skipped++; continue; }
+        r.k.prog = pr; if (nr_pso_find(&r.k)) made++; else skipped++;
+    }
+    fclose(f);
+    NLOG("pipeline prewarm: %zu pipelines made again in %.0f ms on its own thread (%zu skipped: a shader no longer there)", made, (pc_now() - t0) / 1e6, skipped);
+    return NULL;
+}
+static void prewarm_start(void) {
+    const char *e = getenv("DM_NR_PREWARM"); if (e && !strcmp(e, "0")) return;
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &at, prewarm_main, NULL); pthread_attr_destroy(&at);
 }
 void nr_pcache_save(void);
 void nr_pcache_save(void) { if (g_pcache && !atomic_exchange(&g_pc_saving, 1)) pc_save_main(NULL); }   // (the app going to the background: written now)
@@ -263,7 +318,12 @@ static VkBlendOp bop(int e) { switch (e) { case 2: return VK_BLEND_OP_SUBTRACT; 
 // IDs and packed normals). A variant per shader, dropped inputs and integer targets, kept
 typedef struct fvar { nr_shader *fs; uint64_t drop; uint32_t um, sm; VkShaderModule m; struct fvar *next; } fvar;
 static fvar *g_fvars;
-static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {
+static VkShaderModule frag_module_locked(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]);
+static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {   // (the variant list is shared with the prewarm's thread)
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
+    VkShaderModule m = frag_module_locked(fs, written, cfmt); pthread_mutex_unlock(&mu); return m;
+}
+static VkShaderModule frag_module_locked(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {
     uint64_t drop = fs->in_mask & ~written; uint32_t um = 0, sm = 0;
     for (int i = 0; i < 8; i++) { int c = cfmt[i] ? nr_fmt_is_int((VkFormat)cfmt[i]) : 0; if (c && fs->out_cls[i] == 0) { if (c == 1) um |= 1u << i; else sm |= 1u << i; } }
     if ((!drop && !um && !sm) || !fs->code) return fs->mod;
@@ -372,6 +432,7 @@ static VkPipeline nr_pso_find(const nr_pkey *k) {
     for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) { pthread_mutex_unlock(&g_shmu); return e->p; }
     pthread_mutex_unlock(&g_shmu);
     VkPipeline p = pso_make(k);
+    if (p) j_add(k);
     pent *e = calloc(1, sizeof *e); e->k = *k; e->p = p;
     pthread_mutex_lock(&g_shmu); e->next = g_ps[h]; g_ps[h] = e; g_npso++; pthread_mutex_unlock(&g_shmu);
     return p;
