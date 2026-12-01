@@ -54,7 +54,20 @@ HOOKS2 = [
     ('grl_copy_image',               0x189d470, G), ('grl_buffer_to_image',        0x189d600, G),
     ('grl_image_to_buffer',          0x189d7e0, G), ('grl_blit',                   0x189d9c0, G),
 ]
-HOOKS = [h + (1,) for h in HOOKS1] + [h + (2,) for h in HOOKS2]
+# Silicon Studio's SiGfx (main+0x4f7000..0x562000, the same offsets in Sword): host code for both stages (gr_api_sigfx.c)
+SIG = [
+    ('sig_begin', 0x53bc30, 0), ('sig_end', 0x53be50, 0), ('sig_cl_end_recording', 0x53a840, 0), ('sig_cl_add_memory', 0x53a7a0, 0),
+    ('sig_begin_pass', 0x53bef0, 0), ('sig_flush', 0x53c3f0, 0), ('sig_flush_override', 0x53f880, 0), ('sig_texture_handles', 0x53ff20, 0),
+    ('sig_draw', 0x540130, 0), ('sig_draw_indexed', 0x540270, 0), ('sig_draw_indexed_indirect', 0x5403d0, 0), ('sig_dispatch', 0x540470, 0),
+    ('sig_marker', 0x540670, 0), ('sig_query_begin', 0x5408f0, 0), ('sig_query_end', 0x540940, 0), ('sig_clear_textures', 0x541f10, 0),
+    ('sig_set_texture_pool', 0x541eb0, 0), ('sig_set_sampler_pool', 0x541ed0, 0), ('sig_pool_set_texture', 0x552140, 0), ('sig_pool_set_sampler', 0x552900, 0),
+    ('sig_copy_resource', 0x540eb0, 0), ('sig_buffer_flush', 0x5389c0, 0),
+    ('sig_queue_submit', 0x54e3e0, 0), ('sig_queue_fence', 0x54e550, 0), ('sig_queue_wait', 0x54e5d0, 0),
+    ('sig_queue_finalize', 0x54dbe0, 0), ('sig_queue_syncs', 0x54e120, 0), ('sig_queue_init', 0x54dee0, 0),
+    ('sig_cl_finalize', 0x539cf0, 0), ('sig_cl_init', 0x53a0b0, 0), ('sig_cl_memory_callback', 0x53a3c0, 0),
+    ('sig_cc_dtor', 0x54d550, 0), ('sig_cc_delete', 0x54d630, 0), ('sig_cc_init', 0x54d710, 0),
+]
+HOOKS = [h + (1,) for h in HOOKS1 + SIG] + [h + (2,) for h in HOOKS2 + SIG]
 # Legends: Arceus 1.1.1, stage 1 (DM_GR=1): copies of Game Freak's own NVN renderer that call NVN as the game did (gr_api_arc.c). (host function, main offset)
 ARC1 = [
     ('arc_bind_uniform_buffer', 0x2a9cd4c),

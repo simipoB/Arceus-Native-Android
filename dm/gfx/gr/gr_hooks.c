@@ -20,6 +20,21 @@ void arcl_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const u
 void arc_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx); void arc_pass_clear(const uint8_t *ps, uint8_t *ctx);   // (both stages)
 void arc_material_draw(const uint8_t *ps, uint8_t *ctx); void arc_tf_draw(const uint8_t *ps, uint8_t *ctx);
 void arc_vertex(const uint8_t *obj, uint8_t *ctx);
+void sig_cl_add_memory(uint8_t *cl); void sig_cl_end_recording(uint8_t *cl); int sig_begin(uint8_t *ctx, uint8_t *cl); int sig_end(uint8_t *ctx);
+void sig_begin_pass(uint8_t *ctx, uint8_t *rp, const uint8_t *clr); void sig_flush(uint8_t *ctx); void sig_flush_override(uint8_t *ctx);
+void sig_texture_handles(uint8_t *ctx, void *dev, uint8_t *tr, uint8_t *sr, uint64_t *h, uint8_t *out);
+int sig_draw(uint8_t *ctx, int32_t count, int32_t first, int32_t inst, int32_t base_inst);
+int sig_draw_indexed(uint8_t *ctx, int32_t count, int32_t first, int32_t base_vertex, int32_t inst, int32_t base_inst);
+int sig_draw_indexed_indirect(uint8_t *ctx, uint8_t *args); int sig_dispatch(uint8_t *ctx, uint32_t x, uint32_t y, uint32_t z);
+void sig_marker(uint8_t *ctx, void *name); int sig_query_begin(uint8_t *ctx, const uint8_t *q); int sig_query_end(uint8_t *ctx, const uint8_t *q);
+void sig_clear_textures(uint8_t *ctx, uint32_t stages, int32_t first, int32_t count);
+void sig_set_texture_pool(uint8_t *ctx, void *pool); void sig_set_sampler_pool(uint8_t *ctx, void *pool);
+void sig_pool_set_texture(const uint8_t *po, void *cb); void sig_pool_set_sampler(const uint8_t *po, void *cb);
+int sig_copy_resource(uint8_t *ctx, uint8_t *dst, uint8_t *src); void sig_buffer_flush(uint8_t *buf);
+int sig_queue_submit(uint8_t *q, int32_t n, uint8_t *const *cls); int32_t sig_queue_fence(uint8_t *q); int sig_queue_wait(uint8_t *q, uint32_t idx);
+void sig_queue_finalize(uint8_t *q); int sig_queue_syncs(uint8_t *q); int sig_queue_init(uint8_t *q);
+void sig_cl_finalize(uint8_t *cl); int sig_cl_init(uint8_t *cl, int32_t kind); void sig_cl_memory_callback(void *cb, int32_t event, uint64_t size, uint8_t *cl);
+void sig_cc_dtor(uint8_t *c); void sig_cc_delete(uint8_t *c); int sig_cc_init(uint8_t *c, int32_t kind);
 void arc2_set_render_targets(const uint8_t *ps, uint8_t *ctx); void arc2_state(const uint8_t *ps, uint8_t *ctx, const uint8_t *def);
 void arc2_state_default(const void *unused, uint8_t *ctx, const uint8_t *def); void arc2_copy(const uint8_t *c, uint8_t *ctx);
 void arc2_copy_texture(uint8_t *ctx, const uint8_t *se, const uint8_t *sview, const int32_t *sreg, const uint8_t *de, const uint8_t *dview, const int32_t *dreg, int32_t flags);

@@ -103,16 +103,24 @@ static void reg_set(const void *cb, gr_list *l) {   // l NULL: remove
 }
 static int nvn_mode(void); static gr_list *cb_list(const void *cb, int make);
 uint8_t *gr_nvn_alloc(void *cb, uint32_t size);
-uint8_t *gr_nvn_alloc(void *cb, uint32_t size) {
-    if (nvn_mode()) { gr_list *l = cb_list(cb, 0); return l && l->recording ? put(l, GRC_NVN, sizeof(grc_hdr) + size) : NULL; }   // (Legends: Arceus: every command buffer, below)
-    if (!atomic_load_explicit(&g_nreg, memory_order_relaxed)) return NULL;
-    pthread_mutex_lock(&g_reg_mu);
-    uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
-    while (k < RN && g_reg_cb[s]) { if (g_reg_cb[s] == cb) { l = g_reg_l[s]; break; } s = (s + 1) & (RN - 1); k++; }
-    uint8_t *p = l && l->recording ? put(l, GRC_NVN, sizeof(grc_hdr) + size) : NULL;
-    pthread_mutex_unlock(&g_reg_mu);
-    return p;
+// the list the command buffer records into: an nn::gfx object's own (registered by grl_begin) first, else its own NVN list (nvn_mode: every command buffer).
+//   rec_put(): room for a record of size payload bytes in it, NULL when it is not recording into gr
+static void *rec_put(void *cb, uint16_t op, uint32_t size) {
+    if (atomic_load_explicit(&g_nreg, memory_order_relaxed)) {
+        pthread_mutex_lock(&g_reg_mu);
+        uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
+        while (k < RN && g_reg_cb[s]) { if (g_reg_cb[s] == cb) { l = g_reg_l[s]; break; } s = (s + 1) & (RN - 1); k++; }
+        uint8_t *p = NULL;
+        if (l && l->recording) { if (op == GRC_DRAW || op == GRC_DRAW_INDEXED) l->ndraw++; p = put(l, op, sizeof(grc_hdr) + size); }
+        pthread_mutex_unlock(&g_reg_mu);
+        if (l) return p;
+    }
+    if (!nvn_mode()) return NULL;
+    gr_list *l = cb_list(cb, 0); if (!l || !l->recording) return NULL;
+    if (op == GRC_DRAW || op == GRC_DRAW_INDEXED) l->ndraw++;
+    return put(l, op, sizeof(grc_hdr) + size);
 }
+uint8_t *gr_nvn_alloc(void *cb, uint32_t size) { return rec_put(cb, GRC_NVN, size); }
 
 // main+0x189cbf0: begin recording (the object's list is reused: its chunks stay; a new serial)
 void grl_begin(uint8_t *o) {
@@ -322,7 +330,9 @@ void grl_blit(void *o, const void *dst, const int32_t *dreg, const void *src, co
 //   CallCommands / QueueSubmitCommands ask here): its records go in as GRC_NVN (gr_nvn_alloc), a call of another list becomes GRC_CALL, and EndRecording's handle
 //   is the list. Game Freak re-records a draw object's buffer only when it changed (its ring slots' dirty bytes), so a called list keeps its serial across frames
 //   and gr can keep its secondary. Its functions then move from NVN records to gr's own commands one by one (gr_api_arc.c), as Sword / Shield's did.
-static int nvn_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); v = e && atoi(e) == 2 && g_gr_game >= 3; if (v) LOG("[gr] %s: its NVN command buffers record into gr lists", g_gr_game == 3 ? "Legends: Arceus" : "Scarlet / Violet"); } return v; }
+static int nvn_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); const char *sg = getenv("DM_GR_SIGFX");   // (Sword / Shield: SiGfx's own NVN command buffers too; DM_GR_SIGFX=0 leaves them to the old engine)
+        v = e && atoi(e) == 2 && (g_gr_game >= 3 || (g_gr_game >= 1 && !(sg && !strcmp(sg, "0"))));
+        if (v) LOG("[gr] %s: its NVN command buffers record into gr lists", g_gr_game == 3 ? "Legends: Arceus" : g_gr_game == 4 ? "Scarlet / Violet" : "Sword / Shield (SiGfx)"); } return v; }
 enum { CBN = 1 << 15 };
 static pthread_mutex_t g_cbmu = PTHREAD_MUTEX_INITIALIZER;
 static const void *g_cbk[CBN]; static gr_list *g_cbl[CBN];
@@ -385,11 +395,16 @@ int gr_nvn_submit(int n, const uint64_t *h) {
 int gr_nvn_mode(void) { return nvn_mode(); }
 int gr_stage2(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); v = e && atoi(e) == 2; } return v; }   // (DM_GR=2 on Legends: Arceus / Scarlet / Violet: every command buffer records into gr)
 int gr_nvn_recording(void *cb);   // (the command buffer records into a gr list now: gr_nvn_put would give room)
-int gr_nvn_recording(void *cb) { if (!nvn_mode()) return 0; gr_list *l = cb_list(cb, 0); return l && l->recording; }
-void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload);
-void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload) {
-    if (!nvn_mode()) return NULL;
-    gr_list *l = cb_list(cb, 0); if (!l || !l->recording) return NULL;
-    if (op == GRC_DRAW || op == GRC_DRAW_INDEXED) l->ndraw++;
-    return put(l, op, sizeof(grc_hdr) + payload);
+int gr_nvn_recording(void *cb) {
+    if (atomic_load_explicit(&g_nreg, memory_order_relaxed)) {
+        pthread_mutex_lock(&g_reg_mu);
+        uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
+        while (k < RN && g_reg_cb[s]) { if (g_reg_cb[s] == cb) { l = g_reg_l[s]; break; } s = (s + 1) & (RN - 1); k++; }
+        int r = l && l->recording; pthread_mutex_unlock(&g_reg_mu);
+        if (l) return r;
+    }
+    if (!nvn_mode()) return 0;
+    gr_list *l = cb_list(cb, 0); return l && l->recording;
 }
+void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload);
+void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload) { return rec_put(cb, op, payload); }
