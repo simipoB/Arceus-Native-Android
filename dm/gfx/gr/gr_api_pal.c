@@ -16,6 +16,9 @@ void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload); int gr_nvn_recording(
 enum {
     PV_DISPATCH = 0x4700308, PV_DRAW_ARRAYS = 0x47002a0, PV_DRAW_ARRAYS_INST = 0x47002b8, PV_DRAW_ELEM_BV = 0x47002b0, PV_DRAW_ELEM_INST = 0x47002c0,
     PV_VATTR = 0x47001c0, PV_VSTREAM = 0x47001c8, PV_VIEWPORTS = 0x4700320, PV_SCISSORS = 0x4700338, PV_DEPTH_RANGE = 0x4700340, PV_DEPTH_RANGES = 0x4700350,
+    PV_POLY = 0x47001b0, PV_POLY_OFFSET = 0x47003c8, PV_MS = 0x47001a8, PV_SAMPLE_MASK = 0x47003d8, PV_DEPTH_CLAMP = 0x47003e8, PV_RAST_DISCARD = 0x47003e0,
+    PV_CONSERVATIVE = 0x47003f0, PV_BLEND = 0x4700190, PV_CHMASK = 0x4700198, PV_COLOR = 0x47001a0, PV_BLEND_COLOR = 0x47003b0, PV_DS = 0x47001b8,
+    PV_ST_VMASK = 0x4700398, PV_ST_WMASK = 0x47003a0, PV_ST_REF = 0x47003a8, PV_DEPTH_BOUNDS = 0x4700348,
     PV_BIND_PROGRAM = 0x47001d0, PV_BIND_VBUF = 0x47001d8, PV_TEX_HANDLE = 0x46ff650, PV_BIND_TEX = 0x4700228, PV_BIND_UBO = 0x47001e8, PV_BIND_SSBO = 0x4700210,
 };
 static uint32_t pal_prim(int32_t p) { return GR_FN(0x8f1388, uint32_t (*)(int32_t))(p); }
@@ -142,4 +145,43 @@ void pal_set_viewport_scissor(uint8_t *o, const uint8_t *st) {
     pal_put_viewports(cb, 1, (int32_t)m, (const float *)a, 4);
     pal_put_depth_ranges(cb, 1, (int32_t)m, (const float *)dr, 2);
     pal_put_scissors(cb, 1, (int32_t)m, (const int32_t *)sc, 4);
+}
+
+// ---------- The state objects: nn::gfx 13.3.13's layouts are 7.3.2's (gr_exec.c apply_raster / apply_blend / apply_ds read them, as for Sword / Shield), so gr's
+//   GRC_RASTER / GRC_BLEND / GRC_DEPTH_STENCIL take them by pointer. What the game also sets and the host's NVN does not keep (sample mask, conservative raster, depth
+//   bounds) is left out as there ----------
+// main+0xc6d118 SetRasterizerState: BindPolygonState(+0), SetPolygonOffsetClamp(+0x28 factor, +0x20 units, +0x24 clamp), BindMultisampleState(+4), SetSampleMask(+0x1c)
+//   when +0x2d bit 0, SetDepthClamp(!(+0x2d bit 1)), SetRasterizerDiscard(!(+0x2d bit 2)), SetConservativeRasterEnable(+0x2d bit 3) when the command buffer's +1 bit 1
+void pal_set_rasterizer(uint8_t *o, const uint8_t *rs) {
+    void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_RASTER, sizeof *g);
+    if (g) { g->obj = rs; return; }
+    GR_GFN(PV_POLY, void (*)(void *, const void *))(cb, rs);
+    GR_GFN(PV_POLY_OFFSET, void (*)(void *, float, float, float))(cb, *(const float *)(rs + 0x28), *(const float *)(rs + 0x20), *(const float *)(rs + 0x24));
+    GR_GFN(PV_MS, void (*)(void *, const void *))(cb, rs + 4);
+    if (rs[0x2d] & 1) GR_GFN(PV_SAMPLE_MASK, void (*)(void *, uint32_t))(cb, *(const uint32_t *)(rs + 0x1c));
+    GR_GFN(PV_DEPTH_CLAMP, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 2));
+    GR_GFN(PV_RAST_DISCARD, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 4));
+    if (o[1] & 2) GR_GFN(PV_CONSERVATIVE, void (*)(void *, uint32_t))(cb, (rs[0x2d] >> 3) & 1);
+}
+// main+0xc5b260 SetBlendState: BindBlendState for each of the +0x25 states at *(+0) (8 bytes each), BindChannelMaskState(+0xc), BindColorState(+8), SetBlendColor(+0x10)
+void pal_set_blend(uint8_t *o, const uint8_t *bs) {
+    void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_BLEND, sizeof *g);
+    if (g) { g->obj = bs; return; }
+    const uint8_t *b = *(const uint8_t *const *)bs;
+    for (int i = 0; i < bs[0x25]; i++) GR_GFN(PV_BLEND, void (*)(void *, const void *))(cb, b + 8 * i);
+    GR_GFN(PV_CHMASK, void (*)(void *, const void *))(cb, bs + 0xc);
+    GR_GFN(PV_COLOR, void (*)(void *, const void *))(cb, bs + 8);
+    GR_GFN(PV_BLEND_COLOR, void (*)(void *, const void *))(cb, bs + 0x10);
+}
+// main+0xc5b0c4 SetDepthStencilState: BindDepthStencilState(+0), SetStencilValueMask(both, +8), SetStencilMask(both, +0xc), SetStencilRef(back, +0x10), SetStencilRef(front,
+//   +0x14), SetDepthBounds(off, 0, 1) unless +0x1a bit 3
+void pal_set_depth_stencil(uint8_t *o, const uint8_t *ds) {
+    void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_DEPTH_STENCIL, sizeof *g);
+    if (g) { g->obj = ds; return; }
+    GR_GFN(PV_DS, void (*)(void *, const void *))(cb, ds);
+    GR_GFN(PV_ST_VMASK, void (*)(void *, uint32_t, uint32_t))(cb, 3, *(const uint32_t *)(ds + 8));
+    GR_GFN(PV_ST_WMASK, void (*)(void *, uint32_t, uint32_t))(cb, 3, *(const uint32_t *)(ds + 0xc));
+    GR_GFN(PV_ST_REF, void (*)(void *, uint32_t, uint32_t))(cb, 2, *(const uint32_t *)(ds + 0x10));
+    GR_GFN(PV_ST_REF, void (*)(void *, uint32_t, uint32_t))(cb, 1, *(const uint32_t *)(ds + 0x14));
+    if (!(ds[0x1a] & 8)) GR_GFN(PV_DEPTH_BOUNDS, void (*)(void *, uint32_t, float, float))(cb, 0, 0.0f, 1.0f);
 }

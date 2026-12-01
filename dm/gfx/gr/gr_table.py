@@ -98,6 +98,9 @@ PAL = [
     ('pal_set_scissors',           0xc6cf4c),
     ('pal_set_viewports',          0xc6d064),
     ('pal_set_viewport_scissor',   0xd8d198),
+    ('pal_set_rasterizer',         0xc6d118),
+    ('pal_set_blend',              0xc5b260),
+    ('pal_set_depth_stencil',      0xc5b0c4),
 ]
 
 def check(b, off):
