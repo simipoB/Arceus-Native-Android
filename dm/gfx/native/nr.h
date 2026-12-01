@@ -157,6 +157,10 @@ void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: cont
 VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt);   // a view's usages in format fmt (nr_view_get: a reinterpreting view has only its own format's)
 VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect);
 VkFormat nr_vkfmt(int nvn_format, uint8_t swz[4]);
+// BC textures on a GPU without them (nr_tex.c): the kind a format converts as (0: none), its blocks converted into staging, the totals so far
+int nr_bc_kind(int nvn_format);
+void *nr_bc_stage(int nvn_format, const uint8_t *src, size_t pitch, size_t slice, uint32_t w, uint32_t h, uint32_t z, VkBuffer *b, VkDeviceSize *o, uint32_t *rowlen, uint32_t *imgh);
+void nr_bc_stats(uint64_t *levels, uint64_t *ns);
 int nr_fmt_is_int(VkFormat f);                  // 0 float / normalized, 1 uint, 2 sint
 int nr_fmt_depth(VkFormat f), nr_fmt_stencil(VkFormat f);
 // ---------- Render passes in place of dynamic rendering (nr_rp.c; DM_NR_RENDERPASS, Adreno by default, only with imageless framebuffers) ----------

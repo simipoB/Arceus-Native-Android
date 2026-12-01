@@ -518,6 +518,20 @@ static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
     VkBuffer b; VkDeviceSize o; if (!nr_pool_buf(c->src, &b, &o, NULL)) { NRED_ONCE(92, "a texture copy whose buffer is in no pool"); return; }
     if (row % bpb || img % row) { NRED_ONCE(93, "a texture copy pitch not a whole number of blocks"); return; }
     if (!to_buffer) { nr_img_ready(x, c->tex); nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);
+    if (nr_bc_kind(c->tex->d.format)) {   // BC on a GPU without it: the blocks read from the game's memory and converted (nr_bc_stage), layer by layer; none read back
+        if (to_buffer) { NRED_ONCE(96, "a BC texture copied into a buffer on a GPU without BC: not done"); return; }
+        outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
+        int nl = x->is3d ? 1 : nz; uint32_t zz = x->is3d ? (uint32_t)nz : 1;
+        for (int s = 0; s < nl; s++) {
+            VkBuffer sb; VkDeviceSize so; uint32_t rl, ih;
+            if (!nr_bc_stage(c->tex->d.format, (const uint8_t *)(uintptr_t)c->src + (size_t)s * img, row, img, (uint32_t)c->r.width, (uint32_t)c->r.height, zz, &sb, &so, &rl, &ih)) break;
+            VkBufferImageCopy rg = { .bufferOffset = so, .bufferRowLength = rl, .bufferImageHeight = ih,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, x->is3d ? 0 : layer0 + (uint32_t)c->r.zoffset + (uint32_t)s, 1 },
+                .imageOffset = { c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, .imageExtent = { (uint32_t)c->r.width, (uint32_t)c->r.height, zz } };
+            nrv.vkCmdCopyBufferToImage(cb, sb, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        }
+        nr_barrier_all(cb); return;
+    }
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageAspectFlags asp = x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = (uint32_t)(row / bpb * bw), .bufferImageHeight = (uint32_t)(img / row * bh),
@@ -535,6 +549,8 @@ static void copy_t2t(const p_copy_t2t *c) {
     int snz = c->sr.depth ? c->sr.depth : 1, dnz = c->dr.depth ? c->dr.depth : 1;
     if (getenv("DM_NR_LOGCOPY")) NLOG("copy %ux%u fmt %d lvl %u -> %ux%u fmt %d lvl %u: region %d,%d %dx%d -> %d,%d %dx%d flags %#x", s->w, s->h, s->fmt, sl, d->w, d->h, d->fmt, dl,
         c->sr.xoffset, c->sr.yoffset, c->sr.width, c->sr.height, c->dr.xoffset, c->dr.yoffset, c->dr.width, c->dr.height, c->flags);
+    if ((nr_bc_kind(c->src->d.format) || nr_bc_kind(c->dst->d.format)) && s->fmt != d->fmt) {   // (blocks into or out of a converted BC texture: the formats no longer match)
+        NRED_ONCE(97, "a copy between a BC texture and another format on a GPU without BC: not done"); return; }
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageSubresourceLayers ss = { sa, sl, s->is3d ? 0 : sy + (uint32_t)c->sr.zoffset, s->is3d ? 1 : (uint32_t)snz }, ds = { da, dl, d->is3d ? 0 : dy + (uint32_t)c->dr.zoffset, d->is3d ? 1 : (uint32_t)dnz };
     if (c->flags & DM_COPY_RESOLVE) {

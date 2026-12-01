@@ -151,6 +151,7 @@ static void init_once(void) {
     N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
     N.imageless = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.imagelessFramebuffer;   // (nr_rp.c: render passes only with it)
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
+    if (getenv("DM_VK_NO_BC") && atoi(getenv("DM_VK_NO_BC"))) f2.features.textureCompressionBC = VK_FALSE;   // (the converted route on any GPU, as the older engine's switch)
     N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
     N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader; N.vstores = f2.features.vertexPipelineStoresAndAtomics;
@@ -170,10 +171,14 @@ static void init_once(void) {
     NLOG("device %s (Vulkan %u.%u.%u, driver %#x): pools %s, GL depth %s, 8-bit indices %s, BC %s",
          N.props.deviceName, VK_VERSION_MAJOR(N.props.apiVersion), VK_VERSION_MINOR(N.props.apiVersion), VK_VERSION_PATCH(N.props.apiVersion), N.props.driverVersion,
          N.host_import ? "imported where the game put them" : nr_pool_fd_route() == 1 ? "the driver's memory mapped over them" : nr_pool_fd_route() == 2 ? "dma-bufs from Android's heap mapped over them" : "[RED] no route: nothing drawn",
-         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : "[RED] not supported yet");
+         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : "converted (below)");
     {   // the format table (dm/gfx/tex/nvn_fmt_vk.c) told what this device has: 24-bit depth where it renders to it, BC textures
         VkFormatProperties a, b; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_X8_D24_UNORM_PACK32, &a); nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_D24_UNORM_S8_UINT, &b);
         nvn_fmt_vk_depth24(!!(a.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT), !!(b.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
+        // no BC: transcoded into ETC2 / EAC (or ASTC) where the GPU has them, a quarter of the memory of decoded RGBA8 (DM_VK_BC_TRANSCODE=off: decoded), as the older engine does
+        { const char *tc = getenv("DM_VK_BC_TRANSCODE"); int etc = !N.has_bc && f2.features.textureCompressionETC2 && !(tc && !strcmp(tc, "off"));
+          nvn_fmt_vk_etc(etc, f2.features.textureCompressionASTC_LDR);
+          if (!N.has_bc) NLOG("BC textures: %s on the CPU", etc ? (f2.features.textureCompressionASTC_LDR ? "transcoded into ETC2 / EAC / ASTC" : "transcoded into ETC2 / EAC") : "decoded"); }
         nvn_fmt_vk_bc(N.has_bc);
     }
     void *m;

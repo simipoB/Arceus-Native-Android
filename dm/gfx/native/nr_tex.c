@@ -2,7 +2,11 @@
 #include "nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/nvn_deswizzle.h"
+#include "../tex/bc_decode.h"
+#include "../tex/etc_encode.h"
+#include "../tex/tex_cache.h"
 #include "nvn_tex.h"
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -165,6 +169,36 @@ void nr_tex_init(const tex_t *t) {
 }
 void nr_tex_release(tex_t *t) { (void)t; }   // (images stay with their storage: freed with the pool, not yet)
 
+// ---------- BC textures on a GPU without them (Mali, PowerVR, some Xclipse / older Adreno drivers) ----------
+// nvn_fmt_vk_bc(0) made such formats plain (RGBA8 / R8 / RG8 / RGBA16F), or ETC2 / EAC / ASTC where nvn_fmt_vk_etc is on: the blocks are converted on the CPU into
+// the staging the copy reads (bc_decode.c / etc_encode.c, split over threads; transcodes kept in the texture cache, tex_cache.h, so a texture converts once).
+// nr_bc_kind: the bc_decode.h kind an NVN format is converted as here (0: sampled as it is). nr_bc_stage: z slices of w x h texels whose blocks are at src (rows of
+// pitch bytes, slices slice bytes apart) -> staging; *rowlen / *imgh are the copy's bufferRowLength / bufferImageHeight. NULL when not done
+static uint64_t g_bc_levels, g_bc_ns;
+int nr_bc_kind(int nvn_format) { return N.has_bc ? 0 : nvn_fmt_vk_decode(nvn_format); }
+void *nr_bc_stage(int nvn_format, const uint8_t *src, size_t pitch, size_t slice, uint32_t w, uint32_t h, uint32_t z,
+                  VkBuffer *b, VkDeviceSize *o, uint32_t *rowlen, uint32_t *imgh) {
+    int kind = nr_bc_kind(nvn_format); if (!kind) return NULL;
+    int etk = nvn_fmt_vk_transcode(nvn_format), blocks = etk && bc_transcode_blocks(kind), obpb = etk ? bc_transcode_bytes(kind) : bc_texel_bytes(kind);
+    uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
+    size_t opitch = (size_t)(blocks ? bx : w) * obpb, orows = blocks ? by : h, oslice = opitch * orows;
+    uint8_t *dst = nr_arena(oslice * z, (VkDeviceSize)(obpb < 4 ? 4 : obpb) * 4, b, o); if (!dst) return NULL;
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (uint32_t s = 0; s < z; s++) {
+        const uint8_t *in = src + s * slice; uint8_t *out = dst + s * oslice;
+        if (etk) {   // (converted into memory first, then copied: staging may be slow to read back for the cache)
+            uint64_t key = tex_cache_key(in, pitch * by, kind, (int)w, (int)h, 1);
+            if (tex_cache_get(key, out, oslice)) continue;
+            uint8_t *tmp = malloc(oslice); if (!tmp) { bc_transcode_image(kind, in, pitch, (int)w, (int)h, out, opitch); continue; }
+            bc_transcode_image(kind, in, pitch, (int)w, (int)h, tmp, opitch); memcpy(out, tmp, oslice); tex_cache_put(key, tmp, oslice); free(tmp);
+        } else bc_decode_image_mt(kind, in, pitch, (int)w, (int)h, out, opitch);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1); g_bc_ns += (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec)); g_bc_levels++;
+    *rowlen = blocks ? bx * 4 : w; *imgh = blocks ? by * 4 : h;
+    return dst;
+}
+void nr_bc_stats(uint64_t *levels, uint64_t *ns) { *levels = g_bc_levels; *ns = g_bc_ns; }
+
 void nr_img_ready(nr_img *x, const tex_t *t) {
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
@@ -174,10 +208,24 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
     if (x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     int bw, bh; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb) return;
     VkCommandBuffer cb = nr_pre_cb();
+    int bck = nr_bc_kind(t->d.format);
     for (uint32_t l = 0; l < x->levels; l++) {
         uint32_t w = x->w >> l, h = x->h >> l, z = x->depth >> l; if (!w) w = 1; if (!h) h = 1; if (!z) z = 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, lsize = pitch * by * z;
         uint32_t nlay = x->is3d ? 1 : x->layers;
+        if (bck) {   // BC on a GPU without it: the blocks laid out linearly first, then converted into staging (nr_bc_stage), layer by layer
+            uint8_t *blk = malloc(lsize); if (!blk) return;
+            for (uint32_t ly = 0; ly < nlay; ly++) {
+                if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
+                    for (uint32_t r = 0; r < by * z; r++) memcpy(blk + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); }
+                else if (nvn_deswizzle(&t->d, l, ly, t->mem, blk, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }
+                VkBuffer b; VkDeviceSize o; uint32_t rl, ih;
+                if (!nr_bc_stage(t->d.format, blk, pitch, pitch * by, w, h, z, &b, &o, &rl, &ih)) { free(blk); return; }
+                VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = rl, .bufferImageHeight = ih, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, ly, 1 }, .imageExtent = { w, h, z } };
+                nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+            }
+            free(blk); continue;
+        }
         VkBuffer b; VkDeviceSize o; uint8_t *dst = nr_arena(lsize * nlay, (VkDeviceSize)bpb * 4, &b, &o); if (!dst) return;
         for (uint32_t ly = 0; ly < nlay; ly++) {
             if (linear) {   // rows at the texture's own stride
