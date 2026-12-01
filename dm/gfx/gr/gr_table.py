@@ -347,6 +347,12 @@ PAL = [
     ('palf_sampler_pool_finalize', 0x2650948),
     ('palf_texture_pool_finalize', 0x265095c),
     ('palf_sampler_finalize', 0x2653d94),
+    ('palx_polygon_state',       0xb54a28),
+    ('palx_multisample_state',   0xb553f0),
+    ('palx_color_state',         0xb55d98),
+    ('palx_depth_stencil_state', 0xb56c7c),
+    ('palx_channel_mask_state',  0xb58538),
+    ('palx_view_constants',      0x2629848),
     ('paleg_cb_nodes_free',            0x2652b60),
     ('pale_draw',                  0xb51ef8),   # (Game Freak's engine renderer, the descendant of Legends: Arceus's: its draw executor)
     ('pale_bind_ubos',             0xb507dc),

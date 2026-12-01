@@ -149,6 +149,12 @@ uint64_t palf_upload_u16x6(const uint8_t *r, const uint32_t *a, const uint32_t *
 const uint8_t *palf_upload_matrices(const uint8_t *obj, const uint8_t *src, void *unused, const int16_t *idx, uint32_t n);
 uint64_t palf_upload_skin(const uint8_t *obj, const float *B, const float *A, const int16_t *idx, uint32_t n);
 void palf_pool_destroy(uint8_t *o); void palf_sampler_pool_finalize(uint8_t *o); void palf_texture_pool_finalize(uint8_t *o); void palf_sampler_finalize(uint8_t *s);
+typedef struct { uint64_t a, b; } px_pair;
+typedef float px_v4 __attribute__((vector_size(16))); typedef struct { px_v4 c[4]; } px_m4;
+px_pair palx_polygon_state(uint8_t *T, void *const *A, const uint8_t *d); px_pair palx_multisample_state(uint8_t *T, void *const *A, const uint8_t *d);
+px_pair palx_color_state(uint8_t *T, void *const *A, const uint8_t *d); px_pair palx_depth_stencil_state(uint8_t *T, void *const *A, const uint8_t *d);
+px_pair palx_channel_mask_state(uint8_t *T, void *const *A, const uint8_t *d);
+uint64_t palx_view_constants(const uint8_t *obj, uint32_t w, uint32_t h, uint32_t dd, const px_v4 *pts, px_m4 M, px_m4 N);
 void pale_draw(const uint8_t *d, uint8_t *ctx); void pale_bind_ubos(const uint8_t *mat, uint8_t *ctx); void pale_bind_ssbo(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e);
 void pale_bind_textures(const uint8_t *mat, uint8_t *ctx); void pale_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid);
 void pale_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e); void pale_vertex(const uint8_t *mat, uint8_t *ctx);
