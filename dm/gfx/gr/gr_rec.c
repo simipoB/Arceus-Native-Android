@@ -382,6 +382,8 @@ int gr_nvn_submit(int n, const uint64_t *h) {
     return 1;
 }
 // gr's own commands from a host version of one of Game Freak's functions (gr_api_arc.c), into the list the NVN command buffer records into; NULL: not recording into gr
+int gr_nvn_recording(void *cb);   // (the command buffer records into a gr list now: gr_nvn_put would give room)
+int gr_nvn_recording(void *cb) { if (!nvn_mode()) return 0; gr_list *l = cb_list(cb, 0); return l && l->recording; }
 void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload);
 void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload) {
     if (!nvn_mode()) return NULL;

@@ -94,6 +94,10 @@ PAL = [
     ('pal_set_storage_buffer',     0x8f11bc),
     ('pal_set_texture',            0xc5afc0),
     ('pal_set_shader',             0xd8d140),
+    ('pal_set_vertex_state',       0x8f0b48),
+    ('pal_set_scissors',           0xc6cf4c),
+    ('pal_set_viewports',          0xc6d064),
+    ('pal_set_viewport_scissor',   0xd8d198),
 ]
 
 def check(b, off):

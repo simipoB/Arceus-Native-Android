@@ -27,6 +27,8 @@ void pal_draw_indexed_instanced(uint8_t *o, int32_t prim, int32_t fmt, const uin
 void pal_set_vertex_buffer(uint8_t *o, int32_t slot, const uint64_t *ga, uint64_t stride, uint64_t size);
 void pal_set_constant_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size);
 void pal_set_storage_buffer(uint8_t *o, int32_t slot, int32_t stage, const uint64_t *ga, uint64_t size);
+void pal_set_vertex_state(uint8_t *o, const uint8_t *vs); void pal_set_scissors(uint8_t *o, int32_t first, int32_t n, const uint8_t *s);
+void pal_set_viewports(uint8_t *o, int32_t first, int32_t n, const uint8_t *v); void pal_set_viewport_scissor(uint8_t *o, const uint8_t *st);
 void pal_set_texture(uint8_t *o, int32_t slot, int32_t stage, const uint32_t *tex, const uint32_t *smp); void pal_set_shader(uint8_t *o, const uint8_t *sh, int32_t bits);
 // stage 2 (gr_rec.c)
 void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c); void grl_finalize(uint8_t *o, void *device); void grl_begin(uint8_t *o); void grl_end(uint8_t *o);

@@ -24,7 +24,8 @@ enum {
     GRC_NVN,             // an NVN command record (dm/gfx/nvn/nvn_obj.h: op_hdr + payload) that SiGfx recorded through the host NVN into this list (gr_nvn_alloc), until SiGfx is rewritten
     GRC_CLEAR_BOUND, GRC_CLEAR_BOUND_DS,   // a clear of the targets set (one colour target by index / depth and stencil), as NVN's ClearColor / ClearDepthStencil (Legends: Arceus)
     GRC_PROGRAM, GRC_TF_BIND, GRC_TF_STATE, GRC_RAST_DISCARD,
-    GRC_VERTEX_ATTRIBS, GRC_VERTEX_STREAMS,   // NVN vertex attribute / stream states, n of them from first (Legends: Arceus; the layouts of nvn_obj.h's p_bind_vattr / p_bind_vstream, put with n entries only)   // a program for a stage mask; transform feedback's buffers and begin / end; rasterizer discard (Legends: Arceus)
+    GRC_VERTEX_ATTRIBS, GRC_VERTEX_STREAMS,
+    GRC_VIEWPORTS_XYWH, GRC_SCISSOR, GRC_DEPTH_RANGE,   // NVN's SetViewports (x, y, w, h only: the depth range stays), SetScissor (index 0) and SetDepthRange (index 0) (Scarlet / Violet; nvn_obj.h's layouts)   // NVN vertex attribute / stream states, n of them from first (Legends: Arceus; the layouts of nvn_obj.h's p_bind_vattr / p_bind_vstream, put with n entries only)   // a program for a stage mask; transform feedback's buffers and begin / end; rasterizer discard (Legends: Arceus)
     GRC_COUNT_
 };
 
@@ -69,6 +70,9 @@ typedef struct { int32_t what, pad; uint64_t ctl; } grc_tf_state;
 typedef struct { int32_t on; } grc_rast_discard;
 typedef struct { int32_t first, n; uint32_t st[16]; } grc_vertex_attribs;
 typedef struct { int32_t first, n; uint64_t st[16]; } grc_vertex_streams;
+typedef struct { int32_t first, n; float v[16][6]; } grc_viewports_xywh;   // (v[i][4..5] unused, as NVN's record)
+typedef struct { int32_t x, y, w, h; } grc_scissor;
+typedef struct { float n, f; } grc_depth_range;
 typedef struct { uint32_t bits; } grc_bits;                                    // flush / invalidate: nn::gfx GPU access flags
 typedef struct { uint64_t addr; } grc_timestamp;
 typedef struct { float w; } grc_line_width;
