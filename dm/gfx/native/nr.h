@@ -52,7 +52,7 @@
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) \
     X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
 #define NR_X_DECL(n) PFN_##n n;
-typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; } nr_vkfn;
+typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR; } nr_vkfn;
 extern nr_vkfn nrv;
 
 // ---------- Log ----------
@@ -72,6 +72,7 @@ typedef struct {
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
     int divisor;              // VK_EXT_vertex_attribute_divisor
+    uint32_t maxpush;         // VK_KHR_push_descriptor: a program with at most this many descriptors has them pushed into the command buffer, no set (0: none; DM_NR_PUSH=0)
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
@@ -199,7 +200,7 @@ typedef struct nr_shader {
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute, tf;   // tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    nr_shader *sh[6]; int compute, tf, push;   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;

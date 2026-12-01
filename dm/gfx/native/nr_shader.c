@@ -181,7 +181,9 @@ nr_prog *nr_prog_get(const prog_t *const bst[6]) {
         for (int i = 0; i < s->nres && n < 384; i++) b[n++] = (VkDescriptorSetLayoutBinding){ s->res[i].binding + s->shift, desc_type(s->res[i].kind), s->res[i].count ? s->res[i].count : 1, s->vkstage, NULL }; }
     o->tf = o->sh[0] && o->sh[0]->tfmod;
     if (o->tf) for (int k = 0; k < 4 && n < 384; k++) if (o->sh[0]->tf_stride[k]) b[n++] = (VkDescriptorSetLayoutBinding){ NR_TF_BIND + (uint32_t)k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
-    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b };
+    uint32_t nd = 0; for (uint32_t i = 0; i < n; i++) nd += b[i].descriptorCount;
+    o->push = N.maxpush && nd <= N.maxpush;   // (its descriptors pushed into the command buffer, no set: nr_exec.c desc_bind)
+    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = o->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = n, .pBindings = b };
     nrv.vkCreateDescriptorSetLayout(N.dev, &dci, NULL, &o->dsl);
     VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 20 };   // (a capture: the first vertex and each buffer's starting word)
     VkPipelineLayoutCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &o->dsl, .pushConstantRangeCount = o->tf ? 1u : 0u, .pPushConstantRanges = &pcr };

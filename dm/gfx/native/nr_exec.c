@@ -28,7 +28,7 @@ static void state_reset(void) {
 }
 
 static uint64_t g_draws, g_skips, g_nsnap, g_nmdi;
-static uint64_t g_dreuse, g_dnew, g_drvreuse, g_drvnew, g_dynskip;   // (DM_NR_STATS: descriptor sets and driver blocks used again or made, state left as it was)
+static uint64_t g_dreuse, g_dnew, g_drvreuse, g_drvnew, g_dynskip, g_dpush;   // (DM_NR_STATS: descriptor sets and driver blocks used again or made, state left as it was)
 // ---------- Render pass: the render targets the game set, begun at the first draw or clear ----------
 static struct {
     const p_set_rt *rt; p_set_rt rtc; tex_t ct[8], dt; int open;   // rtc / ct / dt: copies (the record's memory may be reused once its submission is in)
@@ -109,7 +109,7 @@ static void outside(void) { pass_end(); }   // (work that may not run inside a p
 
 uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
 uint64_t nr_sub_splits(void);
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made, driver blocks %llu reused %llu made, %llu state calls left out", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip); }
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made %llu pushed, driver blocks %llu reused %llu made, %llu state calls left out", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_dpush, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -221,12 +221,16 @@ static int drv_place(const uint64_t *d, VkBuffer *b, VkDeviceSize *o) {   // a d
 // the writes for a set: gathered stage by stage (stage_writes), then made into a set (desc_commit)
 enum { NWMAX = 320 };
 static struct { VkWriteDescriptorSet w[NWMAX]; VkDescriptorBufferInfo bi[NWMAX]; VkDescriptorImageInfo ii[NWMAX]; VkBufferView bv[NWMAX]; uint32_t n; } WR;
-static VkDescriptorSet desc_commit(VkDescriptorSetLayout dsl) {
+static uint64_t wr_hash(VkDescriptorSetLayout dsl) {   // the layout and every write WR holds
     uint64_t h = mix64(0, HV(dsl));
     for (uint32_t i = 0; i < WR.n; i++) { const VkWriteDescriptorSet *w = &WR.w[i]; h = mix64(h, (uint64_t)w->dstBinding | (uint64_t)w->descriptorType << 32);
         if (w->pBufferInfo) { h = mix64(h, HV(w->pBufferInfo->buffer)); h = mix64(h, w->pBufferInfo->offset); h = mix64(h, w->pBufferInfo->range); }
         else if (w->pImageInfo) { h = mix64(h, HV(w->pImageInfo->sampler)); h = mix64(h, HV(w->pImageInfo->imageView)); }
         else if (w->pTexelBufferView) h = mix64(h, HV(*w->pTexelBufferView)); }
+    return h;
+}
+static VkDescriptorSet desc_commit(VkDescriptorSetLayout dsl) {
+    uint64_t h = wr_hash(dsl);
     static struct { uint64_t h; uint32_t gen, n; VkDescriptorSetLayout dsl; VkDescriptorSet set; } dc[2048];
     unsigned k = (unsigned)(h ^ h >> 32) & 2047;
     if (reuse_on() && dc[k].gen == g_nr_subgen && dc[k].h == h && dc[k].dsl == dsl && dc[k].n == WR.n && dc[k].set) { WR.n = 0; g_dreuse++; return dc[k].set; }
@@ -317,11 +321,28 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
 }
 // what the current command buffer has bound and set for draws (each bit of ok: that value is known)
 static struct { uint32_t gen, ok, vbok; VkPipeline pipe; VkPipelineLayout pl; VkDescriptorSet set; VkViewport vp; VkRect2D sc; float bias[3], bc[4]; uint32_t st[6];
-                VkBuffer vb[17], ib; VkDeviceSize vo[17], io; VkIndexType it; } D;
-enum { D_VP = 1, D_SC = 2, D_BIAS = 4, D_BC = 8, D_ST = 16, D_IB = 32 };
+                VkBuffer vb[17], ib; VkDeviceSize vo[17], io; VkIndexType it; uint64_t ph; } D;
+enum { D_VP = 1, D_SC = 2, D_BIAS = 4, D_BC = 8, D_ST = 16, D_IB = 32, D_PH = 64 };   // (D_PH: ph is the hash of the writes last pushed, with layout pl)
 static void dyn_forget(void) { memset(&D, 0, sizeof D); }
 static void dyn_fresh(void) { if (D.gen != g_nr_cbgen || !reuse_on()) { dyn_forget(); D.gen = g_nr_cbgen; } }
 #define DYN_SAME(bit, field, val) ((D.ok & (bit)) && !memcmp(&D.field, &(val), sizeof D.field) ? (g_dynskip++, 1) : (memcpy(&D.field, &(val), sizeof D.field), D.ok |= (bit), 0))
+// WR's writes bound as set 0 of the program's layout: pushed into the command buffer (pr->push: no set made or written; the same writes as the last push of a graphics
+// draw in this command buffer are not pushed again), or as a set (desc_commit)
+
+static int desc_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, nr_prog *pr) {
+    int gfx = bp == VK_PIPELINE_BIND_POINT_GRAPHICS;
+    if (pr->push) {
+        uint64_t h = gfx ? wr_hash(pr->dsl) : 0;
+        if (gfx && (D.ok & D_PH) && D.ph == h && D.pl == pr->pl) { g_dynskip++; WR.n = 0; return 1; }
+        if (WR.n) nrv.vkCmdPushDescriptorSetKHR(cb, bp, pr->pl, 0, WR.n, WR.w);
+        WR.n = 0; g_dpush++;
+        if (gfx) { D.ph = h; D.pl = pr->pl; D.ok |= D_PH; D.set = VK_NULL_HANDLE; }
+        return 1;
+    }
+    VkDescriptorSet set = desc_commit(pr->dsl); if (!set) return 0;
+    if (!gfx || set != D.set || pr->pl != D.pl) { nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, 0, NULL); if (gfx) { D.set = set; D.pl = pr->pl; D.ok &= ~(uint32_t)D_PH; } }
+    return 1;
+}
 
 // ---------- Draws ----------
 static VkPrimitiveTopology topo_of(int prim) {
@@ -390,8 +411,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     WR.n = 0; stage_writes(vs, 0, VK_NULL_HANDLE);
     for (int b = 0; b < 4; b++) if (tb[b] && WR.n < NWMAX) { uint32_t nw = WR.n++; WR.bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
         WR.w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &WR.bi[nw] }; }
-    VkDescriptorSet set = desc_commit(pr->dsl);
-    if (set) nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+    dyn_fresh(); desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
     nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
     VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
     nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
@@ -458,8 +478,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     VkCommandBuffer cb = CB(); dyn_fresh();
     if (D.pipe != pipe) { nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); D.pipe = pipe; } else g_dynskip++;
     WR.n = 0; for (int st = 0; st < 5; st++) stage_writes(pr->sh[st], st, VK_NULL_HANDLE);
-    VkDescriptorSet set = desc_commit(pr->dsl);
-    if (set && (set != D.set || pr->pl != D.pl)) { nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL); D.set = set; D.pl = pr->pl; }
+    desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
     // dynamic state
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S.has_vp) { vx = S.vp[0][0]; vy = S.vp[0][1]; vw = S.vp[0][2]; vh = S.vp[0][3]; }
     VkViewport v = { vx, vy, vw, vh, S.dr[0] < 0 ? 0 : S.dr[0] > 1 ? 1 : S.dr[0], S.dr[1] < 0 ? 0 : S.dr[1] > 1 ? 1 : S.dr[1] };
@@ -522,8 +541,7 @@ static void dispatch(const p_dispatch *d) {
     g_dispatch_dim[0] = (uint32_t)d->x; g_dispatch_dim[1] = (uint32_t)d->y; g_dispatch_dim[2] = (uint32_t)d->z;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     WR.n = 0; stage_writes(pr->sh[5], 5, VK_NULL_HANDLE);
-    VkDescriptorSet set = desc_commit(pr->dsl); if (!set) return;
-    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pl, 0, 1, &set, 0, NULL);
+    if (!desc_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr)) return;
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     nr_barrier_all(cb);
