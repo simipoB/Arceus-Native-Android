@@ -161,6 +161,13 @@ VkFormat nr_vkfmt(int nvn_format, uint8_t swz[4]);
 int nr_bc_kind(int nvn_format);
 void *nr_bc_stage(int nvn_format, const uint8_t *src, size_t pitch, size_t slice, uint32_t w, uint32_t h, uint32_t z, VkBuffer *b, VkDeviceSize *o, uint32_t *rowlen, uint32_t *imgh);
 void nr_bc_stats(uint64_t *levels, uint64_t *ns);
+// the BC layer (nr_tex.c, dm/gfx/tex/bc_gpu.c): set up after the device; conversions on the GPU (path 1 uploads, 2 buffer copies; i2i: raw blocks from a texture), 0 = not done
+void nr_bc_gpu_setup(void);
+int nr_bc_gpu_b2i(VkCommandBuffer cb, int path, int nvn_format, VkBuffer src, VkDeviceSize off, uint32_t pitch, uint32_t slice, uint32_t w, uint32_t h, uint32_t nz,
+                  VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d);
+int nr_bc_gpu_i2i(VkCommandBuffer cb, int nvn_format, VkImage srci, VkImageSubresourceLayers ssub, VkOffset3D soff, uint32_t bw, uint32_t bh, uint32_t nz,
+                  uint32_t w, uint32_t h, VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d);
+uint64_t nr_bc_gpu_count(void);
 int nr_fmt_is_int(VkFormat f);                  // 0 float / normalized, 1 uint, 2 sint
 int nr_fmt_depth(VkFormat f), nr_fmt_stencil(VkFormat f);
 // ---------- Render passes in place of dynamic rendering (nr_rp.c; DM_NR_RENDERPASS, Adreno by default, only with imageless framebuffers) ----------

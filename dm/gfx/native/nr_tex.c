@@ -5,6 +5,8 @@
 #include "../tex/bc_decode.h"
 #include "../tex/etc_encode.h"
 #include "../tex/tex_cache.h"
+#include "../tex/bc_gpu.h"
+#include <stdio.h>
 #include "nvn_tex.h"
 #include <time.h>
 #include <stdlib.h>
@@ -198,6 +200,45 @@ void *nr_bc_stage(int nvn_format, const uint8_t *src, size_t pitch, size_t slice
     return dst;
 }
 void nr_bc_stats(uint64_t *levels, uint64_t *ns) { *levels = g_bc_levels; *ns = g_bc_ns; }
+// The BC layer (dm/gfx/tex/bc_gpu.c, the older engine's): the same conversions in a compute shader, so the replay thread neither decodes nor transcodes. Set up once
+// the device exists (one submission on the queue): its shader is checked against the CPU on this GPU, kind by kind; a kind and mode that does not match stays on the
+// CPU. Paths (bits): 1 uploads, 2 buffer-to-texture copies (from the GPU's own copy of the blocks, so blocks the GPU wrote come out right too), 4 raw blocks copied
+// from a texture of 8- / 16-byte texels. Off: below Vulkan 1.1 (SPIR-V 1.3 shader), on PowerVR (its results differ: Arceus #32), and after a start that died setting it
+// up (the marker beside the pipeline cache). DM_VK_BC_GPU=0 off, =1 on anyway; DM_VK_BC_GPU_PATHS=<bits> limits the paths
+static int g_bcg; static uint64_t g_bc_gpu_n;
+void nr_bc_gpu_setup(void) {
+    if (N.has_bc) return;
+    const char *e = getenv("DM_VK_BC_GPU"); int force = e && atoi(e) > 0;
+    if (e && !atoi(e)) { NLOG("BC layer: off (DM_VK_BC_GPU=0): BC textures converted on the CPU"); return; }
+    if (N.props.apiVersion < VK_API_VERSION_1_1) { NLOG("BC layer: off on Vulkan 1.0: BC textures converted on the CPU"); return; }
+    if (N.props.vendorID == 0x1010 && !force) { NLOG("BC layer: off on PowerVR (BC textures converted on the CPU; DM_VK_BC_GPU=1 turns it on)"); return; }
+    char mk[1024] = ""; const char *pc = getenv("DM_VK_PCACHE"); if (pc && *pc) snprintf(mk, sizeof mk, "%s.nr.bcgpu", pc);
+    if (mk[0] && !force) { FILE *f = fopen(mk, "rb"); if (f) { fclose(f); NLOG("[RED] BC layer: the driver crashed setting it up at an earlier start: BC textures converted on the CPU (DM_VK_BC_GPU=1 tries again)"); return; } }
+    if (mk[0]) { FILE *f = fopen(mk, "wb"); if (f) { fputs("setting up the BC layer; if this file is still here the driver crashed doing so, and later starts convert on the CPU\n", f); fclose(f); } }
+    bc_gpu_info bi = { N.dev, N.q, N.qf, nrv.vkGetDeviceProcAddr, &N.memp, nr_log };
+    g_bcg = bc_gpu_init(&bi) ? 7 : 0;
+    if (mk[0]) remove(mk);
+    const char *pp = getenv("DM_VK_BC_GPU_PATHS"); if (g_bcg && pp) { g_bcg = atoi(pp) & 7; NLOG("BC layer: only on paths %d (DM_VK_BC_GPU_PATHS: 1 uploads, 2 buffer copies, 4 raw-block copies)", g_bcg); }
+}
+static int bc_gpu_mode(int nvn_format, int path) {
+    int k = nr_bc_kind(nvn_format); if (!k || !(g_bcg & path)) return -1;
+    int m = nvn_fmt_vk_transcode(nvn_format) ? 1 : 0; return bc_gpu_can(k, m) ? m : -1;
+}
+int nr_bc_gpu_b2i(VkCommandBuffer cb, int path, int nvn_format, VkBuffer src, VkDeviceSize off, uint32_t pitch, uint32_t slice, uint32_t w, uint32_t h, uint32_t nz,
+                  VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d) {
+    int m = bc_gpu_mode(nvn_format, path); if (m < 0) return 0;
+    if (!bc_gpu_buffer_to_image(cb, nr_bc_kind(nvn_format), m, src, off, pitch, slice, w, h, nz, img, sub, ioff, is3d)) return 0;
+    if (!g_bc_gpu_n++) NLOG("BC layer: first conversion on the GPU (%s, kind %d, %s, %ux%u)", path == 1 ? "upload" : "buffer copy", nr_bc_kind(nvn_format), m ? "transcoded" : "decoded", w, h);
+    return 1;
+}
+int nr_bc_gpu_i2i(VkCommandBuffer cb, int nvn_format, VkImage srci, VkImageSubresourceLayers ssub, VkOffset3D soff, uint32_t bw, uint32_t bh, uint32_t nz,
+                  uint32_t w, uint32_t h, VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d) {
+    int m = bc_gpu_mode(nvn_format, 4); if (m < 0) return 0;
+    if (!bc_gpu_image_to_image(cb, nr_bc_kind(nvn_format), m, srci, ssub, soff, bw, bh, nz, w, h, img, sub, ioff, is3d)) return 0;
+    if (!g_bc_gpu_n++) NLOG("BC layer: first conversion on the GPU (raw blocks, kind %d, %s, %ux%u)", nr_bc_kind(nvn_format), m ? "transcoded" : "decoded", w, h);
+    return 1;
+}
+uint64_t nr_bc_gpu_count(void) { return g_bc_gpu_n; }
 
 void nr_img_ready(nr_img *x, const tex_t *t) {
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
@@ -213,9 +254,20 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
         uint32_t w = x->w >> l, h = x->h >> l, z = x->depth >> l; if (!w) w = 1; if (!h) h = 1; if (!z) z = 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, lsize = pitch * by * z;
         uint32_t nlay = x->is3d ? 1 : x->layers;
-        if (bck) {   // BC on a GPU without it: the blocks laid out linearly first, then converted into staging (nr_bc_stage), layer by layer
+        if (bck) {   // BC on a GPU without it: the blocks laid out linearly first, then converted by the BC layer, else into staging on the CPU (nr_bc_stage), layer by layer
             uint8_t *blk = malloc(lsize); if (!blk) return;
             for (uint32_t ly = 0; ly < nlay; ly++) {
+                if (bc_gpu_mode(t->d.format, 1) >= 0) {   // (the blocks straight into staging, the GPU converts them)
+                    VkBuffer gb; VkDeviceSize go; uint8_t *g = nr_arena(lsize, 16, &gb, &go); int ok = 0;
+                    if (g) {
+                        if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
+                            for (uint32_t r = 0; r < by * z; r++) memcpy(g + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); ok = 1; }
+                        else ok = !nvn_deswizzle(&t->d, l, ly, t->mem, g, pitch);
+                        ok = ok && nr_bc_gpu_b2i(cb, 1, t->d.format, gb, go, (uint32_t)pitch, (uint32_t)(pitch * by), w, h, z, x->img,
+                                                 (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, l, x->is3d ? 0 : ly, 1 }, (VkOffset3D){ 0, 0, 0 }, x->is3d);
+                    }
+                    if (ok) continue;
+                }
                 if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
                     for (uint32_t r = 0; r < by * z; r++) memcpy(blk + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); }
                 else if (nvn_deswizzle(&t->d, l, ly, t->mem, blk, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }

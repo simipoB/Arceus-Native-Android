@@ -178,7 +178,7 @@ static void init_once(void) {
         // no BC: transcoded into ETC2 / EAC (or ASTC) where the GPU has them, a quarter of the memory of decoded RGBA8 (DM_VK_BC_TRANSCODE=off: decoded), as the older engine does
         { const char *tc = getenv("DM_VK_BC_TRANSCODE"); int etc = !N.has_bc && f2.features.textureCompressionETC2 && !(tc && !strcmp(tc, "off"));
           nvn_fmt_vk_etc(etc, f2.features.textureCompressionASTC_LDR);
-          if (!N.has_bc) NLOG("BC textures: %s on the CPU", etc ? (f2.features.textureCompressionASTC_LDR ? "transcoded into ETC2 / EAC / ASTC" : "transcoded into ETC2 / EAC") : "decoded"); }
+          if (!N.has_bc) NLOG("BC textures: %s (on the GPU where the BC layer below is on, else the CPU)", etc ? (f2.features.textureCompressionASTC_LDR ? "transcoded into ETC2 / EAC / ASTC" : "transcoded into ETC2 / EAC") : "decoded"); }
         nvn_fmt_vk_bc(N.has_bc);
     }
     void *m;
@@ -186,6 +186,7 @@ static void init_once(void) {
     N.support_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
     for (int i = 0; i < 73; i++) *(float *)((uint8_t *)m + 192 + 16 * i) = 1.0f;   // render scale 1.0 (float4 [73] from byte 192, .x read)
     nr_tex_setup();
+    nr_bc_gpu_setup();
 }
 
 // ---------- Game memory pools ----------

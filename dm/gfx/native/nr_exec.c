@@ -521,6 +521,9 @@ static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
     if (nr_bc_kind(c->tex->d.format)) {   // BC on a GPU without it: the blocks read from the game's memory and converted (nr_bc_stage), layer by layer; none read back
         if (to_buffer) { NRED_ONCE(96, "a BC texture copied into a buffer on a GPU without BC: not done"); return; }
         outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
+        if (row % 4 == 0 && img % 4 == 0 && nr_bc_gpu_b2i(cb, 2, c->tex->d.format, b, o, (uint32_t)row, (uint32_t)img, (uint32_t)c->r.width, (uint32_t)c->r.height, (uint32_t)nz, x->img,
+                (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, level, x->is3d ? 0 : layer0 + (uint32_t)c->r.zoffset, 1 }, (VkOffset3D){ c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, x->is3d)) {
+            nr_barrier_all(cb); return; }   // (the BC layer, from the pool's own blocks)
         int nl = x->is3d ? 1 : nz; uint32_t zz = x->is3d ? (uint32_t)nz : 1;
         for (int s = 0; s < nl; s++) {
             VkBuffer sb; VkDeviceSize so; uint32_t rl, ih;
@@ -549,10 +552,18 @@ static void copy_t2t(const p_copy_t2t *c) {
     int snz = c->sr.depth ? c->sr.depth : 1, dnz = c->dr.depth ? c->dr.depth : 1;
     if (getenv("DM_NR_LOGCOPY")) NLOG("copy %ux%u fmt %d lvl %u -> %ux%u fmt %d lvl %u: region %d,%d %dx%d -> %d,%d %dx%d flags %#x", s->w, s->h, s->fmt, sl, d->w, d->h, d->fmt, dl,
         c->sr.xoffset, c->sr.yoffset, c->sr.width, c->sr.height, c->dr.xoffset, c->dr.yoffset, c->dr.width, c->dr.height, c->flags);
-    if ((nr_bc_kind(c->src->d.format) || nr_bc_kind(c->dst->d.format)) && s->fmt != d->fmt) {   // (blocks into or out of a converted BC texture: the formats no longer match)
-        NRED_ONCE(97, "a copy between a BC texture and another format on a GPU without BC: not done"); return; }
+    int bc_mix = (nr_bc_kind(c->src->d.format) || nr_bc_kind(c->dst->d.format)) && s->fmt != d->fmt;   // (blocks into or out of a converted BC texture: the formats no longer match)
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageSubresourceLayers ss = { sa, sl, s->is3d ? 0 : sy + (uint32_t)c->sr.zoffset, s->is3d ? 1 : (uint32_t)snz }, ds = { da, dl, d->is3d ? 0 : dy + (uint32_t)c->dr.zoffset, d->is3d ? 1 : (uint32_t)dnz };
+    if (bc_mix) {   // raw blocks (a texture of 8- / 16-byte texels the GPU wrote blocks into, a texel each) into a converted BC texture: the BC layer converts them
+        int sbw, sbh, dbw, dbh, sbpb = nvn_fmt_bpb(c->src->d.format, &sbw, &sbh), dbpb = nvn_fmt_bpb(c->dst->d.format, &dbw, &dbh);
+        int raw_in = nr_bc_kind(c->dst->d.format) && sbw == 1 && dbw == 4 && sbpb == dbpb && (sbpb == 8 || sbpb == 16) && s->samples == 1 && d->samples == 1;
+        uint32_t w = (uint32_t)c->dr.width, h = (uint32_t)c->dr.height; if (w > (uint32_t)c->sr.width * 4) w = (uint32_t)c->sr.width * 4; if (h > (uint32_t)c->sr.height * 4) h = (uint32_t)c->sr.height * 4;
+        if (raw_in && nr_bc_gpu_i2i(cb, c->dst->d.format, s->img, ss, (VkOffset3D){ c->sr.xoffset, c->sr.yoffset, s->is3d ? c->sr.zoffset : 0 }, (uint32_t)c->sr.width, (uint32_t)c->sr.height,
+                                    (uint32_t)snz, w, h, d->img, ds, (VkOffset3D){ c->dr.xoffset, c->dr.yoffset, d->is3d ? c->dr.zoffset : 0 }, d->is3d)) { nr_barrier_all(cb); return; }
+        NRED_ONCE(97, "a copy between a BC texture and another format on a GPU without BC (raw blocks %s): not done", raw_in ? "the BC layer cannot take" : "out of a converted texture");
+        nr_barrier_all(cb); return;
+    }
     if (c->flags & DM_COPY_RESOLVE) {
         VkImageResolve r = { ss, { c->sr.xoffset, c->sr.yoffset, 0 }, ds, { c->dr.xoffset, c->dr.yoffset, 0 }, { (uint32_t)c->sr.width, (uint32_t)c->sr.height, 1 } };
         if (s->samples > 1 && d->samples == 1) nrv.vkCmdResolveImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
