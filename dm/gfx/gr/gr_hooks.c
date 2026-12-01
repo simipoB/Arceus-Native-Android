@@ -281,6 +281,16 @@ px_pair palx_polygon_state(uint8_t *T, void *const *A, const uint8_t *d); px_pai
 px_pair palx_color_state(uint8_t *T, void *const *A, const uint8_t *d); px_pair palx_depth_stencil_state(uint8_t *T, void *const *A, const uint8_t *d);
 px_pair palx_channel_mask_state(uint8_t *T, void *const *A, const uint8_t *d);
 uint64_t palx_view_constants(const uint8_t *obj, uint32_t w, uint32_t h, uint32_t dd, const px_v4 *pts, px_m4 M, px_m4 N);
+typedef struct { uint64_t a, b, c, d; } pali_quad;
+uint32_t pali_shader_init(uint8_t *o, void *const *dev, const uint8_t *info);
+void pali_attrib_vector(uint8_t *o, void *unused, const uint32_t *count); void pali_stream_vector(uint8_t *o, void *unused, const uint32_t *count);
+void pali_sampler_object_init(uint8_t *o, void *alloc, const void *builder, const void *desc); pali_quad pali_sampler_make(uint8_t *ctx, const uint8_t *d);
+void pali_gpu_timer_read(uint8_t *o); void *pali_copy_out_98(uint8_t *o, uint8_t *const *a); void *pali_copy_out_a0(uint8_t *o, uint8_t *const *a);
+void pali_fill_mapped(uint8_t *o, uint8_t *const *a); void pali_flush_pending(uint8_t *o); void pali_copy_pages(uint8_t *o); void *pali_upload_16(uint8_t *o);
+void *pali_upload_indexed(uint8_t *o, const uint8_t *src, void *unused, const int16_t *idx, uint32_t count);
+void pali_texture_pool_init(uint8_t *o, uint8_t *ctx, int32_t n); void pali_sampler_pool_init(uint8_t *o, uint8_t *ctx, int32_t n);
+void pali_texture_describe(uint8_t *o, uint8_t *out); void pali_tex_builder(void *b, const uint8_t *d);
+pali_quad pali_buffer_create(uint8_t *ctx, const uint8_t *desc, uint32_t kind, void *extra); pali_quad pali_texture_create(uint8_t *ctx, const uint8_t *d, uint32_t kind);
 void pale_draw(const uint8_t *d, uint8_t *ctx); void pale_bind_ubos(const uint8_t *mat, uint8_t *ctx); void pale_bind_ssbo(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e);
 void pale_bind_textures(const uint8_t *mat, uint8_t *ctx); void pale_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid);
 void pale_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e); void pale_vertex(const uint8_t *mat, uint8_t *ctx);
