@@ -92,6 +92,46 @@ ARC1 = [
     ('arc2_add_command_memory', 0x2a9f690),
     ('arc2_add_control_memory', 0x2a9faf0),
     ('arc2_fence_acquire',      0x2aa2d6c),
+    ('arc3_cb_create',          0x2a9e938),
+    ('arc3_cb_delete',          0x2aa0084),
+    ('arc3_window_init',        0x2a7e270),
+    ('arc3_present',            0x2a7e6c0),
+    ('arc3_device_finalize',    0x2a8c6c0),
+    ('arc3_queue_init',         0x2a9c10c),
+    ('arc3_queue_finalize',     0x2a9c7b4),
+    ('arc3_sync_create',        0x2a9d2b4),
+    ('arc3_sync_map_destroy',   0x2a9dd50),
+    ('arc3_submit',             0x2ac2460),
+    ('arc3_device_teardown',    0x2a7cd2c),
+    ('arc3_present_setup',      0x2aa24c4),
+    ('arc3_gfx_dispatch',       0x7774a8),
+    ('arc3_gfx_draw',           0x7774bc),
+    ('arc3_gfx_draw_instanced', 0x77750c),
+    ('arc3_gfx_draw_indexed',   0x777574),
+    ('arc3_gfx_draw_indexed_instanced', 0x7775f4),
+    ('arc3_gfx_set_rasterizer', 0x77768c),
+    ('arc3_gfx_set_blend',      0x777788),
+    ('arc3_gfx_set_depth_stencil', 0x77782c),
+    ('arc3_gfx_set_vertex_state', 0x777904),
+    ('arc3_gfx_set_shader',     0x777958),
+    ('arc3_gfx_set_render_targets', 0x7779b0),
+    ('arc3_gfx_set_vertex_buffer', 0x777a64),
+    ('arc3_gfx_set_viewport_scissor', 0x777ab4),
+    ('arc3_gfx_copy_image',     0x777bbc),
+    ('arc3_gfx_clear_color',    0x777d98),
+    ('arc3_gfx_clear_depth_stencil', 0x777fa4),
+    ('arc3_gfx_resolve',        0x7780c0),
+    ('arc3_gfx_flush_memory',   0x7780e0),
+    ('arc3_gfx_invalidate_memory', 0x778108),
+    ('arc3_gfx_set_line_width', 0x77814c),
+    ('arc3_gfx_set_viewports',  0x778160),
+    ('arc3_gfx_set_scissors',   0x778230),
+    ('arc3_gfx_set_texture',    0x7782ac),
+    ('arc3_gfx_set_constant_buffer', 0x778324),
+    ('arc3_gfx_set_storage_buffer', 0x778390),
+    ('arc3_gfx_screen_copy',    0x131ee4),
+    ('arc3_gfx_alpha_draw_setup', 0x14138c),
+    ('arc3_gfx_alpha_blend',    0x1418b0),
 ]
 # stage 2 (DM_GR=2): the same functions recording gr's own commands (each command buffer records into a gr list then: gr_rec.c gr_nvn_begin)
 ARC2 = [
@@ -117,8 +157,49 @@ ARC2 = [
     ('arc2_add_command_memory',  0x2a9f690),
     ('arc2_add_control_memory',  0x2a9faf0),
     ('arc2_fence_acquire',       0x2aa2d6c),
+    ('arc3_cb_create',           0x2a9e938),
+    ('arc3_cb_delete',           0x2aa0084),
+    ('arc3_window_init',         0x2a7e270),
+    ('arc3_present',             0x2a7e6c0),
+    ('arc3_device_finalize',     0x2a8c6c0),
+    ('arc3_queue_init',          0x2a9c10c),
+    ('arc3_queue_finalize',      0x2a9c7b4),
+    ('arc3_sync_create',         0x2a9d2b4),
+    ('arc3_sync_map_destroy',    0x2a9dd50),
+    ('arc3_submit',              0x2ac2460),
+    ('arc3_device_teardown',     0x2a7cd2c),
+    ('arc3_present_setup',       0x2aa24c4),
+    ('arc3_gfx_dispatch',        0x7774a8),
+    ('arc3_gfx_draw',            0x7774bc),
+    ('arc3_gfx_draw_instanced',  0x77750c),
+    ('arc3_gfx_draw_indexed',    0x777574),
+    ('arc3_gfx_draw_indexed_instanced', 0x7775f4),
+    ('arc3_gfx_set_rasterizer',  0x77768c),
+    ('arc3_gfx_set_blend',       0x777788),
+    ('arc3_gfx_set_depth_stencil', 0x77782c),
+    ('arc3_gfx_set_vertex_state', 0x777904),
+    ('arc3_gfx_set_shader',      0x777958),
+    ('arc3_gfx_set_render_targets', 0x7779b0),
+    ('arc3_gfx_set_vertex_buffer', 0x777a64),
+    ('arc3_gfx_set_viewport_scissor', 0x777ab4),
+    ('arc3_gfx_copy_image',      0x777bbc),
+    ('arc3_gfx_clear_color',     0x777d98),
+    ('arc3_gfx_clear_depth_stencil', 0x777fa4),
+    ('arc3_gfx_resolve',         0x7780c0),
+    ('arc3_gfx_flush_memory',    0x7780e0),
+    ('arc3_gfx_invalidate_memory', 0x778108),
+    ('arc3_gfx_set_line_width',  0x77814c),
+    ('arc3_gfx_set_viewports',   0x778160),
+    ('arc3_gfx_set_scissors',    0x778230),
+    ('arc3_gfx_set_texture',     0x7782ac),
+    ('arc3_gfx_set_constant_buffer', 0x778324),
+    ('arc3_gfx_set_storage_buffer', 0x778390),
+    ('arc3_gfx_screen_copy',     0x131ee4),
+    ('arc3_gfx_alpha_draw_setup', 0x14138c),
+    ('arc3_gfx_alpha_blend',     0x1418b0),
 ]
 ARC_FILE_D = 0x2000
+ARC_LEAVES = {0x7780e0, 0x778108}   # (MOV-first leaves, checked by hand: whole functions, entered only at their start)
 # leaf functions with no prologue, checked by hand (whole functions entered only by BL at their start)
 PAL_LEAVES = {0x7f110c, 0xc8d070, 0x7f0940, 0x7f0960, 0x264c798}
 # Scarlet / Violet 4.0.0: nn::gfx 13.3.13's CommandBufferImpl<NvnApi> methods (gr_api_pal.c); one function for both stages (gr's commands when the command buffer records into gr)
@@ -296,7 +377,8 @@ def main():
         out.append('    { %d, 1, { %#x, %d, %#010x, (void *)%s, "%s" } },' % (mode, off, d, c, fn, fn))
     for fn, off, mode in [h + (1,) for h in ARC1] + [h + (2,) for h in ARC2]:
         w0 = int.from_bytes(ar[off + ARC_FILE_D:off + ARC_FILE_D + 4], 'little')
-        if (w0 & 0xffc00000) != 0xa9800000 and (w0 & 0xffe00fe0) != 0xf8000fe0 and (w0 & 0xff8003ff) != 0xd10003ff:
+        if (w0 & 0xffc00000) != 0xa9800000 and (w0 & 0xffe00fe0) not in (0xf8000fe0, 0xfc000fe0) and (w0 & 0xff8003ff) != 0xd10003ff \
+                and (w0 & 0x9f000000) != 0x90000000 and off not in ARC_LEAVES:
             print('Arceus main+%#x (%s) does not start with a prologue (STP / STR pre-index, SUB SP): wrong file?' % (off, fn)); bad += 1
         out.append('    { %d, 3, { %#x, 0, %#010x, (void *)%s, "%s" } },' % (mode, off, check(ar, off + ARC_FILE_D), fn, fn))
     for fn, off, mode in [h + (1,) for h in PAL] + [h + (2,) for h in PAL]:

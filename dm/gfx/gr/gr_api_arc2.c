@@ -79,8 +79,8 @@ static void arc2_drop(uint8_t *o) { if (o && __atomic_sub_fetch((int32_t *)(o + 
 static void arc2_elem_destroy(uint8_t *e) {
     uint8_t *o = PTR(e, 8); if (!o) return;
     VFN(o, 0x30, void (*)(void *, void *))(o, e);
-    U64(e, 0) = 0; U64(e, 8) = 0;
-    arc2_drop(PTR(e, 8));
+    o = PTR(e, 8); U64(e, 0) = 0; U64(e, 8) = 0;   // (the object word reread before it is cleared, then its reference dropped: main+0x2a9f8e8)
+    arc2_drop(o);
     o = PTR(e, 8); U64(e, 0x10) = ~0ull; U64(e, 0x18) = 0;
     arc2_drop(o);
 }
