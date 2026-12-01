@@ -8,7 +8,17 @@
 
 uint8_t *g_gr_main;
 int g_gr_game;
-void gr_set_main(uint8_t *base, int game) { g_gr_main = base; g_gr_game = game; }
+// The game renderer's BufferMap (a CPU pointer to a buffer's memory, the host's implementation called directly): the large gameplay functions whose only NVN use
+//   is mapping a buffer reach it through the pointer they already load, redirected here (the user's choice, 2026-12-01). Scarlet / Violet: their GOT entry
+//   main+0x46d8da8 (to the SDK direct table's nvnBufferMap slot) points at gr_bufmap_slot instead; Legends: Arceus: GF's table entry main+0x42f0470 is
+//   rewritten after the game fills its table (arc2_device_init)
+void *gr_buffer_map(void *buf);
+void *gr_buffer_map(void *buf) { return GR_HLE(nvnBufferMap, void *(*)(void *))(buf); }
+void *gr_bufmap_slot = (void *)gr_buffer_map;
+void gr_set_main(uint8_t *base, int game) {
+    g_gr_main = base; g_gr_game = game;
+    if (game == 4) *(void **)(void *)(base + 0x46d8da8) = &gr_bufmap_slot;
+}
 
 typedef struct { uint64_t off; int64_t sword_d; uint32_t check; void *fn; const char *name; } gr_hook_t;
 typedef struct { int mode, game; gr_hook_t h; } gr_hook_m;   // (game: 1 Sword / Shield 1.3.2 (Sword by the shift), 3 Legends: Arceus 1.1.1)

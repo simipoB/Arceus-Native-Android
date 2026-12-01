@@ -585,6 +585,7 @@ int arc2_device_init(uint8_t *obj, const uint8_t *cfg) {
     if (!(NVNCALL(0x42f1090, nvnDeviceInitialize, uint32_t (*)(void *, const void *))(dev, builder) & 0xff)) return 0;
     GR_FN(0x778570, void (*)(void *, void *))(dev, PTR(g_gr_main, 0x42f1088));
     GR_FN(0x2a8e180, void (*)(void *, void *))(dev, PTR(g_gr_main, 0x42f1088));
+    { void *gr_buffer_map(void *); *(void **)(void *)(g_gr_main + 0x42f0470) = (void *)gr_buffer_map; }   // (GF's nvnBufferMap entry: its remaining users map buffers through the game renderer, gr_hooks.c)
     NVNCALL(0x42f00a8, nvnDeviceSetWindowOriginMode, void (*)(void *, int32_t))(dev, 1);
     NVNCALL(0x42f00b0, nvnDeviceSetDepthMode, void (*)(void *, int32_t))(dev, 1);
     GR_FN(0x776e58, void (*)(void *, void *))(obj + 0x3010, dev);
