@@ -33,6 +33,7 @@ void pal_set_rasterizer(uint8_t *o, const uint8_t *rs); void pal_set_blend(uint8
 void pale_draw(const uint8_t *d, uint8_t *ctx); void pale_bind_ubos(const uint8_t *mat, uint8_t *ctx); void pale_bind_ssbo(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e);
 void pale_bind_textures(const uint8_t *mat, uint8_t *ctx); void pale_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid);
 void pale_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e); void pale_vertex(const uint8_t *mat, uint8_t *ctx);
+void pale_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx); void pale_pass_clear(const uint8_t *ps, uint8_t *ctx);
 void pal_set_texture(uint8_t *o, int32_t slot, int32_t stage, const uint32_t *tex, const uint32_t *smp); void pal_set_shader(uint8_t *o, const uint8_t *sh, int32_t bits);
 // stage 2 (gr_rec.c)
 void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c); void grl_finalize(uint8_t *o, void *device); void grl_begin(uint8_t *o); void grl_end(uint8_t *o);

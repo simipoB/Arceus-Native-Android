@@ -195,6 +195,7 @@ enum {
     PS_DRAW_ARRAYS = 0x475d6b0, PS_DRAW_ELEM = 0x475d6b8, PS_DRAW_ELEM_BV = 0x475d6c0, PS_DRAW_ARRAYS_INST = 0x475d6c8, PS_DRAW_ELEM_INST = 0x475d6d0,
     PS_DRAW_ELEM_IND = 0x475d6e0, PS_DISPATCH = 0x475d718, PS_POINT_SIZE = 0x475d7c8, PS_LINE_WIDTH = 0x475d7d0, PS_REPORT_COUNTER = 0x475d860,
     PS_RESET_COUNTER = 0x475d868, PS_BUF_ADDRESS = 0x475ce50, PS_BUF_SIZE = 0x475ce78, PS_BIND_UBO = 0x475d5f8, PS_BIND_SSBO = 0x475d620, PS_BIND_TEX = 0x475d638,
+    PS_VIEWPORTS = 0x475d730, PS_SCISSORS = 0x475d748, PS_DEPTH_RANGE = 0x475d750, PS_CLEAR_COLOR = 0x475d6f8, PS_CLEAR_DS = 0x475d710,
     PS_BIND_IMG = 0x475d650, PS_TEX_HANDLE = 0x475ca60, PS_IMG_HANDLE = 0x475ca70, PS_VATTR = 0x475d5d0, PS_VSTREAM = 0x475d5d8, PS_BIND_VBUF = 0x475d5e8,
 };
 static const uint8_t *pale_res(const uint8_t *r) {
@@ -375,4 +376,47 @@ void pale_vertex(const uint8_t *mat, uint8_t *ctx) {
         }
         memcpy(c, r, 16);
     }
+}
+
+// ---------- The pass begin (main+0xb515a4) and its clears (main+0xb53564), read from the instructions; Legends: Arceus's with the context's offsets moved ----------
+// the clears: ps+0x88..+0x90 colour entries of 20 bytes {index; rgba}, each ClearColor(index, rgba, 0xf). Then by ps+0xc0 (depth on; ps+0xc4 the depth) and the stencil
+//   mask ps+0xcc (ps+0xc8 the value): depth on: ClearDepthStencil(depth, 1, value or 0, mask or 0), only when ctx+0xb0 (a depth target) is set; depth off with a mask:
+//   main+0xb59d74(ctx, value, mask), the game's stencil-only clear (left to it)
+void pale_pass_clear(const uint8_t *ps, uint8_t *ctx) {
+    for (const uint8_t *e = *(const uint8_t *const *)(ps + 0x88), *end = *(const uint8_t *const *)(ps + 0x90); e != end; e += 0x14) {
+        void *cb = PALE_CB(ctx); float rgba[4]; memcpy(rgba, e + 4, 16); int32_t idx = *(const int32_t *)e;
+        grc_clear_bound *g = gr_nvn_put(cb, GRC_CLEAR_BOUND, sizeof *g);
+        if (g) { g->index = idx; g->mask = 0xf; memcpy(g->rgba, rgba, 16); }
+        else GR_GFN(PS_CLEAR_COLOR, void (*)(void *, int32_t, const float *, int32_t))(cb, idx, rgba, 0xf);   // nvnCommandBufferClearColor
+    }
+    int32_t sm = *(const int32_t *)(ps + 0xcc);
+    if (!ps[0xc0]) { if (sm) GR_FN(0xb59d74, void (*)(uint8_t *, int32_t, int32_t))(ctx, *(const int32_t *)(ps + 0xc8), sm); return; }
+    if (!*(const void *const *)(ctx + 0xb0)) return;
+    float d = *(const float *)(ps + 0xc4); int32_t sv = sm ? *(const int32_t *)(ps + 0xc8) : 0;
+    void *cb = PALE_CB(ctx); grc_clear_bound_ds *g = gr_nvn_put(cb, GRC_CLEAR_BOUND_DS, sizeof *g);
+    if (g) *g = (grc_clear_bound_ds){ d, 1, sv, sm };
+    else GR_GFN(PS_CLEAR_DS, void (*)(void *, float, uint32_t, int32_t, int32_t))(cb, d, 1u, sv, sm);   // nvnCommandBufferClearDepthStencil
+}
+// the begin: the render targets (main+0xb53978, the game's: it also fills each target's full-size viewport and scissor in ctx), then ps+0x50..+0x58 viewport entries of
+//   20 bytes {index; x, y, w, h} copied to ctx+0xc4 + 16 x index, n = the highest index + 1 (1 when none); SetViewports(0, n, ctx+0xc4), SetScissors(0, n, ctx+0x144),
+//   SetDepthRange(ps+0xd0, ps+0xd4); then the clears. As gr's commands with NVN's meaning (the host keeps scissor 0 only)
+void pale_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx) {
+    (void)unused;
+    GR_FN(0xb53978, void (*)(const uint8_t *, uint8_t *))(ps, ctx);
+    uint32_t n = 1;
+    for (const uint8_t *e = *(const uint8_t *const *)(ps + 0x50), *end = *(const uint8_t *const *)(ps + 0x58); e != end; e += 0x14) {
+        uint32_t i = *(const uint32_t *)e; memcpy(ctx + 0xc4 + 16 * (uint64_t)i, e + 4, 16);
+        if (e == *(const uint8_t *const *)(ps + 0x50)) n = i + 1; else if (i >= n) n = i + 1;
+    }
+    void *cb = PALE_CB(ctx); float dn = *(const float *)(ps + 0xd0), df = *(const float *)(ps + 0xd4);
+    if (gr_nvn_recording(cb) && n <= 16) {
+        pal_put_viewports(cb, 0, (int32_t)n, (const float *)(ctx + 0xc4), 4);
+        pal_put_scissors(cb, 0, (int32_t)n, (const int32_t *)(ctx + 0x144), 4);
+        grc_depth_range *g = gr_nvn_put(cb, GRC_DEPTH_RANGE, sizeof *g); if (g) { g->n = dn; g->f = df; }
+    } else {
+        GR_GFN(PS_VIEWPORTS, void (*)(void *, int32_t, int32_t, const void *))(cb, 0, (int32_t)n, ctx + 0xc4);    // nvnCommandBufferSetViewports
+        GR_GFN(PS_SCISSORS, void (*)(void *, int32_t, int32_t, const void *))(cb, 0, (int32_t)n, ctx + 0x144);    // nvnCommandBufferSetScissors
+        GR_GFN(PS_DEPTH_RANGE, void (*)(void *, float, float))(cb, dn, df);                                       // nvnCommandBufferSetDepthRange
+    }
+    pale_pass_clear(ps, ctx);
 }

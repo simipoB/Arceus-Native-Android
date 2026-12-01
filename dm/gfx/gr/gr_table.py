@@ -108,6 +108,8 @@ PAL = [
     ('pale_bind_texture',          0xb60e30),
     ('pale_bind_image',            0xb578d0),
     ('pale_vertex',                0xb51920),
+    ('pale_pass_begin',            0xb515a4),
+    ('pale_pass_clear',            0xb53564),
 ]
 
 def check(b, off):
