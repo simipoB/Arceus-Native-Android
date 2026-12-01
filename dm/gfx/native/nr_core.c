@@ -41,6 +41,7 @@ static int segv_hook(void *addr, int wr, void *uc) {
 nr_vkfn nrv;
 nr_dev N;
 nr_sub *g_nr_sub;
+uint32_t g_nr_cbgen, g_nr_subgen;
 
 void nr_log(const char *fmt, ...) {
     char b[2048]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
@@ -439,7 +440,7 @@ void nr_sub_begin(void) {
     s->frame = nr_cur_frame(); nr_frame_gpu_pending(s->frame, 1);
     if (s->rq) { nrv.vkCmdResetQueryPool(s->cb, s->rq, 0, RQ_PER); s->nrq = s->rq_pend = 0; }
     if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 128); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); s->nq = 0; }
-    g_nr_sub = s;
+    g_nr_sub = s; g_nr_cbgen++; g_nr_subgen++;
 }
 static VkCommandBuffer sub_spare(nr_sub *s) {
     if (s->spi < s->nspare) return s->spare[s->spi++];
@@ -463,7 +464,7 @@ void nr_sub_split(void) {
     if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
     s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    nrv.vkBeginCommandBuffer(s->cb, &bi);
+    nrv.vkBeginCommandBuffer(s->cb, &bi); g_nr_cbgen++;
     if (ts) nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2);
 }
 uint64_t nr_sub_splits(void) { return g_splits; }

@@ -110,6 +110,7 @@ typedef struct {
     nr_cpu_write *cw; int ncw, capcw;   // event writes done by the CPU once the GPU has passed this submission (add mode, memory outside pools)
 } nr_sub;
 extern nr_sub *g_nr_sub;      // the submission being recorded (NULL outside mtl_sub_begin .. mtl_sub_commit)
+extern uint32_t g_nr_cbgen, g_nr_subgen;   // bumped at each command buffer begun for g_nr_sub and at each submission begun: what nr_exec.c bound or wrote before is gone
 void *nr_arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *off);
 VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l);
 VkCommandBuffer nr_pre_cb(void);     // the current submission's set-up command buffer (begun on first use)
