@@ -82,6 +82,8 @@ ARC2 = [
     ('arc_vertex',               0x2ab91c0),
 ]
 ARC_FILE_D = 0x2000
+# leaf functions with no prologue, checked by hand (whole functions entered only by BL at their start)
+PAL_LEAVES = {0x7f110c, 0xc8d070}
 # Scarlet / Violet 4.0.0: nn::gfx 13.3.13's CommandBufferImpl<NvnApi> methods (gr_api_pal.c); one function for both stages (gr's commands when the command buffer records into gr)
 PAL = [
     ('pal_dispatch',               0x7f09b4),
@@ -101,6 +103,23 @@ PAL = [
     ('pal_set_rasterizer',         0xb6d118),
     ('pal_set_blend',              0xb5b260),
     ('pal_set_depth_stencil',      0xb5b0c4),
+    ('palg_copy_screen',           0x7966f8),   # (gr_api_pal_gfx.c: the rest of nn::gfx 13.3.13's command buffer and the queue)
+    ('palg_copy_image',            0x7f0bec),
+    ('palg_blend_alpha_cb',        0x7a57b0),
+    ('palg_blend_alpha',           0x7a5cd4),
+    ('palg_clear_color',           0x7f0dc8),
+    ('palg_clear_depth_stencil',   0x7f0fd0),
+    ('palg_downsample',            0x7f10ec),
+    ('palg_barrier',               0x7f110c),
+    ('palg_barrier_order',         0xc8d070),
+    ('palg_set_line_width',        0xc8d098),
+    ('palg_set_render_targets',    0xb6cfb4),
+    ('palg_queue_create',          0xbcd35c),
+    ('palg_queue_init',            0xbcd600),
+    ('palg_queue_finalize',        0xbdf7a4),
+    ('palg_queue_submit',          0xcd1a74),
+    ('palg_queue_fence',           0xcd1c54),
+    ('palg_present',               0xcd268c),
     ('pale_draw',                  0xb51ef8),   # (Game Freak's engine renderer, the descendant of Legends: Arceus's: its draw executor)
     ('pale_bind_ubos',             0xb507dc),
     ('pale_bind_ssbo',             0xb537f0),
@@ -137,7 +156,7 @@ def main():
         if len(sv) != 0x47d3000: print('the Scarlet main.bin is not the decompressed 4.0.0 image'); bad += 1; break
         # (a function's start: a prologue (STP / STR pre-index, SUB SP) or a leaf's ADRP, right after a RET / B / BR / BL; Ghidra addresses are main + 0x100000: not these)
         w0 = int.from_bytes(sv[off:off + 4], 'little'); wp = int.from_bytes(sv[off - 4:off], 'little')
-        start = (w0 & 0xffc00000) == 0xa9800000 or (w0 & 0xffe00fe0) == 0xf8000fe0 or (w0 & 0xff8003ff) == 0xd10003ff or (w0 & 0x9f000000) == 0x90000000
+        start = (w0 & 0xffc00000) == 0xa9800000 or (w0 & 0xffe00fe0) in (0xf8000fe0, 0xfc000fe0) or (w0 & 0xff8003ff) == 0xd10003ff or (w0 & 0x9f000000) == 0x90000000             or off in PAL_LEAVES
         after = wp == 0xd65f03c0 or (wp & 0x7c000000) == 0x14000000 or (wp & 0xfffffc1f) == 0xd61f0000 or wp == 0
         if not (start and after): print('Scarlet main+%#x (%s) is not a function start: a Ghidra address?' % (off, fn)); bad += 1
         out.append('    { %d, 4, { %#x, 0, %#010x, (void *)%s, "%s" } },' % (mode, off, check(sv, off), fn, fn))

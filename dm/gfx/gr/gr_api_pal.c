@@ -147,43 +147,40 @@ void pal_set_viewport_scissor(uint8_t *o, const uint8_t *st) {
     pal_put_scissors(cb, 1, (int32_t)m, (const int32_t *)sc, 4);
 }
 
-// ---------- The state objects: nn::gfx 13.3.13's layouts are 7.3.2's (gr_exec.c apply_raster / apply_blend / apply_ds read them, as for Sword / Shield), so gr's
-//   GRC_RASTER / GRC_BLEND / GRC_DEPTH_STENCIL take them by pointer. What the game also sets and the host's NVN does not keep (sample mask, conservative raster, depth
+// ---------- The state objects: nn::gfx 13.3.13's layouts are 7.3.2's (gr_exec.c apply_raster / apply_blend / apply_ds read them, as for Sword / Shield), but the game
+//   changes a bound object right after binding it (main+0x7a57b0's alpha test), so they are recorded by value, as NVN's binds (NVNCALL). What the game also sets and the host's NVN does not keep (sample mask, conservative raster, depth
 //   bounds) is left out as there ----------
 // main+0xb6d118 SetRasterizerState: BindPolygonState(+0), SetPolygonOffsetClamp(+0x28 factor, +0x20 units, +0x24 clamp), BindMultisampleState(+4), SetSampleMask(+0x1c)
 //   when +0x2d bit 0, SetDepthClamp(!(+0x2d bit 1)), SetRasterizerDiscard(!(+0x2d bit 2)), SetConservativeRasterEnable(+0x2d bit 3) when the command buffer's +1 bit 1
 void pal_set_rasterizer(uint8_t *o, const uint8_t *rs) {
-    void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_RASTER, sizeof *g);
-    if (g) { g->obj = rs; return; }
-    GR_GFN(PV_POLY, void (*)(void *, const void *))(cb, rs);
-    GR_GFN(PV_POLY_OFFSET, void (*)(void *, float, float, float))(cb, *(const float *)(rs + 0x28), *(const float *)(rs + 0x20), *(const float *)(rs + 0x24));
-    GR_GFN(PV_MS, void (*)(void *, const void *))(cb, rs + 4);
-    if (rs[0x2d] & 1) GR_GFN(PV_SAMPLE_MASK, void (*)(void *, uint32_t))(cb, *(const uint32_t *)(rs + 0x1c));
-    GR_GFN(PV_DEPTH_CLAMP, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 2));
-    GR_GFN(PV_RAST_DISCARD, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 4));
-    if (o[1] & 2) GR_GFN(PV_CONSERVATIVE, void (*)(void *, uint32_t))(cb, (rs[0x2d] >> 3) & 1);
+    void *cb = PAL_CB(o);
+    NVNCALL(PV_POLY, nvnCommandBufferBindPolygonState, void (*)(void *, const void *))(cb, rs);
+    NVNCALL(PV_POLY_OFFSET, nvnCommandBufferSetPolygonOffsetClamp, void (*)(void *, float, float, float))(cb, *(const float *)(rs + 0x28), *(const float *)(rs + 0x20), *(const float *)(rs + 0x24));
+    NVNCALL(PV_MS, nvnCommandBufferBindMultisampleState, void (*)(void *, const void *))(cb, rs + 4);
+    if (rs[0x2d] & 1) NVNCALL(PV_SAMPLE_MASK, nvnCommandBufferSetSampleMask, void (*)(void *, uint32_t))(cb, *(const uint32_t *)(rs + 0x1c));
+    NVNCALL(PV_DEPTH_CLAMP, nvnCommandBufferSetDepthClamp, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 2));
+    NVNCALL(PV_RAST_DISCARD, nvnCommandBufferSetRasterizerDiscard, void (*)(void *, uint32_t))(cb, !(rs[0x2d] & 4));
+    if (o[1] & 2) NVNCALL(PV_CONSERVATIVE, nvnCommandBufferSetConservativeRasterEnable, void (*)(void *, uint32_t))(cb, (rs[0x2d] >> 3) & 1);
 }
 // main+0xb5b260 SetBlendState: BindBlendState for each of the +0x25 states at *(+0) (8 bytes each), BindChannelMaskState(+0xc), BindColorState(+8), SetBlendColor(+0x10)
 void pal_set_blend(uint8_t *o, const uint8_t *bs) {
-    void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_BLEND, sizeof *g);
-    if (g) { g->obj = bs; return; }
+    void *cb = PAL_CB(o);
     const uint8_t *b = *(const uint8_t *const *)bs;
-    for (int i = 0; i < bs[0x25]; i++) GR_GFN(PV_BLEND, void (*)(void *, const void *))(cb, b + 8 * i);
-    GR_GFN(PV_CHMASK, void (*)(void *, const void *))(cb, bs + 0xc);
-    GR_GFN(PV_COLOR, void (*)(void *, const void *))(cb, bs + 8);
-    GR_GFN(PV_BLEND_COLOR, void (*)(void *, const void *))(cb, bs + 0x10);
+    for (int i = 0; i < bs[0x25]; i++) NVNCALL(PV_BLEND, nvnCommandBufferBindBlendState, void (*)(void *, const void *))(cb, b + 8 * i);
+    NVNCALL(PV_CHMASK, nvnCommandBufferBindChannelMaskState, void (*)(void *, const void *))(cb, bs + 0xc);
+    NVNCALL(PV_COLOR, nvnCommandBufferBindColorState, void (*)(void *, const void *))(cb, bs + 8);
+    NVNCALL(PV_BLEND_COLOR, nvnCommandBufferSetBlendColor, void (*)(void *, const void *))(cb, bs + 0x10);
 }
 // main+0xb5b0c4 SetDepthStencilState: BindDepthStencilState(+0), SetStencilValueMask(both, +8), SetStencilMask(both, +0xc), SetStencilRef(back, +0x10), SetStencilRef(front,
 //   +0x14), SetDepthBounds(off, 0, 1) unless +0x1a bit 3
 void pal_set_depth_stencil(uint8_t *o, const uint8_t *ds) {
-    void *cb = PAL_CB(o); grc_obj *g = gr_nvn_put(cb, GRC_DEPTH_STENCIL, sizeof *g);
-    if (g) { g->obj = ds; return; }
-    GR_GFN(PV_DS, void (*)(void *, const void *))(cb, ds);
-    GR_GFN(PV_ST_VMASK, void (*)(void *, uint32_t, uint32_t))(cb, 3, *(const uint32_t *)(ds + 8));
-    GR_GFN(PV_ST_WMASK, void (*)(void *, uint32_t, uint32_t))(cb, 3, *(const uint32_t *)(ds + 0xc));
-    GR_GFN(PV_ST_REF, void (*)(void *, uint32_t, uint32_t))(cb, 2, *(const uint32_t *)(ds + 0x10));
-    GR_GFN(PV_ST_REF, void (*)(void *, uint32_t, uint32_t))(cb, 1, *(const uint32_t *)(ds + 0x14));
-    if (!(ds[0x1a] & 8)) GR_GFN(PV_DEPTH_BOUNDS, void (*)(void *, uint32_t, float, float))(cb, 0, 0.0f, 1.0f);
+    void *cb = PAL_CB(o);
+    NVNCALL(PV_DS, nvnCommandBufferBindDepthStencilState, void (*)(void *, const void *))(cb, ds);
+    NVNCALL(PV_ST_VMASK, nvnCommandBufferSetStencilValueMask, void (*)(void *, uint32_t, uint32_t))(cb, 3, *(const uint32_t *)(ds + 8));
+    NVNCALL(PV_ST_WMASK, nvnCommandBufferSetStencilMask, void (*)(void *, uint32_t, uint32_t))(cb, 3, *(const uint32_t *)(ds + 0xc));
+    NVNCALL(PV_ST_REF, nvnCommandBufferSetStencilRef, void (*)(void *, uint32_t, uint32_t))(cb, 2, *(const uint32_t *)(ds + 0x10));
+    NVNCALL(PV_ST_REF, nvnCommandBufferSetStencilRef, void (*)(void *, uint32_t, uint32_t))(cb, 1, *(const uint32_t *)(ds + 0x14));
+    if (!(ds[0x1a] & 8)) NVNCALL(PV_DEPTH_BOUNDS, nvnCommandBufferSetDepthBounds, void (*)(void *, uint32_t, float, float))(cb, 0, 0.0f, 1.0f);
 }
 
 // ---------- Game Freak's engine renderer (main+0xb4f000..0xb61000, Legends: Arceus's grown up): it calls NVN through its own GOT (main+0x46e0bd0..) into the SDK's
