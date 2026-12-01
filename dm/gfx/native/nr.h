@@ -72,6 +72,7 @@ typedef struct {
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
     int divisor;              // VK_EXT_vertex_attribute_divisor
+    int vstores;              // vertexPipelineStoresAndAtomics (transform feedback captures store from the vertex shader; else as points, nr_tfp.c)
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
@@ -195,6 +196,7 @@ typedef struct nr_shader {
     uint8_t color_mask, color_known;           // fragment shaders: the colour outputs they write (reflection "colors")
     int tf[4][2]; uint16_t tf_stride[4];        // vertex shaders: transform feedback captures (reflection "tf"): per buffer { output location, components }, bytes a vertex
     VkShaderModule tfmod;                       // their capture variant (spv_tf_variant): the outputs stored into storage buffers NR_TF_BIND + b
+    VkShaderModule ptsmod;                      // and as points (spv_tf_points_variant, nr_tfp.c), where vertex shaders cannot store
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
@@ -209,13 +211,23 @@ typedef struct {
     nr_prog *prog;
     uint32_t cfmt[8], dfmt; uint8_t samples, topo, poly, cull, front, clamp, discard, depth_zero, a2c, logic_en, logic_op, blend_en, dt, dw, dcmp, st;
     uint8_t sop[2][4];   // fail, pass, depth fail, compare: Vulkan values
-    uint8_t tfcap, pad_[3];   // a transform feedback capture: the vertex stage's capture variant alone, rasterizer discard, no attachments
+    uint8_t tfcap, pad_[3];   // a transform feedback capture: 1 the vertex stage's capture variant alone, rasterizer discard, no attachments; 2 as points (nr_tfp.c:
+                              //   the point variant + the copy-out fragment shader for pad_[0] RGBA32UI targets)
     uint32_t chmask; uint64_t blend[8];
     struct { uint8_t used, bind, inst, pad; uint32_t off, fmt, div; } attr[32];
     uint32_t stride[16];
 } nr_pkey;
 VkPipeline nr_pso_get(const nr_pkey *k);
 VkPipeline nr_cpso_get(nr_prog *p);
+// Captures as points (nr_tfp.c): on drivers without working vertex shader stores (Arm's own Mali driver). tf_draw / gr_vk_tf_draw: nr_tfp_fit → nr_tfp_key →
+//   the pipeline → nr_tfp_begin (targets, pass, viewport) → bind, push { first, rows }, draw → nr_tfp_end (pass end, compute copy into the capture buffers)
+int nr_tfp_on(void);
+uint32_t nr_tfp_width(void);
+VkShaderModule nr_tfp_frag(int n);
+int nr_tfp_fit(const nr_shader *vs, int count);   // targets needed (1-4), 0: this capture can't go as points
+void nr_tfp_key(nr_pkey *k, int n);
+int nr_tfp_begin(VkCommandBuffer cb, int n, int count, uint32_t *rows_out);
+void nr_tfp_end(VkCommandBuffer cb, int n, int count, const nr_shader *vs, const VkBuffer *tb, const VkDeviceSize *to, const VkDeviceSize *tr, const uint32_t *base);
 void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode);
 
 // ---------- Command records (nr_exec.c) ----------

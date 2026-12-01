@@ -140,6 +140,11 @@ static nr_shader *shader_load(const uint8_t key[8]) {
         size_t tw; uint32_t *tc = spv_tf_variant(code, ns / 4, (const int (*)[2])s->tf, NR_TF_BIND, &tw);
         if (tc) { VkShaderModuleCreateInfo tci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = tw * 4, .pCode = tc }; if (nrv.vkCreateShaderModule(N.dev, &tci, NULL, &s->tfmod)) s->tfmod = VK_NULL_HANDLE; free(tc); }
         if (!s->tfmod) NLOG("[RED] shader %s: transform feedback capture variant not made", hex);
+        if (nr_tfp_on()) {   // the point route (nr_tfp.c): on drivers whose vertex shaders cannot store
+            size_t pw; uint32_t *pc = spv_tf_points_variant(code, ns / 4, (const int (*)[2])s->tf, nr_tfp_width(), &pw);
+            if (pc) { VkShaderModuleCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = pw * 4, .pCode = pc }; if (nrv.vkCreateShaderModule(N.dev, &pci, NULL, &s->ptsmod)) s->ptsmod = VK_NULL_HANDLE; free(pc); }
+            if (!s->ptsmod) NLOG("[RED] shader %s: transform feedback point variant not made", hex);
+        }
     }
     if (st == 1) { s->code = code; s->nw = ns / 4; } else free(code);
     return s;
@@ -179,7 +184,7 @@ nr_prog *nr_prog_get(const prog_t *const bst[6]) {
     VkDescriptorSetLayoutBinding b[384]; uint32_t n = 0;
     for (int st = 0; st < 6; st++) { nr_shader *s = o->sh[st]; if (!s) continue;
         for (int i = 0; i < s->nres && n < 384; i++) b[n++] = (VkDescriptorSetLayoutBinding){ s->res[i].binding + s->shift, desc_type(s->res[i].kind), s->res[i].count ? s->res[i].count : 1, s->vkstage, NULL }; }
-    o->tf = o->sh[0] && o->sh[0]->tfmod;
+    o->tf = o->sh[0] && (o->sh[0]->tfmod || o->sh[0]->ptsmod);
     if (o->tf) for (int k = 0; k < 4 && n < 384; k++) if (o->sh[0]->tf_stride[k]) b[n++] = (VkDescriptorSetLayoutBinding){ NR_TF_BIND + (uint32_t)k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
     VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b };
     nrv.vkCreateDescriptorSetLayout(N.dev, &dci, NULL, &o->dsl);
@@ -270,7 +275,7 @@ static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_
     return m;
 }
 static VkPipeline pso_make(const nr_pkey *k) {
-    nr_prog *pr = k->prog; nr_shader *vs = pr->sh[0], *fs = pr->sh[1];
+    nr_prog *pr = k->prog; nr_shader *vs = pr->sh[0], *fs = k->tfcap ? NULL : pr->sh[1];   // (a capture never runs the game's fragment shader)
     if (!vs) return VK_NULL_HANDLE;
     VkVertexInputBindingDescription vb[17]; VkVertexInputAttributeDescription va[32]; VkVertexInputBindingDivisorDescriptionEXT vd[16]; uint32_t nvb = 0, nva = 0, nvd = 0, have = 0;
     for (uint32_t loc = 0; loc < 32; loc++) { if (!k->attr[loc].used) continue;
@@ -312,6 +317,11 @@ static VkPipeline pso_make(const nr_pkey *k) {
     VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 7, .pDynamicStates = dyn };
     VkPipelineShaderStageCreateInfo st[5]; uint32_t nst = 0; uint64_t written = vs->out_mask;
     for (int i = 2; i <= 4; i++) if (pr->sh[i]) written = pr->sh[i]->out_mask;   // (the last stage before the fragment one)
+    if (k->tfcap == 2) {   // a capture as points (nr_tfp.c): the point variant, and the fragment shader copying its outputs into the targets
+        VkShaderModule f = nr_tfp_frag(k->pad_[0]); if (!vs->ptsmod || !f) return VK_NULL_HANDLE;
+        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs->ptsmod, .pName = "main" };
+        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main" };
+    } else
     if (k->tfcap) {   // a capture: the vertex stage's variant alone
         if (!vs->tfmod) return VK_NULL_HANDLE;
         st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs->tfmod, .pName = "main" };

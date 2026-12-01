@@ -321,6 +321,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     if (dw->count <= 0) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0] || !pr->tf) { NRED_ONCE(111, "transform feedback with a vertex shader that has no capture variant: not captured"); return; }
     nr_shader *vs = pr->sh[0];
+    int tn = 0; if (nr_tfp_on() && !(tn = nr_tfp_fit(vs, dw->count))) return;   // (as points, nr_tfp.c: into tn targets)
     VkBuffer tb[4] = {0}; VkDeviceSize to[4] = {0}, tr[4] = {0}; uint32_t pc[5] = { (uint32_t)dw->first, 0, 0, 0, 0 };
     VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment ? N.props.limits.minStorageBufferOffsetAlignment : 256;
     for (int b = 0; b < 4; b++) { if (!vs->tf_stride[b]) continue;
@@ -338,13 +339,15 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
                                       k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
+    if (tn) nr_tfp_key(&k, tn);
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
     pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1 };
-    nr_img *nx[9] = { 0 }; uint32_t nz[9] = { 0 }; uint32_t ncf[8] = { 0 };
-    int tfrp = nr_rp_on();   // (nr_rp.c: no attachments)
-    if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, k.samples ? k.samples : 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(141, "a capture's render pass could not begin: left out"); return; }
-    if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
+    nr_img *nx[9] = { 0 }; uint32_t nz[9] = { 0 }; uint32_t ncf[8] = { 0 }, rows = 0, tbase[4] = { pc[1], pc[2], pc[3], pc[4] };
+    int tfrp = !tn && nr_rp_on();   // (nr_rp.c: no attachments)
+    if (tn) { if (!nr_tfp_begin(cb, tn, dw->count, &rows)) return; pc[1] = rows; pc[2] = pc[3] = pc[4] = 0; }   // (the point variant's push constants: { first, rows })
+    else if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, k.samples ? k.samples : 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(141, "a capture's render pass could not begin: left out"); return; }
+    else if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = nr_desc_alloc(pr->dsl);
     if (set) {
@@ -356,7 +359,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
         nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
     }
     nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
-    VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    if (!tn) { VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc); }   // (points: nr_tfp_begin set them)
     nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
     // (no stencil values: the capture pipeline has no stencil target, and setting them there is invalid, VUID 08608)
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
@@ -364,7 +367,8 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
         if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     nrv.vkCmdDraw(cb, (uint32_t)dw->count, 1, (uint32_t)dw->first, (uint32_t)dw->base_instance);
-    if (tfrp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb); nr_barrier_all(cb);
+    if (tn) nr_tfp_end(cb, tn, dw->count, vs, tb, to, tr, tbase); else if (tfrp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb);
+    nr_barrier_all(cb);
     for (int b = 0; b < 4; b++) if (tb[b]) S.tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b];
 }
 static void draw(const p_draw *dw, const p_draw_idx *di) {
