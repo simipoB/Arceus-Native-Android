@@ -237,6 +237,9 @@ static void pc_save_async(void) {
 }
 void nr_pcache_save(void);
 void nr_pcache_save(void) { if (g_pcache && !atomic_exchange(&g_pc_saving, 1)) pc_save_main(NULL); }   // (the app going to the background: written now)
+// once a frame (nr_exec_frame_end): pipelines made since the last save are written once 15 s have passed, even when no new one comes after them (an area's burst
+//   came within 15 s of the last save and nothing followed: it was never saved, and the next start made all 257 of Route 4's again, 3 s at the load's end)
+void nr_pcache_tick(void) { if (g_pcache && atomic_load(&g_pso_unsaved) && pc_now() - g_pc_last_ns > 15000000000ull) pc_save_async(); }
 void nr_pso_stats(uint64_t *made, uint64_t *ns);
 void nr_pso_stats(uint64_t *made, uint64_t *ns) { *made = atomic_load(&g_pso_made); *ns = atomic_load(&g_pso_ns); }
 static VkBlendFactor bfac(int f) {

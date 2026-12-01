@@ -83,7 +83,9 @@ void nr_img_read(nr_img *x) {
     x->wr_skipped = 0;
 }
 void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; }
+void nr_pcache_tick(void);   // (nr_shader.c)
 void nr_exec_frame_end(void) {
+    nr_pcache_tick();
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
     g_pidx = 0;
 }
