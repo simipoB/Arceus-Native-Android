@@ -135,6 +135,7 @@ typedef struct { const char *name; void *fn; } nvn_impl;
 static int g_log;
 uint64_t nvn_new_serial(void) { static _Atomic uint64_t n; return ++n; }
 static unsigned g_nsem;                          // Number of semantic implementations (filled by nvn_init_slots)
+static void *g_impl[NVN_NFUNC];                  // each function's implementation, as registered (the slots may hold a tracing / timing entry instead)
 #define OLOG(...) do { if (g_log) LOG("[nvn] " __VA_ARGS__); } while (0)
 
 static void nvn_init_slots(void) {
@@ -148,7 +149,7 @@ static void nvn_init_slots(void) {
         unsigned i = 0;
         while (i < NVN_NFUNC && strcmp(nvn_names[i], im[k].name)) i++;
         if (i == NVN_NFUNC) die("NVN implementation %s is not in main's name table", im[k].name);
-        nvn_slot[i].fn = im[k].fn; hit++;
+        nvn_slot[i].fn = im[k].fn; g_impl[i] = im[k].fn; hit++;
     }
     g_nsem = hit;
 }
@@ -170,6 +171,16 @@ static void *nvn_lookup(const char *name) {
         if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
     LOG("[RED] NVN address lookup of an unknown name: %s", name ? name : "(null)");
     return NULL;
+}
+
+// The game renderer's own calls (dm/gfx/gr NVNCALL): an implementation by name, called directly, not through the game's table or the counting thunks (so DM_NVN_TRACE and
+//   the call counts show only what the game itself still calls); a function with no implementation gets a stand-in that does nothing and returns 0, as the unimplemented entry
+static uint64_t hle_nvn_none(void) { return 0; }
+void *hle_nvn_impl(const char *name);
+void *hle_nvn_impl(const char *name) {
+    nvn_init_slots();
+    for (unsigned i = 0; i < NVN_NFUNC; i++) if (!strcmp(nvn_names[i], name)) return g_impl[i] ? g_impl[i] : (void *)hle_nvn_none;
+    LOG("[RED] hle_nvn_impl: no NVN function %s", name); return (void *)hle_nvn_none;
 }
 
 // nvnBootstrapLoader is imported by main (defined in sdk); after it is forcibly taken over, the NVN driver in sdk is no longer referenced

@@ -20,6 +20,14 @@ void gr_set_main(uint8_t *base, int game);
 //   (ADRP / LDR X8, [X8, #slot] / BLR X8: checked in main+0x2a9cd4c and +0x2aaa8b0). GR_GFN(0x42f0c18, void (*)(void *, ...))(cb, ...)
 #define GR_GFN(slot, type) ((type)(*(void *const *)(void *)(g_gr_main + (slot))))
 // A function of the game's nn::gfx block (main+0x189c000.., 0x90 earlier in Sword), called as it is (its small translation helpers)
+// NVNCALL(slot, name, type): an NVN operation from the game renderer's own code. DM_GR=2: the host's implementation of nvn<name>, called directly (it records into the
+//   command buffer's gr list; the game makes no NVN call); else the game's own table entry at main+slot, as the game called it
+void *hle_nvn_impl(const char *name); int gr_nvn_mode(void);
+#define GR_HLE(name, type) ((type)({ static void *gr_hle_p_; if (!gr_hle_p_) gr_hle_p_ = hle_nvn_impl(#name); gr_hle_p_; }))
+#define NVNCALL(slot, name, type) (gr_nvn_mode() ? GR_HLE(name, type) : GR_GFN(slot, type))
+// the same for Sword / Shield, whose code reaches NVN through a GOT entry to a pointer variable (GR_NVN): DM_GR=2 the host's implementation, else the game's pointer
+int gr_stage2(void);
+#define NVNCALL_GOT(got, name, type) (gr_stage2() ? GR_HLE(name, type) : GR_NVN(got, type))
 #define GR_FN(off, type) ((type)(void *)(g_gr_main + (off) - (g_gr_game == 2 ? 0x90 : 0)))
 
 // The game's current buffered-frame index (*(int *)*(main+0x2615500)): its per-frame objects are arrays indexed by it (command buffer objects 0x170 bytes apart)
