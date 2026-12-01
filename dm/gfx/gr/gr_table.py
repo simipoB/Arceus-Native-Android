@@ -664,6 +664,10 @@ PAL = [
     ('palj_program_delete', 0xea2ee8),
     ('palj_pool_allocator_create', 0x1587e24),
     ('palj_device_resources', 0x1584fe4),
+    ('palk_frame_job', 0xccfe14),   # (gr_api_pal_gfx5.c: the render-thread frame job and the main loop, translated instruction by instruction)
+    ('palk_main_loop', 0x2b79f60),
+    ('palk_blend_cache', 0x14b28b8),
+    ('palk_view_cache', 0x1664ce4),
     ('paleg_cb_nodes_free',            0x2652b60),
     ('pale_draw',                  0xb51ef8),   # (Game Freak's engine renderer, the descendant of Legends: Arceus's: its draw executor)
     ('pale_bind_ubos',             0xb507dc),

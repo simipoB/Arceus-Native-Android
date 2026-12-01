@@ -337,6 +337,7 @@ void arc4_gr_depth_stencil_init(void); void arc4_gr_vertex_state_init(void); voi
 void arc4_gr_texture_init(void); void arc4_gr_texture_finalize(void); void arc4_gr_texture_view_init(void); void arc4_gr_color_target_init(void);
 void arc4_gr_depth_target_init(void); void arc4_gr_view_set_format(void); void arc4_gr_lut_texture_init(void); void arc4_gr_pool_label(void);
 void arc4_gr_buffer_label(void); void arc4_gr_sampler_label(void); 
+void palk_frame_job(void); void palk_main_loop(void); void palk_blend_cache(void); void palk_view_cache(void);   // (by name only: gr_api_pal_gfx5.c, AArch64)
 void pale_draw(const uint8_t *d, uint8_t *ctx); void pale_bind_ubos(const uint8_t *mat, uint8_t *ctx); void pale_bind_ssbo(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e);
 void pale_bind_textures(const uint8_t *mat, uint8_t *ctx); void pale_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid);
 void pale_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *e); void pale_vertex(const uint8_t *mat, uint8_t *ctx);
