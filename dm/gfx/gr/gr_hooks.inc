@@ -186,6 +186,7 @@
     { 1, 1, { 0x18be680, -144, 0x1e237bfe, (void *)sig3_material_setup, "sig3_material_setup" } },
     { 1, 1, { 0x18bea20, -144, 0x7175f5f1, (void *)sig3_material_blend, "sig3_material_blend" } },
     { 1, 1, { 0x18e6f40, -144, 0x5c8c0ffe, (void *)sig3_lut_texture_init, "sig3_lut_texture_init" } },
+    { 2, 1, { 0x189c8e0, -144, 0xb54b9491, (void *)gr_buffer_range, "gr_buffer_range" } },
     { 2, 1, { 0x189cb80, -144, 0xced6d3d6, (void *)grl_add_memory, "grl_add_memory" } },
     { 2, 1, { 0x189cba0, -144, 0x145caec3, (void *)grl_add_memory, "grl_add_memory" } },
     { 2, 1, { 0x189cb20, -144, 0x114009d5, (void *)grl_finalize, "grl_finalize" } },

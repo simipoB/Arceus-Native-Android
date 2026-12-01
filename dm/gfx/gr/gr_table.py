@@ -30,6 +30,7 @@ HOOKS1 = [
 ]
 # Stage 2 (DM_GR=2): nn::gfx command recording into gr's own lists, executed in Vulkan by gr_exec (gr_rec.c); no NVN
 HOOKS2 = [
+    ('gr_buffer_range',              0x189c8e0, G),   # (GetGpuAddress: a query; the host's address, not the game's NVN call)
     ('grl_add_memory',               0x189cb80, G), ('grl_add_memory',             0x189cba0, G),
     ('grl_finalize',                 0x189cb20, G),
     ('grl_begin',                    0x189cbf0, G), ('grl_end',                    0x189cc50, G),

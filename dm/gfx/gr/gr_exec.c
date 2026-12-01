@@ -136,7 +136,7 @@ static void copy_buffer_image(const grc_copy *c, int to_buffer) {
         if (GR_FN(0x189c430, uint32_t (*)(int))(fmt) & 1) { int bw = (int)GR_FN(0x189c3d0, uint32_t (*)(int))(fmt), bh = (int)GR_FN(0x189c400, uint32_t (*)(int))(fmt); row = bw * bh ? row / (bw * bh) : 0; }
     }
     if (r[2]) img = (int64_t)r[2] * row;
-    uint64_t addr = GR_NVN(0x2614668, uint64_t (*)(void *))(*(void *const *)(bufobj + 8)) + (uint64_t)(int64_t)r[0];   // (nvnBufferGetAddress: a host query)
+    uint64_t addr = NVNCALL_GOT(0x2614668, nvnBufferGetAddress, uint64_t (*)(void *))(*(void *const *)(bufobj + 8)) + (uint64_t)(int64_t)r[0];   // (nvnBufferGetAddress: a host query)
     p_copy_b2t o; memset(&o, 0, sizeof o); o.src = addr; o.tex = t; o.has_view = 1; o.view.set_levels = 1; o.view.base_level = (uint8_t)r[9]; o.view.nlevels = 1; o.r = rg;
     p_copy_stride rs = { row, 0 }, is = { img, 1 };
     gr_vk_copy_b2t(&o, &rs, &is, to_buffer);

@@ -203,7 +203,7 @@ void grl_execute(void *queue, const void *o, uint8_t *fence) {
     else { const uint8_t *h = gr_nvn_handle_of(o); if (h && !(nvn_rq_gr && nvn_rq_gr(NULL, h, 0))) gr_exec_submit_nvn(h); }
     // the fence follows the submission, as nn::gfx's NVN backend does it (+0x18a2c20): fence+8 = its own sync at +0x10, synced on the queue (queue+8): the host's
     //   queue fence takes the last submission's fence, which is gr's (a sync object, not a draw)
-    if (fence) { *(void **)(fence + 8) = fence + 0x10; GR_NVN(0x2614a70, void (*)(void *, void *, int, int))(*(void **)((uint8_t *)queue + 8), fence + 0x10, 0, 1); }
+    if (fence) { *(void **)(fence + 8) = fence + 0x10; NVNCALL_GOT(0x2614a70, nvnQueueFenceSync, void (*)(void *, void *, int, int))(*(void **)((uint8_t *)queue + 8), fence + 0x10, 0, 1); }
 }
 
 // ---------- the game's enum translations (main+0x18a2330.. in its nn::gfx block) ----------
@@ -297,7 +297,7 @@ void grl_clear_depth_stencil(void *o, const void *view, float depth, int32_t ste
 }
 void grl_copy_buffer(void *o, const uint8_t *dst, int64_t doff, const uint8_t *src, int64_t soff, uint64_t size) {   // +0x189d3f0 (buffer objects: +8 the NVNbuffer)
     gr_list *l = rec(o); if (!l) return; grc_copy_buffer *c = PUT(l, GRC_COPY_BUFFER, grc_copy_buffer);
-    uint64_t (*addr)(void *) = GR_NVN(0x2614668, uint64_t (*)(void *));   // (nvnBufferGetAddress: a host query, not a command)
+    uint64_t (*addr)(void *) = NVNCALL_GOT(0x2614668, nvnBufferGetAddress, uint64_t (*)(void *));   // (nvnBufferGetAddress: a host query, not a command)
     c->dst = addr(*(void *const *)(dst + 8)) + (uint64_t)doff; c->src = addr(*(void *const *)(src + 8)) + (uint64_t)soff; c->size = size;
 }
 void grl_flush_memory(void *o, uint32_t bits) { gr_list *l = rec(o); if (l) PUT(l, GRC_FLUSH, grc_bits)->bits = bits; }            // +0x189def0
