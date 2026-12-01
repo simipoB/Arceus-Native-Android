@@ -65,6 +65,7 @@ ARC1 = [
     ('arc_pass_clear',          0x2ab06f0),
     ('arc_material_draw',       0x2aaa398),
     ('arc_tf_draw',             0x2aaa488),
+    ('arc_vertex',              0x2ab91c0),
 ]
 # stage 2 (DM_GR=2): the same functions recording gr's own commands (each command buffer records into a gr list then: gr_rec.c gr_nvn_begin)
 ARC2 = [
@@ -77,6 +78,7 @@ ARC2 = [
     ('arc_pass_clear',           0x2ab06f0),
     ('arc_material_draw',        0x2aaa398),
     ('arc_tf_draw',              0x2aaa488),
+    ('arc_vertex',               0x2ab91c0),
 ]
 ARC_FILE_D = 0x2000
 

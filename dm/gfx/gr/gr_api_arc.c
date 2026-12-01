@@ -271,3 +271,37 @@ void arc_tf_draw(const uint8_t *ps, uint8_t *ctx) {
     arc_put_tf_state(ctx, 1, *(const uint64_t *)(ctx + 0x2f0));
     arc_put_rast_discard(ctx, 0);
 }
+
+// ---------- The vertex input (main+0x2ab91c0), read from the instructions; one function for both stages. vd = obj+0x1b0: +0x00 the attribute states' reference
+//   {byte valid; +8 key}, cached in ctx+0x338; +0x10 the stream states' reference, cached in ctx+0x348; +0x20..+0x28 vertex buffers of 16 bytes {index; ring object},
+//   each cached in ctx+0x1b8 + 16 x index. A reference is bound when it differs from its cache (both valid and another key, or only one valid); the cache takes it.
+//   Slots: 0xbf0 BindVertexAttribState, 0xbf8 BindVertexStreamState, 0xc08 BindVertexBuffer; 0x4a0 nvnBufferGetSize (a query) ----------
+static int arc_differs(const uint8_t *c, const uint8_t *e) { return c[0] && e[0] ? *(const uint64_t *)(c + 8) != *(const uint64_t *)(e + 8) : (c[0] | e[0]) != 0; }
+void arc_vertex(const uint8_t *obj, uint8_t *ctx) {
+    const uint8_t *vd = *(const uint8_t *const *)(obj + 0x1b0);
+    for (int k = 0; k < 2; k++) {   // the attribute states (main+0x2a7fad8: 4 bytes each), then the stream states (main+0x2a7fc44: 8 bytes each)
+        const uint8_t *ref = vd + 0x10 * k; uint8_t *c = ctx + 0x338 + 0x10 * k;
+        if (!arc_differs(c, ref)) continue;
+        memcpy(c, ref, 16);
+        if (!ref[0]) continue;
+        const uint8_t *const *v = GR_FN(k ? 0x2a7fc44 : 0x2a7fad8, const uint8_t *const *(*)(void *, const uint8_t *))(*(void *const *)ctx, ref);
+        const uint8_t *st = v[0]; int32_t n = (int32_t)((v[1] - v[0]) >> (k ? 3 : 2));
+        void *cb = CTX_CB(ctx);
+        void *g = n >= 0 && n <= 16 ? gr_nvn_put(cb, k ? GRC_VERTEX_STREAMS : GRC_VERTEX_ATTRIBS, 8 + (uint32_t)n * (k ? 8 : 4)) : NULL;
+        if (g) { ((int32_t *)g)[0] = 0; ((int32_t *)g)[1] = n; memcpy((uint8_t *)g + 8, st, (size_t)n * (k ? 8 : 4)); }
+        else GR_GFN(k ? 0x42f0bf8 : 0x42f0bf0, void (*)(void *, int32_t, const void *))(cb, n, st);   // nvnCommandBufferBindVertexStreamState / AttribState
+    }
+    for (const uint8_t *e = *(const uint8_t *const *)(vd + 0x20), *end = *(const uint8_t *const *)(vd + 0x28); e != end; e += 0x10) {
+        uint32_t idx = *(const uint32_t *)e;
+        const uint8_t *r = arc_ring(*(const uint8_t *const *)(e + 8)); uint8_t *c = ctx + 0x1b8 + 16 * (uint64_t)idx;
+        if (!arc_differs(c, r)) continue;
+        if (r[0]) {
+            const uint8_t *o = *(const uint8_t *const *)(r + 8); uint64_t a = *(const uint64_t *)(o + 0x40);
+            uint64_t n = GR_GFN(0x42f04a0, uint64_t (*)(void *))(*(void *const *)(o + 0x20));
+            void *cb = CTX_CB(ctx); grc_vbuf *g = idx < 16 ? gr_nvn_put(cb, GRC_VERTEX_BUFFER, sizeof *g) : NULL;
+            if (g) *g = (grc_vbuf){ (int32_t)idx, 0, a, n };
+            else GR_GFN(0x42f0c08, void (*)(void *, int32_t, uint64_t, uint64_t))(cb, (int32_t)idx, a, n);   // nvnCommandBufferBindVertexBuffer
+        }
+        memcpy(c, r, 16);
+    }
+}

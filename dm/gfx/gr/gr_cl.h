@@ -23,7 +23,8 @@ enum {
     GRC_NEXT,            // the list goes on in another chunk (payload: its address)
     GRC_NVN,             // an NVN command record (dm/gfx/nvn/nvn_obj.h: op_hdr + payload) that SiGfx recorded through the host NVN into this list (gr_nvn_alloc), until SiGfx is rewritten
     GRC_CLEAR_BOUND, GRC_CLEAR_BOUND_DS,   // a clear of the targets set (one colour target by index / depth and stencil), as NVN's ClearColor / ClearDepthStencil (Legends: Arceus)
-    GRC_PROGRAM, GRC_TF_BIND, GRC_TF_STATE, GRC_RAST_DISCARD,   // a program for a stage mask; transform feedback's buffers and begin / end; rasterizer discard (Legends: Arceus)
+    GRC_PROGRAM, GRC_TF_BIND, GRC_TF_STATE, GRC_RAST_DISCARD,
+    GRC_VERTEX_ATTRIBS, GRC_VERTEX_STREAMS,   // NVN vertex attribute / stream states, n of them from first (Legends: Arceus; the layouts of nvn_obj.h's p_bind_vattr / p_bind_vstream, put with n entries only)   // a program for a stage mask; transform feedback's buffers and begin / end; rasterizer discard (Legends: Arceus)
     GRC_COUNT_
 };
 
@@ -66,6 +67,8 @@ typedef struct { const void *prog; int32_t stages; } grc_program;              /
 typedef struct { int32_t index, pad; uint64_t addr, size; } grc_tf_bind;        //  prog: the program object the game's NVN gave it; what: 0 begin, 1 end, 2 pause, 3 resume)
 typedef struct { int32_t what, pad; uint64_t ctl; } grc_tf_state;
 typedef struct { int32_t on; } grc_rast_discard;
+typedef struct { int32_t first, n; uint32_t st[16]; } grc_vertex_attribs;
+typedef struct { int32_t first, n; uint64_t st[16]; } grc_vertex_streams;
 typedef struct { uint32_t bits; } grc_bits;                                    // flush / invalidate: nn::gfx GPU access flags
 typedef struct { uint64_t addr; } grc_timestamp;
 typedef struct { float w; } grc_line_width;

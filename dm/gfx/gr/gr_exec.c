@@ -336,7 +336,8 @@ static void handles_in(uint64_t *dst, int max, const p_bind_handles *b) {
 // a clear of the targets set (NVN's ClearColor / ClearDepthStencil: an NVN record, or GRC_CLEAR_BOUND / _DS): inside the pass of those targets, begun now if it is not open
 _Static_assert(sizeof(grc_clear_bound) == sizeof(p_clear_color) && sizeof(grc_clear_bound_ds) == sizeof(p_clear_ds), "gr clears: NVN's layouts");
 _Static_assert(sizeof(grc_program) == sizeof(p_bind_program) && sizeof(grc_tf_bind) == sizeof(p_tf_bind) && sizeof(grc_tf_state) == sizeof(p_tf_state) &&
-    sizeof(grc_rast_discard) == sizeof(p_rast_discard), "gr state: NVN's layouts");
+    sizeof(grc_rast_discard) == sizeof(p_rast_discard) && sizeof(grc_vertex_attribs) == sizeof(p_bind_vattr) && sizeof(grc_vertex_streams) == sizeof(p_bind_vstream),
+    "gr state: NVN's layouts");
 static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
@@ -461,8 +462,9 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_TIMESTAMP: if (!state_only && !into) { outside(); gr_vk_timestamp(((const grc_timestamp *)a)->addr); } break;
         case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
         case GRC_CLEAR_BOUND: case GRC_CLEAR_BOUND_DS: if (!state_only && !into) clear_bound(h->op == GRC_CLEAR_BOUND ? a : NULL, h->op == GRC_CLEAR_BOUND_DS ? a : NULL); break;
-        case GRC_PROGRAM: case GRC_TF_BIND: case GRC_TF_STATE: case GRC_RAST_DISCARD: {   // (NVN's records of the same layouts: the same state)
-            op_hdr oh = { h->op == GRC_PROGRAM ? OP_BIND_PROGRAM : h->op == GRC_TF_BIND ? OP_TF_BIND : h->op == GRC_TF_STATE ? OP_TF_STATE : OP_RAST_DISCARD, (uint32_t)(sizeof(op_hdr) + h->size - sizeof *h) };
+        case GRC_PROGRAM: case GRC_TF_BIND: case GRC_TF_STATE: case GRC_RAST_DISCARD: case GRC_VERTEX_ATTRIBS: case GRC_VERTEX_STREAMS: {   // (NVN's records of the same layouts: the same state)
+            op_hdr oh = { h->op == GRC_PROGRAM ? OP_BIND_PROGRAM : h->op == GRC_TF_BIND ? OP_TF_BIND : h->op == GRC_TF_STATE ? OP_TF_STATE : h->op == GRC_RAST_DISCARD ? OP_RAST_DISCARD :
+                          h->op == GRC_VERTEX_ATTRIBS ? OP_BIND_VATTR : OP_BIND_VSTREAM, (uint32_t)(sizeof(op_hdr) + h->size - sizeof *h) };
             nvn_op(&oh, a, depth, into, state_only); break; }
         case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: if (!state_only && !into) { outside(); copy_buffer_image(a, h->op == GRC_IMAGE_TO_BUFFER); } break;
         case GRC_RESOLVE: if (!state_only && !into) { outside(); resolve(a); } break;
