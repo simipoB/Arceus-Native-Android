@@ -297,7 +297,7 @@ static int cacheable_walk(const gr_list *l) {
         case GRC_END: return 1;
         case GRC_NEXT: { const uint8_t *nx; memcpy(&nx, h + 1, 8); p = nx; continue; }
         case GRC_RT: case GRC_CLEAR_COLOR: case GRC_CLEAR_DS: case GRC_COPY_BUFFER: case GRC_COPY_IMAGE: case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER:
-        case GRC_BLIT: case GRC_RESOLVE: case GRC_DISPATCH: case GRC_TIMESTAMP: return 0;
+        case GRC_BLIT: case GRC_RESOLVE: case GRC_DISPATCH: case GRC_TIMESTAMP: case GRC_CLEAR_BOUND: case GRC_CLEAR_BOUND_DS: return 0;
         case GRC_FLUSH: case GRC_INVALIDATE: if (barrier_bits(h->op, ((const grc_bits *)(h + 1))->bits)) return 0; break;   // (a barrier ends the pass: not inside a secondary)
         case GRC_CALL: { const grc_call *c = (const void *)(h + 1); if (c->list && !cacheable(c->list)) return 0; break; }
         case GRC_NVN: { op_hdr oh; memcpy(&oh, h + 1, sizeof oh);
@@ -332,6 +332,13 @@ static void handles_in(uint64_t *dst, int max, const p_bind_handles *b) {
         if (b->defer && b->src) memcpy(&v, (const void *)(uintptr_t)(b->src + 8 * (uint64_t)i), 8);   // (BindTexturesDeferred: the handles are read where the game keeps them, now)
         dst[b->first + i] = v;
     }
+}
+// a clear of the targets set (NVN's ClearColor / ClearDepthStencil: an NVN record, or GRC_CLEAR_BOUND / _DS): inside the pass of those targets, begun now if it is not open
+_Static_assert(sizeof(grc_clear_bound) == sizeof(p_clear_color) && sizeof(grc_clear_bound_ds) == sizeof(p_clear_ds), "gr clears: NVN's layouts");
+static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
+    if (!P.open && !pass_begin(NULL)) return;
+    if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
+    gr_vk_clear(P.sec, &S, cc, cds);
 }
 static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, int state_only) {
     if (nvn_op_state(h->op)) g_dirty = 1;
@@ -378,10 +385,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_DRAW: if (!state_only) draw_in(into, a, NULL); break;
     case OP_DRAW_IDX: if (!state_only) draw_in(into, NULL, a); break;
     case OP_DISPATCH: if (!state_only && !into) { outside(); gr_vk_dispatch(&S, &B, a); } break;
-    case OP_CLEAR_COLOR: case OP_CLEAR_DS: if (!state_only && !into) {   // (inside the pass the targets set: begun now if it is not open)
-        if (!P.open && !pass_begin(NULL)) break;
-        if (!P.sec && !(P.sec = gr_vk_secondary_begin())) break;
-        gr_vk_clear(P.sec, &S, h->op == OP_CLEAR_COLOR ? a : NULL, h->op == OP_CLEAR_DS ? a : NULL); } break;
+    case OP_CLEAR_COLOR: case OP_CLEAR_DS: if (!state_only && !into) clear_bound(h->op == OP_CLEAR_COLOR ? a : NULL, h->op == OP_CLEAR_DS ? a : NULL); break;
     case OP_BARRIER: if (!state_only && !into) { uint32_t bits = (uint32_t)*(const int32_t *)a; if (bits) { if (P.open) pass_end(); else gr_vk_barrier(bits); } } break;
     case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
     case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
@@ -454,6 +458,7 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_COPY_BUFFER: if (!state_only && !into) { const grc_copy_buffer *c = a; outside(); gr_vk_copy_buffer(c->dst, c->src, c->size); } break;
         case GRC_TIMESTAMP: if (!state_only && !into) { outside(); gr_vk_timestamp(((const grc_timestamp *)a)->addr); } break;
         case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
+        case GRC_CLEAR_BOUND: case GRC_CLEAR_BOUND_DS: if (!state_only && !into) clear_bound(h->op == GRC_CLEAR_BOUND ? a : NULL, h->op == GRC_CLEAR_BOUND_DS ? a : NULL); break;
         case GRC_BUFFER_TO_IMAGE: case GRC_IMAGE_TO_BUFFER: if (!state_only && !into) { outside(); copy_buffer_image(a, h->op == GRC_IMAGE_TO_BUFFER); } break;
         case GRC_RESOLVE: if (!state_only && !into) { outside(); resolve(a); } break;
         case GRC_NVN: { op_hdr oh; memcpy(&oh, a, sizeof oh); nvn_op(&oh, (const uint8_t *)a + sizeof oh, depth, into, state_only); break; }

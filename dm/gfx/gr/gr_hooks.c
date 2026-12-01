@@ -17,6 +17,7 @@ void arc_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const ui
 void arc_bind_storage_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *buf);
 void arc_bind_texture(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *tex, const uint8_t *smp, int32_t *tid, int32_t *sid); void arc_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *img);
 void arcl_bind_uniform_buffer(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *buf); void arcl_draw(const uint8_t *d, uint8_t *ctx);   // (stage 2)
+void arc_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx); void arc_pass_clear(const uint8_t *ps, uint8_t *ctx);   // (both stages)
 // stage 2 (gr_rec.c)
 void grl_add_memory(void *o, void *a, uint64_t b, uint64_t c); void grl_finalize(uint8_t *o, void *device); void grl_begin(uint8_t *o); void grl_end(uint8_t *o);
 void grl_dispatch(void *o, int32_t x, int32_t y, int32_t z); void grl_draw(void *o, uint32_t prim, int32_t count, int32_t first);

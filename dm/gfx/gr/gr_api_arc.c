@@ -154,3 +154,50 @@ void arc_bind_image(uint8_t *ctx, uint32_t bits, int32_t slot, const uint8_t *im
         if (bit == 0x80000000u) break;
     }
 }
+
+// ---------- The pass begin (main+0x2ab0408) and its clears (main+0x2ab06f0), read from the instructions. ps: the pass's description; one function for both stages
+//   (gr's commands when the command buffer records into gr, else the NVN calls the game made). GF's NVN table is in the SDK's order (slot 0xb30 + 8 x (n - 1)):
+//   0xcf8 ClearColor, 0xd10 ClearDepthStencil, 0xd30 SetViewports, 0xd48 SetScissors, 0xd50 SetDepthRange ----------
+// the clears: ps+0x88..+0x90 colour entries of 20 bytes {index; rgba}, each ClearColor(index, rgba, 0xf); then ClearDepthStencil when ps+0xc0 (depth: ps+0xc4) or the
+//   stencil mask ps+0xcc (value ps+0xc8) is set: (depth or 0, depth on, stencil or 0, mask)
+void arc_pass_clear(const uint8_t *ps, uint8_t *ctx) {
+    for (const uint8_t *e = *(const uint8_t *const *)(ps + 0x88), *end = *(const uint8_t *const *)(ps + 0x90); e != end; e += 0x14) {
+        void *cb = CTX_CB(ctx); float rgba[4]; memcpy(rgba, e + 4, 16); int32_t idx = *(const int32_t *)e;
+        grc_clear_bound *g = gr_nvn_put(cb, GRC_CLEAR_BOUND, sizeof *g);
+        if (g) { g->index = idx; g->mask = 0xf; memcpy(g->rgba, rgba, 16); }
+        else GR_GFN(0x42f0cf8, void (*)(void *, int32_t, const float *, int32_t))(cb, idx, rgba, 0xf);   // nvnCommandBufferClearColor
+    }
+    int dep = ps[0xc0] != 0; int32_t sm = *(const int32_t *)(ps + 0xcc);
+    if (!dep && !sm) return;
+    float d = dep ? *(const float *)(ps + 0xc4) : 0.0f; int32_t sv = sm ? *(const int32_t *)(ps + 0xc8) : 0;
+    void *cb = CTX_CB(ctx);
+    grc_clear_bound_ds *g = gr_nvn_put(cb, GRC_CLEAR_BOUND_DS, sizeof *g);
+    if (g) *g = (grc_clear_bound_ds){ d, dep, sv, sm };
+    else GR_GFN(0x42f0d10, void (*)(void *, float, uint32_t, int32_t, int32_t))(cb, d, (uint32_t)dep, sv, sm);   // nvnCommandBufferClearDepthStencil
+}
+// the begin: the render targets (main+0x2ab04cc, the game's: it also fills each target's full-size viewport and scissor in ctx), then ps+0x50..+0x58 viewport entries
+//   of 20 bytes {index; x, y, w, h} copied to ctx+0xac + 16 x index, n = the highest index + 1; SetViewports(0, n, ctx+0xac), SetScissors(0, n, ctx+0x12c),
+//   SetDepthRange(ps+0xd0, ps+0xd4); then the clears. As gr's commands: the viewports with the depth range in each (gr, as nr, reads index 0 of each)
+void arc_pass_begin(const uint8_t *ps, void *unused, uint8_t *ctx) {
+    (void)unused;
+    GR_FN(0x2ab04cc, void (*)(const uint8_t *, uint8_t *))(ps, ctx);
+    uint32_t n = 1;
+    for (const uint8_t *e = *(const uint8_t *const *)(ps + 0x50), *end = *(const uint8_t *const *)(ps + 0x58); e != end; e += 0x14) {
+        uint32_t i = *(const uint32_t *)e; memcpy(ctx + 0xac + 16 * (uint64_t)i, e + 4, 16);
+        if (i >= n) n = i + 1;
+    }
+    float dn = *(const float *)(ps + 0xd0), df = *(const float *)(ps + 0xd4);
+    void *cb = CTX_CB(ctx);
+    grc_viewports *v = n <= 16 ? gr_nvn_put(cb, GRC_VIEWPORTS, sizeof *v) : NULL;
+    grc_scissors *s = v ? gr_nvn_put(cb, GRC_SCISSORS, sizeof *s) : NULL;
+    if (v && s) {
+        v->first = 0; v->n = (int32_t)n; s->first = 0; s->n = (int32_t)n;
+        for (uint32_t i = 0; i < n; i++) { memcpy(v->v[i], ctx + 0xac + 16 * i, 16); v->v[i][4] = dn; v->v[i][5] = df; memcpy(s->r[i], ctx + 0x12c + 16 * i, 16); }
+    } else {
+        if (v) { v->first = 0; v->n = 0; }   // (put but no room for the scissors: an empty command, and the NVN calls)
+        GR_GFN(0x42f0d30, void (*)(void *, int32_t, int32_t, const void *))(cb, 0, (int32_t)n, ctx + 0xac);    // nvnCommandBufferSetViewports
+        GR_GFN(0x42f0d48, void (*)(void *, int32_t, int32_t, const void *))(cb, 0, (int32_t)n, ctx + 0x12c);   // nvnCommandBufferSetScissors
+        GR_GFN(0x42f0d50, void (*)(void *, float, float))(cb, dn, df);                                         // nvnCommandBufferSetDepthRange
+    }
+    arc_pass_clear(ps, ctx);
+}

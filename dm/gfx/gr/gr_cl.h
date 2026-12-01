@@ -22,6 +22,7 @@ enum {
     GRC_FLUSH, GRC_INVALIDATE, GRC_TIMESTAMP, GRC_LINE_WIDTH,
     GRC_NEXT,            // the list goes on in another chunk (payload: its address)
     GRC_NVN,             // an NVN command record (dm/gfx/nvn/nvn_obj.h: op_hdr + payload) that SiGfx recorded through the host NVN into this list (gr_nvn_alloc), until SiGfx is rewritten
+    GRC_CLEAR_BOUND, GRC_CLEAR_BOUND_DS,   // a clear of the targets set (one colour target by index / depth and stencil), as NVN's ClearColor / ClearDepthStencil (Legends: Arceus)
     GRC_COUNT_
 };
 
@@ -58,6 +59,8 @@ typedef struct { int32_t prim, itype; uint64_t ib, args; } grc_draw_indirect;
 typedef struct { int32_t x, y, z; } grc_dispatch;
 typedef struct { const void *view; float rgba[4]; int32_t base_layer, layers; } grc_clear_color;
 typedef struct { const void *view; float depth; int32_t stencil, mode; } grc_clear_ds;
+typedef struct { int32_t index, mask; float rgba[4]; } grc_clear_bound;          // (the layouts of nvn_obj.h's p_clear_color / p_clear_ds: gr_exec runs them as those)
+typedef struct { float depth; int32_t depth_mask, stencil, stencil_mask; } grc_clear_bound_ds;
 typedef struct { uint32_t bits; } grc_bits;                                    // flush / invalidate: nn::gfx GPU access flags
 typedef struct { uint64_t addr; } grc_timestamp;
 typedef struct { float w; } grc_line_width;
