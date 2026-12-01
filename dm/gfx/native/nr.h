@@ -29,6 +29,7 @@
     X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) \
     X(vkGetPhysicalDeviceImageFormatProperties) X(vkEnumerateDeviceExtensionProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) \
+    X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFormatProperties2) \
     X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)
 #define NR_VK_DEVICE(X) \
     X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkQueuePresentKHR) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkDestroyFence) X(vkFreeCommandBuffers) \
@@ -219,6 +220,9 @@ typedef struct {
 VkPipeline nr_pso_get(const nr_pkey *k);
 VkPipeline nr_cpso_get(nr_prog *p);
 void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode);
+// nr_fg.c: frame generation (DM_FRAMEGEN=lsfg), used by nr_present
+int nr_fg_on(void); int nr_fg_pictures(uint64_t refresh_ns, uint64_t frame_ns); int nr_fg_ready(VkFormat fmt, uint32_t cw, uint32_t ch);
+int nr_fg_record(VkCommandBuffer cb, const nr_img *x, int32_t cx, int32_t cy, int npic); const nr_img *nr_fg_picture(int k); void nr_fg_counts(uint64_t *gen, uint64_t *plain); int nr_fg_history(void);
 void nr_cache_save(void);   // the pipeline cache to disk if it grew (nr_shader.c: the app going to the background)
 
 // ---------- Command records (nr_exec.c) ----------

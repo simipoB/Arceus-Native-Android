@@ -17,7 +17,7 @@ void nr_set_tex_pool_n(int n) { N.tex_pool_n = n; }
 void *front_metal_layer(void) __attribute__((weak));   // the app's window (Android: its ANativeWindow), NULL while there is none
 enum { SC_MAX = 32, NSLOT = 3 };
 static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_MAX]; uint32_t n; VkFormat fmt; VkExtent2D ext; int srgb;
-                VkSemaphore acq[NSLOT], done[SC_MAX]; VkFence fence[NSLOT]; VkCommandPool pool; VkCommandBuffer cb[NSLOT]; uint32_t slot; } W;
+                VkSemaphore acq[NSLOT], acqx[NSLOT][3], done[SC_MAX]; VkFence fence[NSLOT]; VkCommandPool pool; VkCommandBuffer cb[NSLOT]; uint32_t slot; } W;
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
 static void swap_destroy_now(void) {
     if (!N.dev) return;
@@ -43,7 +43,8 @@ static int swap_make_now(void *win, int srgb) {
 #ifdef __ANDROID__
     if (W.ext.width == 0xffffffffu || 1) { W.ext.width = (uint32_t)ANativeWindow_getWidth((ANativeWindow *)win); W.ext.height = (uint32_t)ANativeWindow_getHeight((ANativeWindow *)win); }
 #endif
-    uint32_t want_n = caps.minImageCount + 1; if (caps.maxImageCount && want_n > caps.maxImageCount) want_n = caps.maxImageCount;
+    uint32_t want_n = caps.minImageCount + (nr_fg_on() ? 4 : 1);   // (frame generation: up to 4 images a frame in flight, nr_fg.c)
+    if (caps.maxImageCount && want_n > caps.maxImageCount) want_n = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = W.surf, .minImageCount = want_n, .imageFormat = W.fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
         .imageExtent = W.ext, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
@@ -59,7 +60,7 @@ static int swap_make_now(void *win, int srgb) {
         VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = W.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = NSLOT };
         nrv.vkAllocateCommandBuffers(N.dev, &ai, W.cb);
         VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
-        for (int i = 0; i < NSLOT; i++) { nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.acq[i]); nrv.vkCreateFence(N.dev, &fci, NULL, &W.fence[i]); }
+        for (int i = 0; i < NSLOT; i++) { nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.acq[i]); for (int k = 0; k < 3; k++) nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.acqx[i][k]); nrv.vkCreateFence(N.dev, &fci, NULL, &W.fence[i]); }
         for (int i = 0; i < SC_MAX; i++) nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.done[i]);
     }
     W.win = win;
@@ -86,6 +87,8 @@ static struct { uint64_t last_log, n, uneven, pauses, sum, nsum, prev; } PS;
 extern int dm_fps_live __attribute__((weak));   // (loader.c: the live target the in-game menu switches)
 static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 uint64_t nr_display_refresh_ns(void) { return g_refresh; }   // (nvn_vk.c dm_display_refresh_ns under the native renderer: the game's vsync timer follows the display)
+static int g_fg_shown = 1;   // (presents a game frame last time: frame generation shows more, each an interval / that apart)
+static uint64_t g_iv;         // (the frame interval nr_pace last asked for)
 static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     static int off = -1; if (off < 0) { const char *e = getenv("DM_NR_PACE"); off = e && !strcmp(e, "0"); }
     if (!N.dtiming || off) return 0;
@@ -101,12 +104,13 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     if (p_past) { uint32_t n = 0;
         if (!p_past(N.dev, sc, &n, NULL) && n) { VkPastPresentationTimingGOOGLE t[16]; if (n > 16) n = 16;
             if (p_past(N.dev, sc, &n, t) >= 0) for (uint32_t i = 0; i < n; i++) { uint64_t a = t[i].actualPresentTime; if (!a) continue; PS.n++; g_vkp.vs = a;
-                if (PS.prev && a > PS.prev) { uint64_t dd = a - PS.prev; if (dd > 4 * iv) PS.pauses++; else { PS.sum += dd; PS.nsum++; if (dd + r / 2 < iv || dd > iv + r / 2) PS.uneven++; } }
+                if (PS.prev && a > PS.prev) { uint64_t dd = a - PS.prev, ivs = iv / (uint64_t)g_fg_shown; if (dd > 4 * iv) PS.pauses++; else { PS.sum += dd; PS.nsum++; if (dd + r / 2 < ivs || dd > ivs + r / 2) PS.uneven++; } }
                 PS.prev = a; } } }
     if (now - PS.last_log >= 10000000000ull) {
         if (PS.last_log && PS.n) NLOG("frame pacing: %llu frames shown in 10 s, %llu uneven, %llu pauses, mean interval %.2f ms (target %.2f ms = %llu refreshes of %.2f ms)",
             (unsigned long long)PS.n, (unsigned long long)PS.uneven, (unsigned long long)PS.pauses, PS.nsum ? PS.sum / 1e6 / (double)PS.nsum : 0.0, iv / 1e6, (unsigned long long)k, r / 1e6);
         PS.n = PS.uneven = PS.pauses = PS.sum = PS.nsum = 0; PS.last_log = now; }
+    g_iv = iv;
     if (k < 2) return 0;   // (the display's own rate: as soon as it can)
     pt->presentID = (uint32_t)++g_pid; pt->desiredPresentTime = vkp_want_grid(&g_vkp, now, r, iv, iv);
     return 1;
@@ -134,38 +138,57 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     uint32_t idx; VkResult r = nrv.vkAcquireNextImageKHR(N.dev, W.sc, 1000000000ull, W.acq[s], VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { swap_job(0, NULL, 0); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
+    int32_t cx = 0, cy = 0, cw = (int32_t)x->w, ch = (int32_t)x->h; if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
+    // frame generation (nr_fg.c): pictures between the frame before and this one, each shown before it on an image of its own (none free within 4 ms: fewer)
+    uint32_t imgs[4] = { idx }; int npic = 0, fg = nr_fg_on() && g_refresh && nr_fg_ready(x->fmt, (uint32_t)cw, (uint32_t)ch);
+    if (fg && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv);
+        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = nrv.vkAcquireNextImageKHR(N.dev, W.sc, 4000000ull, W.acqx[s][k], VK_NULL_HANDLE, &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; } }
     nrv.vkResetFences(N.dev, 1, &W.fence[s]);
     VkCommandBuffer cb = W.cb[s];
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(cb, &bi);
-    VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = W.img[idx], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     nr_barrier_all(cb);
-    nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
-    VkClearColorValue black = {{ 0, 0, 0, 1 }}; VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    nrv.vkCmdClearColorImage(cb, W.img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
-    int32_t cx = 0, cy = 0, cw = (int32_t)x->w, ch = (int32_t)x->h; if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
-    // scaled to fit, centred
-    double sx = (double)W.ext.width / cw, sy = (double)W.ext.height / ch, sc = sx < sy ? sx : sy; int32_t dw = (int32_t)(cw * sc), dh = (int32_t)(ch * sc);
-    int32_t ox = ((int32_t)W.ext.width - dw) / 2, oy = ((int32_t)W.ext.height - dh) / 2;
-    VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { cx, cy, 0 }, { cx + cw, cy + ch, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
-    if (N.origin_ll) { bl.dstOffsets[0].y = oy + dh; bl.dstOffsets[1].y = oy; }   // (row 0 of a lower-left texture is the bottom of the picture)
-    nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, W.img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-    nr_ovl_draw(cb, W.img[idx], W.fmt, W.ext);   // the touch controls over the picture (nr_ovl.c)
-    ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    int made = fg ? nr_fg_record(cb, x, cx, cy, npic) : 0;   // (the frame always goes into the history; pictures once there are two frames before it)
+    // the acquired images in the order they are shown: the pictures made, then the frame; an image acquired for a picture not made shows the frame (all are presented)
+    uint32_t order[4]; int nshow = 0; for (int k = 0; k < made; k++) order[nshow++] = imgs[k];
+    order[nshow++] = imgs[made]; for (int k = made + 1; k <= npic; k++) order[nshow++] = imgs[k];
+    for (int j = 0; j < nshow; j++) {   // each: cleared, the picture scaled to fit and centred, the touch controls over it
+        uint32_t im = order[j]; const nr_img *src = j < made ? nr_fg_picture(j) : x; int32_t sx0 = j < made ? 0 : cx, sy0 = j < made ? 0 : cy;
+        VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = W.img[im], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+        VkClearColorValue black = {{ 0, 0, 0, 1 }}; VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        nrv.vkCmdClearColorImage(cb, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
+        double sx = (double)W.ext.width / cw, sy = (double)W.ext.height / ch, sc = sx < sy ? sx : sy; int32_t dw = (int32_t)(cw * sc), dh = (int32_t)(ch * sc);
+        int32_t ox = ((int32_t)W.ext.width - dw) / 2, oy = ((int32_t)W.ext.height - dh) / 2;
+        VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { sx0, sy0, 0 }, { sx0 + cw, sy0 + ch, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
+        if (N.origin_ll) { bl.dstOffsets[0].y = oy + dh; bl.dstOffsets[1].y = oy; }   // (row 0 of a lower-left texture is the bottom of the picture)
+        nrv.vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        nr_ovl_draw(cb, W.img[im], W.fmt, W.ext);   // the touch controls over the picture (nr_ovl.c)
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
     nrv.vkEndCommandBuffer(cb);
-    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &W.acq[s], .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
-                        .signalSemaphoreCount = 1, .pSignalSemaphores = &W.done[idx] };
-    VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &W.done[idx], .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &idx };
-    VkPresentTimeGOOGLE pt; VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt };
-    if (nr_pace(W.sc, &pt)) pi.pNext = &pti;
+    VkPipelineStageFlags ws[4]; VkSemaphore wsem[4] = { W.acq[s] }, ssem[4];
+    for (int k = 0; k < 4; k++) ws[k] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    for (int k = 0; k < npic; k++) wsem[1 + k] = W.acqx[s][k];
+    for (int j = 0; j < nshow; j++) ssem[j] = W.done[order[j]];
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = (uint32_t)(1 + npic), .pWaitSemaphores = wsem, .pWaitDstStageMask = ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
+                        .signalSemaphoreCount = (uint32_t)nshow, .pSignalSemaphores = ssem };
+    VkPresentTimeGOOGLE pt; int timed = nr_pace(W.sc, &pt);   // (the first shown: the frame's own time; the others an interval / nshow apart)
+    g_fg_shown = made ? nshow : 1;
+    uint64_t sp = timed && nshow > 1 ? g_iv / (uint64_t)nshow : 0;
     pthread_mutex_lock(&g_nr_qmu);
     nrv.vkQueueSubmit(N.q, 1, &si, W.fence[s]);
-    r = nrv.vkQueuePresentKHR(N.q, &pi);
+    r = VK_SUCCESS;
+    for (int j = 0; j < nshow && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR); j++) {
+        VkPresentTimeGOOGLE ptj = pt; if (j) { ptj.presentID = (uint32_t)++g_pid; ptj.desiredPresentTime = pt.desiredPresentTime + (uint64_t)j * sp; }
+        VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &ptj };
+        VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &ssem[j], .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &order[j] };
+        r = nrv.vkQueuePresentKHR(N.q, &pi); }
     pthread_mutex_unlock(&g_nr_qmu);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) swap_job(0, NULL, 0);
     pthread_mutex_unlock(&g_wmu);
+    if (fg) { static uint64_t last; uint64_t now = mono(); if (now - last >= 10000000000ull) { uint64_t gn, pl; nr_fg_counts(&gn, &pl);
+        if (last) NLOG("frame generation: %llu pictures made in 10 s, %llu frames without one (%dx now)", (unsigned long long)gn, (unsigned long long)pl, nshow > 1 ? nshow : 1 + npic); last = now; } }
     if (g_presents == 1 || g_presents % 1800 == 0) NLOG("present %llu (%ux%u texture on a %ux%u window)", (unsigned long long)g_presents, x->w, x->h, W.ext.width, W.ext.height);
     return nr_last_fence();
 }
