@@ -27,7 +27,7 @@ static void state_reset(void) {
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.dr[1] = 1;
 }
 
-static uint64_t g_draws, g_skips, g_nsnap, g_nmdi;
+static uint64_t g_draws, g_skips, g_nsnap, g_nmdi, g_hazards;
 static uint64_t g_dreuse, g_dnew, g_drvreuse, g_drvnew, g_dynskip, g_dpush;   // (DM_NR_STATS: descriptor sets and driver blocks used again or made, state left as it was)
 // ---------- Render pass: the render targets the game set, begun at the first draw or clear ----------
 static struct {
@@ -109,7 +109,7 @@ static void outside(void) { pass_end(); }   // (work that may not run inside a p
 
 uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
 uint64_t nr_sub_splits(void);
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made %llu pushed, driver blocks %llu reused %llu made, %llu state calls left out", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_dpush, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip); }
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made %llu pushed, driver blocks %llu reused %llu made, %llu state calls left out, %llu passes ended for a read of their attachment", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_dpush, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip, (unsigned long long)g_hazards); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -437,6 +437,28 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     dyn_forget();   // (its pipeline, set and state replaced the draws')
     for (int b = 0; b < 4; b++) if (tb[b]) S.tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b];
 }
+// ---------- Reading an attachment of the open pass: a draw sampling (or storing to) an image the open pass draws into. On a tiler the pass's content is still in
+// tile memory, so the read sees stale memory; on any GPU the writes before it in the same pass are not made visible without a barrier. The pass ends first (its writes
+// stored and a barrier), and the draw begins a new pass that loads them. Checked before anything of the draw is bound (pass_end may split the submission).
+// DM_NR_HAZARD=0: not checked, log: counted only. DM_NR_STATS shows the count
+static int hazard_mode(void) { static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; } return m; }
+static int res_tid(int st, const spv_res *r, const nr_how *h) {
+    if (h->what == NW_TEX) return h->reg < NTEX ? (int)(S.tex[st][h->reg] & 0xfffff) : 0;
+    if (h->what == NW_TEXU) return (int)(ubo_word(st, h->reg, h->off) & 0xfffff);
+    if (h->what == NW_IMG) return h->reg < 32 ? (int)(S.img[st][h->reg] & 0xfffff) : 0;
+    (void)r; return 0;
+}
+static int pass_hazard(nr_prog *pr) {
+    if (!P.open || !hazard_mode()) return 0;
+    for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i];
+            if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
+            int tid = res_tid(st, r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL; if (!x) continue;
+            for (int k = 0; k < 9; k++) if (P.sx[k] && (P.sx[k] == x || P.sx[k]->mem == x->mem)) {
+                g_hazards++; NRED_ONCE(151, "a draw reads an image the open pass draws into (slot %d, %s): %s", k, r->name, hazard_mode() == 2 ? "the pass ends first" : "left as it is (DM_NR_HAZARD=log)");
+                return hazard_mode() == 2; } } }
+    return 0;
+}
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return; }   // (diagnosis: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
@@ -452,6 +474,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0]) { g_skips++; NRED_ONCE(73, "a draw without a vertex shader"); return; }
     int prim = dw ? dw->prim : di->prim;
+    if (pass_hazard(pr)) pass_end();   // (before pass_begin: the new pass loads what the old one stored)
     if (!pass_begin()) return;
     // the pipeline's state
     nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;

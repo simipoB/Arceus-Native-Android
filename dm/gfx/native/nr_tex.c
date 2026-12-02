@@ -301,6 +301,7 @@ static int treg_img(int id, tex_t *t, view_t *v, int *has_v, nr_img **xo) {
     if (ok && !x && (x = nr_img_for(t))) { pthread_mutex_lock(&g_tmu); if (id < g_ntreg && g_treg[id].gen == gen) g_treg[id].x = x; pthread_mutex_unlock(&g_tmu); }
     *xo = x; return ok;
 }
+nr_img *nr_tex_img(int tid) { tex_t t; view_t v; int hv = 0; nr_img *x = NULL; return tid && treg_img(tid, &t, &v, &hv, &x) ? x : NULL; }
 int nr_treg(int id, tex_t *t, view_t *v, int *has_v) {
     int ok = 0; pthread_mutex_lock(&g_tmu);
     if (id >= 0 && id < g_ntreg && g_treg[id].ok && (!N.tex_pool_n || id < N.tex_pool_n)) { *t = g_treg[id].t; *v = g_treg[id].v; *has_v = g_treg[id].has_v; ok = 1; }
