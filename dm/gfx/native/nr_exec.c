@@ -667,15 +667,18 @@ static VkPipeline bd_pipe(VkFormat fmt, int rp) {
 }
 static int copy_draw(VkCommandBuffer cb, nr_img *s, nr_img *d, uint32_t sl, uint32_t sy, uint32_t dl, uint32_t dy, const p_copy_t2t *c, int linear) {
     { static int off = -1; if (off < 0) { const char *x = getenv("DM_NR_BLITDRAW"); off = x && !strcmp(x, "0"); } if (off) return 0; }
-    if (s->is3d || d->is3d || !(d->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(fmt_feat_t(d->fmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+    static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGCOPY") != NULL;
+#define BD_NO(why) do { if (lg) NLOG("drawn copy not used: %s", why); return 0; } while (0)
+    if (s->is3d || d->is3d) BD_NO("3D"); if (!(d->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(fmt_feat_t(d->fmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) BD_NO("the destination is no colour attachment");
+    if (!(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) BD_NO("the source cannot be sampled");
     if (linear && !(fmt_feat_t(s->fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) linear = 0;
-    if (nr_fmt_is_int(s->fmt) || nr_fmt_is_int(d->fmt)) return 0;   // (the shader samples and writes float: integer copies keep the blit)
-    int rp = nr_rp_on(); if (!rp && !N.dynren) return 0;
-    if (!bd_init()) return 0;
-    VkPipeline p = bd_pipe(d->fmt, rp); if (!p) return 0;
+    if (nr_fmt_is_int(s->fmt) || nr_fmt_is_int(d->fmt)) BD_NO("integer format");   // (the shader samples and writes float: integer copies keep the blit)
+    int rp = nr_rp_on(); if (!rp && !N.dynren) BD_NO("neither render passes nor dynamic rendering");
+    if (!bd_init()) BD_NO("its layout was not made");
+    VkPipeline p = bd_pipe(d->fmt, rp); if (!p) BD_NO("no pipeline");
     VkImageView sv = nr_view_get(s, VK_IMAGE_VIEW_TYPE_2D_ARRAY, s->fmt, sl, 1, sy, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView dv = nr_view_get(d, VK_IMAGE_VIEW_TYPE_2D, d->fmt, dl, 1, dy, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkDescriptorSet ds = sv && dv ? nr_desc_alloc(BD.dsl) : VK_NULL_HANDLE; if (!ds) return 0;
+    VkDescriptorSet ds = sv && dv ? nr_desc_alloc(BD.dsl) : VK_NULL_HANDLE; if (!ds) BD_NO(sv && dv ? "no descriptor set" : "no view");
     VkDescriptorImageInfo ii = { linear ? BD.sl : BD.sn, sv, VK_IMAGE_LAYOUT_GENERAL };
     VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
     nrv.vkUpdateDescriptorSets(N.dev, 1, &w, 0, NULL);
@@ -686,7 +689,7 @@ static int copy_draw(VkCommandBuffer cb, nr_img *s, nr_img *d, uint32_t sl, uint
     VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { dw, dh } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
     if (rp) { uint32_t cf[8] = { (uint32_t)d->fmt }, aw[9] = { dw }, ah[9] = { dh }, al[9] = { 1 }; nr_img *ax[9] = { d };
-        if (!nr_rp_begin(cb, &ri, cf, 0, 1, ax, aw, ah, al, VK_SUBPASS_CONTENTS_INLINE)) return 0; }
+        if (!nr_rp_begin(cb, &ri, cf, 0, 1, ax, aw, ah, al, VK_SUBPASS_CONTENTS_INLINE)) BD_NO("the render pass did not begin"); }
     else nrv.vkCmdBeginRendering(cb, &ri);
     VkViewport v = { (float)c->dr.xoffset, (float)c->dr.yoffset, (float)c->dr.width, (float)c->dr.height, 0, 1 };
     int32_t x0 = c->dr.xoffset > 0 ? c->dr.xoffset : 0, y0 = c->dr.yoffset > 0 ? c->dr.yoffset : 0;
@@ -696,6 +699,7 @@ static int copy_draw(VkCommandBuffer cb, nr_img *s, nr_img *d, uint32_t sl, uint
     nrv.vkCmdPushConstants(cb, BD.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
     nrv.vkCmdDraw(cb, 3, 1, 0, 0);
     if (rp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb);
+#undef BD_NO
     g_bd_drawn++; dyn_forget();   // (the game's pipeline, sets and dynamic state are bound again at its next draw)
     return 1;
 }
