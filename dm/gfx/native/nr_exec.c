@@ -97,6 +97,7 @@ void nr_img_read(nr_img *x) {
 }
 void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; }
 void nr_exec_frame_end(void) {
+    { void nr_gpu_floor_beat(void); nr_gpu_floor_beat(); }   // (DM_NR_GPU_FLOOR=1: nr_gpufloor.c, peanuts-native's clock floor)
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
     g_pidx = 0;
 }
