@@ -262,12 +262,17 @@ VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt) {
 }
 VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect) {
     if (!x || !x->img) return VK_NULL_HANDLE;
+    // NR_VT_SLICES: a 3D image's depth slices of one level as a 2D / 2D array view (attachments: a 3D view cannot be one, VUID-VkRenderingAttachmentInfo-imageView-12470 /
+    // VkFramebufferCreateInfo-flags-04113; the image is made 2D_ARRAY_COMPATIBLE). Scarlet draws into a 3D texture (its colour grading table) that way
+    int slices = (vt & NR_VT_SLICES) && x->is3d; vt = (VkImageViewType)(vt & ~NR_VT_SLICES);
     if (lvl >= x->levels) lvl = x->levels - 1; if (!nlvl || lvl + nlvl > x->levels) nlvl = x->levels - lvl;
-    uint32_t L = x->is3d ? 1 : x->layers; if (lay >= L) lay = 0; if (!nlay || lay + nlay > L) nlay = L - lay;
+    if (slices) nlvl = 1;
+    uint32_t L = slices ? ((x->depth >> lvl) ? x->depth >> lvl : 1) : x->is3d ? 1 : x->layers; if (lay >= L) lay = 0; if (!nlay || lay + nlay > L) nlay = L - lay;
     if ((vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && (!x->cube_ok || nlay < 6)) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (vt == VK_IMAGE_VIEW_TYPE_CUBE) nlay = 6; if (vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) nlay -= nlay % 6;
     if (vt == VK_IMAGE_VIEW_TYPE_2D && nlay > 1) nlay = 1;
-    if (x->is3d && vt != VK_IMAGE_VIEW_TYPE_3D) vt = VK_IMAGE_VIEW_TYPE_3D;
+    if (slices) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    else if (x->is3d && vt != VK_IMAGE_VIEW_TYPE_3D) vt = VK_IMAGE_VIEW_TYPE_3D;
     if (!x->is3d && vt == VK_IMAGE_VIEW_TYPE_3D) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (x->samples > 1 && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) vt = VK_IMAGE_VIEW_TYPE_2D;
     if (!fmt || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) fmt = x->fmt;

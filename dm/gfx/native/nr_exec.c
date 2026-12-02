@@ -128,12 +128,12 @@ static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img *
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, t); nr_img_gpu_write(x);
     uint32_t lvl = has_v && v->set_levels ? v->base_level : 0, lay = has_v && v->set_layers ? v->min_layer : 0, nl = has_v && v->set_layers && v->nlayers ? v->nlayers : 1;
-    if (x->is3d) { lay = 0; nl = 1; }   // (a 3D target: its first slice; layered 3D rendering is not done yet)
+    if (x->is3d) { uint32_t dz = (x->depth >> lvl) ? x->depth >> lvl : 1; if (!(has_v && v->set_layers)) { lay = 0; nl = dz; } if (lay >= dz) lay = 0; if (lay + nl > dz) nl = dz - lay; }   // (a 3D target: its slices as layers, all of them unless the view picks some: layered drawing reaches each)
     VkFormat f = nr_vkfmt(has_v && v->set_format ? v->format : t->d.format, NULL); if (!f || (x->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) f = x->fmt;
     { static int ri = -1; if (ri < 0) ri = getenv("DM_NR_TEST_REINTERP") != NULL;   // (a test, off: colour targets drawn through their sRGB / linear twin view, so reinterpreting views reach the passes; the picture changes)
       if (ri && x->aspect == VK_IMAGE_ASPECT_COLOR_BIT && x->twin != x->fmt && f == x->fmt) f = x->twin; }
     *w = x->w >> lvl; *h = x->h >> lvl; if (!*w) *w = 1; if (!*h) *h = 1; *layers = nl; *fmt = (uint32_t)f;
-    return nr_view_get(x, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
+    return nr_view_get(x, (VkImageViewType)((nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) | (x->is3d ? NR_VT_SLICES : 0)), f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
 }
 static int pass_begin(void) {
     if (P.open) return 1;

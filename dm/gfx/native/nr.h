@@ -160,6 +160,7 @@ nr_img *nr_img_for(const tex_t *t);            // the image of a texture object 
 void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image
 void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: content from the game's memory where it comes from there
 VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt);   // a view's usages in format fmt (nr_view_get: a reinterpreting view has only its own format's)
+#define NR_VT_SLICES 0x10000   // (nr_view_get: a 3D image's slices as 2D / 2D array: attachments)
 VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect);
 VkFormat nr_vkfmt(int nvn_format, uint8_t swz[4]);
 int nr_fmt_is_int(VkFormat f);                  // 0 float / normalized, 1 uint, 2 sint
