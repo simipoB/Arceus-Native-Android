@@ -147,6 +147,7 @@ typedef struct nr_img {
     uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
     VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
     int gpu, uploaded; uint32_t nup;   // (nup: times uploaded, for the long-frame log: nr_upload_stats)
+    uint64_t stamp, seen; const void *span;   // (CPU-filled: the dirty-page generation of the uploaded content, the last check, its tracked range: nr_img_ready)
     VkImageUsageFlags usage; VkImageCreateFlags cflags; uint8_t fixed; VkFormat twin;   // (cflags: as made, for imageless framebuffers, nr_rp.c)
       // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)

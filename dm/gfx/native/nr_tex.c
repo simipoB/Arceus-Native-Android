@@ -1,4 +1,5 @@
 // Native renderer: images, their views, samplers, and the game's texture / sampler registrations (see nr.h)
+#include "../nvn/nvn_dirty.h"
 #include "nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/nvn_deswizzle.h"
@@ -188,12 +189,22 @@ uint64_t nr_upload_bytes(void) { return __atomic_load_n(&g_up_bytes, __ATOMIC_RE
 uint64_t nr_upload_ns_take(void) { return __atomic_exchange_n(&g_up_ns, 0, __ATOMIC_RELAXED); }
 uint64_t nr_upload_gpu_ns_take(void) { return 0; }
 static void img_upload(nr_img *x, const tex_t *t, int linear);
+// A CPU-filled texture (packaged layout, linear, or written by the CPU) is uploaded from guest memory, its pages write-protected first; at each later use, pages the
+// game wrote since (a fault gave them a newer generation) make it uploaded again, as the older engine does (nvn_vk.c tex_res). Before, nr uploaded once: Scarlet's
+// font atlas, filled glyph by glyph as text appears, showed only the letters it held at its first use ("e you ea y" for "Are you ready", S25+ 12-02).
+// DM_NR_REUPLOAD=0: once, as before
+static int reup_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_REUPLOAD"); v = !(e && !strcmp(e, "0")) && !nvn_dirty_off(); } return v; }
 void nr_img_ready(nr_img *x, const tex_t *t) {
+    if (x && x->uploaded && x->span && !x->gpu && t && t->mem && reup_on()) {
+        uint64_t now = nvn_dirty_now();
+        if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) x->uploaded = 0; }
+    }
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     if (!(t->has_layout || linear || cpu_written(t->serial))) return;   // (render targets and the like: their content is the GPU's)
     if (!g_nr_sub) return;
     x->uploaded = 1;
+    if (reup_on() && t->L.size) { nvn_dirty_protect(t->mem, t->L.size); x->stamp = x->seen = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem, t->L.size); }   // (before the read: a write during it is caught next time)
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     img_upload(x, t, linear);
     clock_gettime(CLOCK_MONOTONIC, &b);
