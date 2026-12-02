@@ -8,11 +8,20 @@
 int front_overlay(dm_ovl_item *it, int max, int width, int height) __attribute__((weak));   // (android_main.c; none in golden_play)
 typedef struct { float rect[4], color[4], shape[4], glyph[4], target[2], rot; } ovl_pc;
 static struct {
-    VkFormat fmt[2]; VkPipeline pipe[2]; int npipe;
+    VkFormat fmt[2]; VkPipeline pipe[2]; VkRenderPass rp[2]; int npipe;   // (rp: GPUs without dynamic rendering, N.dynren 0: a render pass per format)
     VkPipelineLayout pl; VkDescriptorSetLayout dsl; VkDescriptorPool dp; VkDescriptorSet ds; VkSampler samp;
     VkImage font; VkImageView fview; VkBuffer stage; int font_ready, failed;
-    struct { VkImage img; VkImageView v; } views[16]; int nv;
+    struct { VkImage img; VkImageView v; VkFramebuffer fb; VkExtent2D ext; } views[16]; int nv;
 } O;
+static VkRenderPass ovl_rp(VkFormat fmt) {   // the picture kept (load), the controls blended over it, left in the layout the barriers around expect
+    VkAttachmentDescription a = { .format = fmt, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkAttachmentReference r = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sp = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &r };
+    VkRenderPassCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &a, .subpassCount = 1, .pSubpasses = &sp };
+    VkRenderPass rp = VK_NULL_HANDLE; if (nrv.vkCreateRenderPass(N.dev, &ci, NULL, &rp)) return VK_NULL_HANDLE; return rp;
+}
 
 static int ovl_base(void) {   // the layout, the label atlas and its sampler, once
     if (O.pl) return 1;
@@ -60,20 +69,32 @@ static VkPipeline ovl_pipe(VkFormat fmt) {   // one per swapchain format (two at
     VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn };
     VkPipelineRenderingCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt };
-    VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rci, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = O.pl };
-    VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p);
+    VkRenderPass rp = N.dynren ? VK_NULL_HANDLE : ovl_rp(fmt);
+    VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = rp ? NULL : &rci, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = O.pl, .renderPass = rp };
+    VkPipeline p = VK_NULL_HANDLE; VkResult r = !N.dynren && !rp ? VK_ERROR_INITIALIZATION_FAILED : nrv.vkCreateGraphicsPipelines(N.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p);
     nrv.vkDestroyShaderModule(N.dev, vm, NULL); nrv.vkDestroyShaderModule(N.dev, fm, NULL);
     if (r) { NRED_ONCE(130, "touch overlay: pipeline not made (%d)", r); return VK_NULL_HANDLE; }
-    O.fmt[O.npipe] = fmt; O.pipe[O.npipe++] = p; NLOG("touch overlay ready (format %d)", fmt);
+    O.fmt[O.npipe] = fmt; O.rp[O.npipe] = rp; O.pipe[O.npipe++] = p; NLOG("touch overlay ready (format %d%s)", fmt, rp ? ", a render pass" : "");
     return p;
 }
 static VkImageView ovl_view(VkImage img, VkFormat fmt) {   // a view of a swapchain image (kept: the swapchain's images are few)
     for (int i = 0; i < O.nv; i++) if (O.views[i].img == img) return O.views[i].v;
     VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     VkImageView v; if (nrv.vkCreateImageView(N.dev, &vci, NULL, &v)) return VK_NULL_HANDLE;
-    int i = O.nv < 16 ? O.nv++ : 0; O.views[i].img = img; O.views[i].v = v;   // (a new swapchain's images: the oldest slot reused)
+    int i = O.nv < 16 ? O.nv++ : 0;   // (a new swapchain's images: the oldest slot reused, its framebuffer dropped)
+    if (O.views[i].fb) { nrv.vkDestroyFramebuffer(N.dev, O.views[i].fb, NULL); O.views[i].fb = VK_NULL_HANDLE; }
+    O.views[i].img = img; O.views[i].v = v;
     return v;
+}
+static VkFramebuffer ovl_fb(VkImageView v, VkRenderPass rp, VkExtent2D ext) {   // (render-pass route: the view's framebuffer, kept with it)
+    for (int i = 0; i < O.nv; i++) if (O.views[i].v == v) {
+        if (O.views[i].fb && O.views[i].ext.width == ext.width && O.views[i].ext.height == ext.height) return O.views[i].fb;
+        if (O.views[i].fb) nrv.vkDestroyFramebuffer(N.dev, O.views[i].fb, NULL);
+        VkFramebufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 1, .pAttachments = &v, .width = ext.width, .height = ext.height, .layers = 1 };
+        O.views[i].fb = VK_NULL_HANDLE; if (nrv.vkCreateFramebuffer(N.dev, &ci, NULL, &O.views[i].fb)) O.views[i].fb = VK_NULL_HANDLE;
+        O.views[i].ext = ext; return O.views[i].fb; }
+    return VK_NULL_HANDLE;
 }
 // The controls drawn over img (ext, fmt), which is in TRANSFER_DST layout and stays so. 0: nothing to draw
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
@@ -81,6 +102,8 @@ int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
     dm_ovl_item it[128]; int n = front_overlay(it, 128, (int)ext.width, (int)ext.height); if (n <= 0) return 0;
     if (!ovl_base()) { O.failed = 1; NRED_ONCE(131, "touch overlay: its atlas or layout not made"); return 0; }
     VkPipeline p = ovl_pipe(fmt); VkImageView view = ovl_view(img, fmt); if (!p || !view) return 0;
+    VkRenderPass rp = VK_NULL_HANDLE; for (int i = 0; i < O.npipe; i++) if (O.fmt[i] == fmt) rp = O.rp[i];
+    VkFramebuffer fbuf = rp ? ovl_fb(view, rp, ext) : VK_NULL_HANDLE; if (rp && !fbuf) return 0;
     if (!O.font_ready) {   // the label atlas, once, in this same command buffer
         VkImageMemoryBarrier fb = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = O.font, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -98,7 +121,9 @@ int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
     VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, ext }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
-    nrv.vkCmdBeginRendering(cb, &ri);
+    if (rp) { VkRenderPassBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fbuf, .renderArea = { { 0, 0 }, ext } };
+              nrv.vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE); }
+    else nrv.vkCmdBeginRendering(cb, &ri);
     VkViewport v = { 0, 0, (float)ext.width, (float)ext.height, 0, 1 }; VkRect2D sc = { { 0, 0 }, ext };
     nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -110,7 +135,7 @@ int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
         nrv.vkCmdPushConstants(cb, O.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         nrv.vkCmdDraw(cb, 6, 1, 0, 0);
     }
-    nrv.vkCmdEndRendering(cb);
+    if (rp) nrv.vkCmdEndRenderPass(cb); else nrv.vkCmdEndRendering(cb);
     ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
     return 1;

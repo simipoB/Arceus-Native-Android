@@ -2,9 +2,12 @@
 #include "nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/nvn_deswizzle.h"
+#include "../tex/bc_decode.h"
+#include "../tex/etc_encode.h"
 #include "nvn_tex.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -34,6 +37,9 @@ static VkImageAspectFlags fmt_aspect(VkFormat f) {
     return VK_IMAGE_ASPECT_COLOR_BIT;
 }
 static VkFormatFeatureFlags fmt_feat(VkFormat f) { VkFormatProperties p; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, f, &p); return p.optimalTilingFeatures; }
+static int fmt_linear(VkFormat f) {   // (the format can be sampled with linear filtering: else nearest, VUID-vkCmdDrawIndexed-magFilter-04553; depth / stencil formats on Xclipse and PowerVR. Cached: asked per binding)
+    static uint8_t c[256]; if ((unsigned)f >= 256) return !!(fmt_feat(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    if (!c[f]) c[f] = (fmt_feat(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 2 : 1; return c[f] == 2; }
 
 // ---------- Images ----------
 // Keyed by storage address and shape: a texture object is a view of its storage, and the game makes several over one (render target and sampled texture)
@@ -102,6 +108,15 @@ static nr_img *img_make(const tex_t *t) {
     x->usage = use;
     if (x->cube_ok) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (x->is3d) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    // The image as it is about to be made, asked of the driver first: a format's features can list a use its images can not have in this combination (an sRGB format
+    // with storage on Mali, Turnip and the Adreno 740: VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251). Then storage is dropped (a storage view of it is
+    // left out, nr_tex_view, logged), then the format change (no sRGB / linear twin views), until the driver takes it
+    for (int tries = 0; tries < 3; tries++) { VkImageFormatProperties ip;
+        if (nrv.vkGetPhysicalDeviceImageFormatProperties(N.pd, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &ip) != VK_ERROR_FORMAT_NOT_SUPPORTED) break;
+        if (ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) { ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT; use = ci.usage; NRED_ONCE(149, "format %d: no storage images in this combination on this GPU: made without (its storage uses left out)", ci.format); continue; }
+        if (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) { ci.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; ci.pNext = NULL; x->fixed = 1; NRED_ONCE(150, "format %d: not made mutable on this GPU (views keep its format)", ci.format); continue; }
+        break; }
+    x->usage = use;
     x->cflags = ci.flags;
     VkResult r = nrv.vkCreateImage(N.dev, &ci, NULL, &x->img);
     if (r) { NLOG("[RED] image %ux%ux%u (%u layers, %u levels, format %d) not made (%d)", x->w, x->h, x->depth, x->layers, x->levels, x->fmt, r); free(x); return NULL; }
@@ -165,27 +180,56 @@ void nr_tex_init(const tex_t *t) {
 }
 void nr_tex_release(tex_t *t) { (void)t; }   // (images stay with their storage: freed with the pool, not yet)
 
+// The uploads' record for the game layer's long-frame log (hle_nvn.c, through rsel_select.c): first uploads, uploads again (the CPU rewrote it), bytes, time
+// on the render thread (deswizzling included)
+static uint64_t g_up_n, g_up_re, g_up_bytes, g_up_ns;   // (__atomic_* builtins)
+void nr_pkg_stats(uint64_t *u, uint64_t *r) { if (u) *u = __atomic_load_n(&g_up_n, __ATOMIC_RELAXED); if (r) *r = __atomic_load_n(&g_up_re, __ATOMIC_RELAXED); }
+uint64_t nr_upload_bytes(void) { return __atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED); }
+uint64_t nr_upload_ns_take(void) { return __atomic_exchange_n(&g_up_ns, 0, __ATOMIC_RELAXED); }
+uint64_t nr_upload_gpu_ns_take(void) { return 0; }
+static void img_upload(nr_img *x, const tex_t *t, int linear);
 void nr_img_ready(nr_img *x, const tex_t *t) {
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     if (!(t->has_layout || linear || cpu_written(t->serial))) return;   // (render targets and the like: their content is the GPU's)
     if (!g_nr_sub) return;
     x->uploaded = 1;
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    img_upload(x, t, linear);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    __atomic_add_fetch(&g_up_ns, (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED);
+    __atomic_add_fetch(x->nup++ ? &g_up_re : &g_up_n, 1, __ATOMIC_RELAXED);
+}
+static void img_upload(nr_img *x, const tex_t *t, int linear) {
     if (x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     int bw, bh; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb) return;
+    // A GPU without BC textures (Mali, Xclipse, PowerVR: about 6 in 10 Android GPUs) has the image in another format (nvn_fmt_vk.c, set up by nr_core.c): the
+    // blocks are laid out linearly first, then transcoded (ETC2 / EAC / ASTC: etc_encode.h) or decoded (RGBA / RG / R: bc_decode.h) into staging, as the older
+    // engine does (nvn_vk.c bc_convert). Before this the BC blocks went into such an image as they were: wrong pictures and copies past the staging's end.
+    int bck = nvn_fmt_vk_decode(t->d.format), etk = bck ? nvn_fmt_vk_transcode(t->d.format) : 0;
     VkCommandBuffer cb = nr_pre_cb();
     for (uint32_t l = 0; l < x->levels; l++) {
         uint32_t w = x->w >> l, h = x->h >> l, z = x->depth >> l; if (!w) w = 1; if (!h) h = 1; if (!z) z = 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, lsize = pitch * by * z;
         uint32_t nlay = x->is3d ? 1 : x->layers;
-        VkBuffer b; VkDeviceSize o; uint8_t *dst = nr_arena(lsize * nlay, (VkDeviceSize)bpb * 4, &b, &o); if (!dst) return;
+        // the staging's layout: as the texture's (rows of blocks), or what the conversion makes (rows of output blocks, or of texels)
+        int oblk = bck && etk && bc_transcode_blocks(bck); size_t ob = !bck ? (size_t)bpb : etk ? (size_t)bc_transcode_bytes(bck) : (size_t)bc_texel_bytes(bck);
+        uint32_t ocols = !bck || oblk ? bx : w, orows = !bck || oblk ? by : h; size_t opitch = (size_t)ocols * ob, osize = opitch * orows * z;
+        VkBuffer b; VkDeviceSize o; uint8_t *dst = nr_arena(osize * nlay, (VkDeviceSize)(ob < 4 ? 4 : ob) * 4, &b, &o); if (!dst) return;
+        uint8_t *blk = bck ? malloc(lsize) : NULL; if (bck && !blk) return;
+        __atomic_add_fetch(&g_up_bytes, (uint64_t)(osize * nlay), __ATOMIC_RELAXED);
         for (uint32_t ly = 0; ly < nlay; ly++) {
+            uint8_t *lin = bck ? blk : dst + ly * osize;   // (where the texture's own blocks go: straight into staging, or first into memory for the conversion)
             if (linear) {   // rows at the texture's own stride
                 uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
-                for (uint32_t r = 0; r < by * z; r++) memcpy(dst + ly * lsize + r * pitch, t->mem + lo + (uint64_t)r * st, pitch);
-            } else if (nvn_deswizzle(&t->d, l, ly, t->mem, dst + ly * lsize, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); return; }
+                for (uint32_t r = 0; r < by * z; r++) memcpy(lin + r * pitch, t->mem + lo + (uint64_t)r * st, pitch);
+            } else if (nvn_deswizzle(&t->d, l, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }
+            if (bck) for (uint32_t s = 0; s < z; s++)
+                (etk ? bc_transcode_image : bc_decode_image_mt)(bck, blk + s * pitch * by, pitch, (int)w, (int)h, dst + ly * osize + s * opitch * orows, opitch);
         }
-        VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = bx * bw, .bufferImageHeight = by * bh, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, nlay }, .imageExtent = { w, h, z } };
+        free(blk);
+        VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = oblk || !bck ? ocols * (uint32_t)(bck ? 4 : bw) : ocols, .bufferImageHeight = oblk || !bck ? orows * (uint32_t)(bck ? 4 : bh) : orows,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, nlay }, .imageExtent = { w, h, z } };
         nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     }
 }
@@ -236,7 +280,8 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
 }
 
 // ---------- Registrations ----------
-typedef struct { int ok, has_v; tex_t t; view_t v; } treg_t;
+// x: the registration's image once nr_img_for found it (images are never dropped, so it holds until the ID is registered again; gen tells a store that raced a new registration)
+typedef struct { int ok, has_v; tex_t t; view_t v; nr_img *x; uint32_t gen; } treg_t;
 static treg_t *g_treg; static int g_ntreg;
 typedef struct { int ok; samp_par p; VkSampler s, sn; } sreg_t;
 static sreg_t *g_sreg; static int g_nsreg;
@@ -245,8 +290,16 @@ void nr_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id > (1 << 20)) return;
     pthread_mutex_lock(&g_tmu);
     if (id >= g_ntreg) { int n = id + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v;
+    treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->x = NULL; e->gen++;
     pthread_mutex_unlock(&g_tmu);
+}
+// nr_treg and the registration's image together: one lock in the usual case instead of two and nr_img_for's search
+static int treg_img(int id, tex_t *t, view_t *v, int *has_v, nr_img **xo) {
+    int ok = 0; nr_img *x = NULL; uint32_t gen = 0; pthread_mutex_lock(&g_tmu);
+    if (id >= 0 && id < g_ntreg && g_treg[id].ok && (!N.tex_pool_n || id < N.tex_pool_n)) { treg_t *e = &g_treg[id]; *t = e->t; *v = e->v; *has_v = e->has_v; x = e->x; gen = e->gen; ok = 1; }
+    pthread_mutex_unlock(&g_tmu);
+    if (ok && !x && (x = nr_img_for(t))) { pthread_mutex_lock(&g_tmu); if (id < g_ntreg && g_treg[id].gen == gen) g_treg[id].x = x; pthread_mutex_unlock(&g_tmu); }
+    *xo = x; return ok;
 }
 int nr_treg(int id, tex_t *t, view_t *v, int *has_v) {
     int ok = 0; pthread_mutex_lock(&g_tmu);
@@ -340,8 +393,9 @@ VkImageView nr_dummy_view(const spv_res *r, int storage) {
 VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, int sid) {
     tex_t t; view_t v; int hv = 0;
     if (smp) *smp = VK_NULL_HANDLE;
-    if (!tid || !nr_treg(tid, &t, &v, &hv)) return VK_NULL_HANDLE;
-    nr_img *x = nr_img_for(&t); if (!x || !x->img) return VK_NULL_HANDLE;
+    nr_img *x;
+    if (!tid || !treg_img(tid, &t, &v, &hv, &x)) return VK_NULL_HANDLE;
+    if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, &t);
     if (storage && !(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { NRED_ONCE(134, "a storage image over a texture made without the image flag (format %d): not bound", x->fmt); return VK_NULL_HANDLE; }
     if (storage) { nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);   // (store bookkeeping, nr_exec.c)
@@ -371,7 +425,7 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
             : (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     if (storage) for (int i = 0; i < 4; i++) sw[i] = (uint8_t)(2 + i);   // (storage views take no swizzle)
     VkImageView view = nr_view_get(x, VT[vkind(r)], f, lvl, nl, lay, nlay, sw, asp);
-    if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT));
+    if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT) || !fmt_linear(f));
     return view;
 }
 VkBufferView nr_tex_bview(int tid, int sclass) {

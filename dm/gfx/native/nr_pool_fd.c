@@ -81,7 +81,8 @@ void nr_pool_fd_dev_exts(const char **dext, uint32_t *n) {
     int v10 = N.props.apiVersion < VK_API_VERSION_1_1;
     if (!has_fd || (v10 && !has_xmem)) { NLOG("[RED] memory pools: no VK_KHR_external_memory_fd: no fd route (pools not drawn)"); return; }
     if (env_is("DM_VK_NO_DMABUF", 1)) has_dmabuf = 0;
-    PFN_vkGetPhysicalDeviceExternalBufferProperties xbp = (PFN_vkGetPhysicalDeviceExternalBufferProperties)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceExternalBufferProperties");
+    // (a Vulkan 1.0 GPU: the KHR name, VK_KHR_external_memory_capabilities (nr_core.c enables it); the core name there is a 1.1 call it does not have)
+    PFN_vkGetPhysicalDeviceExternalBufferProperties xbp = v10 ? NULL : (PFN_vkGetPhysicalDeviceExternalBufferProperties)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceExternalBufferProperties");
     if (!xbp) xbp = (PFN_vkGetPhysicalDeviceExternalBufferProperties)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
     VkExternalMemoryFeatureFlags feat[2] = { 0, 0 };   // dma-buf, opaque fd
     for (int i = 0; i < 2 && xbp; i++) {

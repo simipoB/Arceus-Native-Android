@@ -22,6 +22,9 @@ static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
 static void swap_destroy_now(void) {
     if (!N.dev) return;
     pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueWaitIdle(N.q); pthread_mutex_unlock(&g_nr_qmu);
+    if (W.pool) {   // (a present dropped with its swapchain leaves its semaphore signalled: fresh ones, so the next submit never signals a signalled one)
+        VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        for (int i = 0; i < SC_MAX; i++) { nrv.vkDestroySemaphore(N.dev, W.done[i], NULL); nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.done[i]); } }
     if (W.sc) nrv.vkDestroySwapchainKHR(N.dev, W.sc, NULL); W.sc = VK_NULL_HANDLE; W.n = 0;
     if (W.surf) nrv.vkDestroySurfaceKHR(N.inst, W.surf, NULL); W.surf = VK_NULL_HANDLE; W.win = NULL;
 }
@@ -43,7 +46,7 @@ static int swap_make_now(void *win, int srgb) {
 #ifdef __ANDROID__
     if (W.ext.width == 0xffffffffu || 1) { W.ext.width = (uint32_t)ANativeWindow_getWidth((ANativeWindow *)win); W.ext.height = (uint32_t)ANativeWindow_getHeight((ANativeWindow *)win); }
 #endif
-    uint32_t want_n = caps.minImageCount + (nr_fg_on() ? 4 : 1);   // (frame generation: up to 4 images a frame in flight, nr_fg.c)
+    uint32_t want_n = caps.minImageCount + (nr_fg_on() ? 4 : 2);   // (frame generation: up to 4 images a frame in flight, nr_fg.c; else one more than before for the frame the present thread holds for its place)
     if (caps.maxImageCount && want_n > caps.maxImageCount) want_n = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = W.surf, .minImageCount = want_n, .imageFormat = W.fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
         .imageExtent = W.ext, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -72,7 +75,9 @@ static int swap_make_now(void *win, int srgb) {
 struct swap_job { int make; void *win; int srgb, r; };
 static void *swap_job_main(void *p) { struct swap_job *j = p; if (j->make) j->r = swap_make_now(j->win, j->srgb); else swap_destroy_now(); return NULL; }
 static int swap_job(int make, void *win, int srgb) { struct swap_job j = { make, win, srgb, 0 }; pthread_t t; if (pthread_create(&t, NULL, swap_job_main, &j)) return 0; pthread_join(t, NULL); return j.r; }
-void nr_window_term(void) { if (!N.dev) return; pthread_mutex_lock(&g_wmu); if (W.sc || W.surf) swap_job(0, NULL, 0); pthread_mutex_unlock(&g_wmu); }
+static void present_drain(void);
+static int present_lost_take(void);
+void nr_window_term(void) { if (!N.dev) return; pthread_mutex_lock(&g_wmu); present_drain(); present_lost_take(); if (W.sc || W.surf) swap_job(0, NULL, 0); pthread_mutex_unlock(&g_wmu); }
 
 // ---------- Frame pacing (VK_GOOGLE_display_timing), as the older engine paces by default (nvn_vk.c pace_time, vk_pace.h vkp_want_grid): each frame asks to be shown
 // one frame interval (1 / the game's frame rate, whole refreshes of the display) after the one before, on the display's own vsyncs, a full interval ahead of being handed
@@ -80,6 +85,8 @@ void nr_window_term(void) { if (!N.dev) return; pthread_mutex_lock(&g_wmu); if (
 // record goes to the log: frames shown, uneven (more than half a refresh off the interval), pauses (over 4 intervals), mean interval. DM_NR_PACE=0: off
 #include "vk_pace.h"
 #include <time.h>
+#include <errno.h>
+#include <pthread.h>
 int nr_fps_target(void);
 static vk_pacer g_vkp; static uint64_t g_refresh, g_pid;
 static PFN_vkGetRefreshCycleDurationGOOGLE p_refresh; static PFN_vkGetPastPresentationTimingGOOGLE p_past;
@@ -89,9 +96,94 @@ static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &
 uint64_t nr_display_refresh_ns(void) { return g_refresh; }   // (nvn_vk.c dm_display_refresh_ns under the native renderer: the game's vsync timer follows the display)
 static int g_fg_shown = 1;   // (presents a game frame last time: frame generation shows more, each an interval / that apart)
 static uint64_t g_iv;         // (the frame interval nr_pace last asked for)
+// ---------- Pacing without display timing (nr_vsync.c): the grid on the display's vsyncs as Choreographer reports them ----------
+// The frame's place on the grid is one interval after the one before; it is handed to the display (the present thread below) just after the vsync before that
+// place, so FIFO shows it there and never a refresh early. A frame that can not make its place any more (handed over later than that) takes the first place it
+// can make, and the grid goes on from there. No Choreographer (or not yet): a 60 Hz timer grid. Every 10 s: frames handed over, late ones, mean interval.
+// DM_NR_PACE=vsync uses this even with display timing (to test it on the S25+); DM_NR_PACE=0: off (as soon as ready)
+int nr_vsync_get(uint64_t *vs, uint64_t *period);
+static int pace_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_NR_PACE"); m = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "vsync") ? 2 : 1;
+    NLOG("frame pacing: %s", m == 0 ? "off (DM_NR_PACE=0)" : m == 2 ? "the display's vsyncs from Choreographer (DM_NR_PACE=vsync)" : N.dtiming ? "display timing" : "the display's vsyncs from Choreographer (no display timing)"); } return m; }
+static struct { uint64_t tgt, last_log, n, late, sum, nsum, prev; } VG;
+static uint64_t vsync_gate(uint64_t *iv_out) {
+    uint64_t now = mono(), vs = 0, r = 0;
+    if (!nr_vsync_get(&vs, &r) || !r) { r = 16666667ull; vs = 0; }
+    int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
+    uint64_t frame = 1000000000ull / (uint64_t)(fps > 0 ? fps : 30), k = (frame + r / 2) / r; if (!k) k = 1;
+    uint64_t iv = k * r, eps = 1000000ull; *iv_out = iv;
+    if (k < 2) return 0;   // (the display's own rate: FIFO paces it)
+    uint64_t t = VG.tgt ? VG.tgt + iv : 0;
+    if (t && vs) { int64_t m = ((int64_t)(t - vs) + (int64_t)r / 2) / (int64_t)r; t = vs + (uint64_t)(m * (int64_t)r); }   // (on a vsync the display reported: no drift)
+    // The lead, as the display-timing route asks (vkp_want_grid with a lead of one interval): a frame (re)starting the grid takes the place an interval after the
+    // first it could make, so a later frame that comes up to an interval late (the game's own work, 40-60 ms frames on the S25+) still makes its place and the
+    // screen does not show the hitch. Costs an interval of input delay. DM_NR_PACE_LEAD=0: the first place it can make, no lead.
+    static int lead = -1; if (lead < 0) { const char *e = getenv("DM_NR_PACE_LEAD"); lead = !(e && !strcmp(e, "0")); }
+    if (!t || t - r + eps < now) {   // late (or the first): the first place it can still make, plus the lead
+        if (t) VG.late++;
+        uint64_t base = vs ? vs : now; t = base + ((now + r - eps - base) / r + 1) * r; while (t - r + eps < now) t += r;
+        if (lead && !VG.tgt) t += iv; }   // (the lead once, when the grid starts: after a late frame the first place it can make, no lead again: a restart then shows a 3-4 refresh gap, not 5 (scratchpad sim/gate2.c))
+    VG.tgt = t;
+    uint64_t g = t - r + eps;
+    if (VG.prev) { uint64_t d = g - VG.prev; VG.sum += d; VG.nsum++; } VG.prev = g; VG.n++;
+    if (now - VG.last_log >= 10000000000ull) {
+        if (VG.last_log && VG.n) NLOG("frame pacing (vsync): %llu frames handed over in 10 s, %llu late, mean interval %.2f ms (target %.2f ms = %llu refreshes of %.2f ms%s)",
+            (unsigned long long)VG.n, (unsigned long long)VG.late, VG.nsum ? VG.sum / 1e6 / (double)VG.nsum : 0.0, iv / 1e6, (unsigned long long)k, r / 1e6, vs ? "" : ", no vsyncs: a timer");
+        VG.n = VG.late = VG.sum = VG.nsum = 0; VG.last_log = now; }
+    return g;
+}
+
+// ---------- The present thread: vkQueuePresentKHR off the render thread (it was ~250 of its samples in 10 s on the S25+, 12-01 simpleperf), each present
+// waiting first for its gate (vsync pacing above; 0: at once). The swapchain is used by one thread at a time (g_scmu: present, acquire, the display's record);
+// the render thread acquires without waiting inside the lock (timeout 0, retried), so a present held for its gate (up to the lead) never blocks it. It waits
+// for the queue to be empty only to drop the swapchain. DM_NR_PRESENT_THREAD=0: presents on the render thread as before.
+static pthread_mutex_t g_scmu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { uint32_t idx; VkSemaphore sem; int timed; VkPresentTimeGOOGLE pt; uint64_t gate; } pjob;
+static struct { pjob q[8]; int head, tail, busy, lost, started, on; pthread_mutex_t mu; pthread_cond_t cv; } PT = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static void *present_main(void *a) {
+    (void)a;
+    pthread_mutex_lock(&PT.mu);
+    for (;;) {
+        while (PT.head == PT.tail) pthread_cond_wait(&PT.cv, &PT.mu);
+        pjob j = PT.q[PT.head % 8]; PT.busy = 1; pthread_mutex_unlock(&PT.mu);
+        if (j.gate) { struct timespec ts = { (time_t)(j.gate / 1000000000ull), (long)(j.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }
+        VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &j.pt };
+        VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = j.timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &j.sem, .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &j.idx };
+        VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
+        if (!PT.lost) { pthread_mutex_lock(&g_scmu); pthread_mutex_lock(&g_nr_qmu); r = nrv.vkQueuePresentKHR(N.q, &pi); pthread_mutex_unlock(&g_nr_qmu); pthread_mutex_unlock(&g_scmu); }
+        pthread_mutex_lock(&PT.mu);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) PT.lost = 1;   // (the rest of this swapchain's presents are dropped; the render thread remakes it)
+        PT.head++; PT.busy = 0; pthread_cond_broadcast(&PT.cv);
+    }
+    return NULL;
+}
+static int present_thread_on(void) {
+    if (!PT.started) { PT.started = 1; const char *e = getenv("DM_NR_PRESENT_THREAD"); int want = !(e && !strcmp(e, "0"));
+        pthread_t t; PT.on = want && !pthread_create(&t, NULL, present_main, NULL); if (PT.on) pthread_detach(t);
+        NLOG("presents: %s", PT.on ? "on a thread of their own" : want ? "[RED] thread not started: on the render thread" : "on the render thread (DM_NR_PRESENT_THREAD=0)"); }
+    return PT.on;
+}
+static void present_drain(void) {   // (the queue empty and no present running: the swapchain is the caller's)
+    if (!PT.on) return;
+    pthread_mutex_lock(&PT.mu); while (PT.head != PT.tail || PT.busy) pthread_cond_wait(&PT.cv, &PT.mu); pthread_mutex_unlock(&PT.mu);
+}
+static int present_lost_take(void) { pthread_mutex_lock(&PT.mu); int l = PT.lost; PT.lost = 0; pthread_mutex_unlock(&PT.mu); return l; }
+static void present_push(const pjob *j) {   // (at most 8 waiting: with the lead about two frames' worth, frame generation's pictures included)
+    pthread_mutex_lock(&PT.mu); while (PT.tail - PT.head >= 8) pthread_cond_wait(&PT.cv, &PT.mu);
+    PT.q[PT.tail++ % 8] = *j; pthread_cond_signal(&PT.cv); pthread_mutex_unlock(&PT.mu); }
+// an image of the swapchain: tried at once under g_scmu and again every half millisecond outside it, up to timeout_ns (the present thread gets the lock between)
+static VkResult acquire(VkSemaphore sem, uint64_t timeout_ns, uint32_t *idx) {
+    if (!PT.on) return nrv.vkAcquireNextImageKHR(N.dev, W.sc, timeout_ns, sem, VK_NULL_HANDLE, idx);
+    uint64_t end = mono() + timeout_ns;
+    for (;;) {
+        pthread_mutex_lock(&g_scmu); VkResult r = nrv.vkAcquireNextImageKHR(N.dev, W.sc, 0, sem, VK_NULL_HANDLE, idx); pthread_mutex_unlock(&g_scmu);
+        if ((r != VK_NOT_READY && r != VK_TIMEOUT) || mono() >= end) return r;
+        struct timespec ts = { 0, 500000 }; nanosleep(&ts, NULL);
+    }
+}
+static void sc_drop(void) { present_drain(); present_lost_take(); swap_job(0, NULL, 0); VG.tgt = 0; }   // (a new swapchain starts its grid again, with its lead)   // (every present handed over has run or been dropped first)
+
 static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
-    static int off = -1; if (off < 0) { const char *e = getenv("DM_NR_PACE"); off = e && !strcmp(e, "0"); }
-    if (!N.dtiming || off) return 0;
+    if (!N.dtiming || !pace_mode()) return 0;   // (DM_NR_PACE=vsync on a display-timing GPU: the display's record is still read and logged below, the time is not asked)
     if (!p_refresh) { p_refresh = (PFN_vkGetRefreshCycleDurationGOOGLE)nrv.vkGetDeviceProcAddr(N.dev, "vkGetRefreshCycleDurationGOOGLE"); p_past = (PFN_vkGetPastPresentationTimingGOOGLE)nrv.vkGetDeviceProcAddr(N.dev, "vkGetPastPresentationTimingGOOGLE"); if (!p_refresh) return 0; }
     uint64_t now = mono();
     { static uint64_t last; if (now - last >= 1000000000ull) { last = now; VkRefreshCycleDurationGOOGLE rc = { 0 };
@@ -112,6 +204,7 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
         PS.n = PS.uneven = PS.pauses = PS.sum = PS.nsum = 0; PS.last_log = now; }
     g_iv = iv;
     if (k < 2) return 0;   // (the display's own rate: as soon as it can)
+    if (pace_mode() == 2) { pt->presentID = (uint32_t)++g_pid; pt->desiredPresentTime = 0; return 1; }   // (vsync pacing on a display-timing GPU: an ID so the display reports it, no time asked)
     pt->presentID = (uint32_t)++g_pid; pt->desiredPresentTime = vkp_want_grid(&g_vkp, now, r, iv, iv);
     return 1;
 }
@@ -131,18 +224,19 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     }
     int srgb =x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B8G8R8A8_SRGB;
     pthread_mutex_lock(&g_wmu);
-    if (W.sc && (W.win != win || W.srgb != srgb)) swap_job(0, NULL, 0);
+    if (present_thread_on() && present_lost_take()) sc_drop();   // (a present found the swapchain out of date: remade below)
+    if (W.sc && (W.win != win || W.srgb != srgb)) sc_drop();
     if (!W.sc && !swap_job(1, win, srgb)) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     uint32_t s = W.slot; W.slot = (W.slot + 1) % NSLOT;
     nrv.vkWaitForFences(N.dev, 1, &W.fence[s], VK_TRUE, UINT64_MAX);
-    uint32_t idx; VkResult r = nrv.vkAcquireNextImageKHR(N.dev, W.sc, 1000000000ull, W.acq[s], VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { swap_job(0, NULL, 0); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
+    uint32_t idx; VkResult r = acquire(W.acq[s], 1000000000ull, &idx);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { sc_drop(); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     int32_t cx = 0, cy = 0, cw = (int32_t)x->w, ch = (int32_t)x->h; if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
     // frame generation (nr_fg.c): pictures between the frame before and this one, each shown before it on an image of its own (none free within 4 ms: fewer)
     uint32_t imgs[4] = { idx }; int npic = 0, fg = nr_fg_on() && g_refresh && nr_fg_ready(x->fmt, (uint32_t)cw, (uint32_t)ch);
     if (fg && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv);
-        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = nrv.vkAcquireNextImageKHR(N.dev, W.sc, 4000000ull, W.acqx[s][k], VK_NULL_HANDLE, &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; } }
+        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = acquire(W.acqx[s][k], 4000000ull, &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; } }
     nrv.vkResetFences(N.dev, 1, &W.fence[s]);
     VkCommandBuffer cb = W.cb[s];
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(cb, &bi);
@@ -173,19 +267,23 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     for (int j = 0; j < nshow; j++) ssem[j] = W.done[order[j]];
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = (uint32_t)(1 + npic), .pWaitSemaphores = wsem, .pWaitDstStageMask = ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
                         .signalSemaphoreCount = (uint32_t)nshow, .pSignalSemaphores = ssem };
-    VkPresentTimeGOOGLE pt; int timed = nr_pace(W.sc, &pt);   // (the first shown: the frame's own time; the others an interval / nshow apart)
+    VkPresentTimeGOOGLE pt; memset(&pt, 0, sizeof pt); pthread_mutex_lock(&g_scmu); int timed = nr_pace(W.sc, &pt); pthread_mutex_unlock(&g_scmu);   // (the first shown: the frame's own time; the others an interval / nshow apart)
+    uint64_t gate = 0; if ((!timed || pace_mode() == 2) && pace_mode()) { uint64_t iv = 0; gate = vsync_gate(&iv); if (iv) g_iv = iv; }   // (no display timing: the hand-over's own time)
     g_fg_shown = made ? nshow : 1;
-    uint64_t sp = timed && nshow > 1 ? g_iv / (uint64_t)nshow : 0;
+    uint64_t sp = (timed || gate) && nshow > 1 ? g_iv / (uint64_t)nshow : 0;
     pthread_mutex_lock(&g_nr_qmu);
     nrv.vkQueueSubmit(N.q, 1, &si, W.fence[s]);
+    pthread_mutex_unlock(&g_nr_qmu);
     r = VK_SUCCESS;
     for (int j = 0; j < nshow && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR); j++) {
-        VkPresentTimeGOOGLE ptj = pt; if (j) { ptj.presentID = (uint32_t)++g_pid; ptj.desiredPresentTime = pt.desiredPresentTime + (uint64_t)j * sp; }
-        VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &ptj };
+        pjob jb = { .idx = order[j], .sem = ssem[j], .timed = timed, .pt = pt, .gate = gate ? gate + (uint64_t)j * sp : 0 };
+        if (j && timed) { jb.pt.presentID = (uint32_t)++g_pid; jb.pt.desiredPresentTime = pt.desiredPresentTime ? pt.desiredPresentTime + (uint64_t)j * sp : 0; }
+        if (PT.on) { present_push(&jb); continue; }
+        if (jb.gate) { struct timespec ts = { (time_t)(jb.gate / 1000000000ull), (long)(jb.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }
+        VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &jb.pt };
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &ssem[j], .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &order[j] };
-        r = nrv.vkQueuePresentKHR(N.q, &pi); }
-    pthread_mutex_unlock(&g_nr_qmu);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) swap_job(0, NULL, 0);
+        pthread_mutex_lock(&g_nr_qmu); r = nrv.vkQueuePresentKHR(N.q, &pi); pthread_mutex_unlock(&g_nr_qmu); }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) sc_drop();
     pthread_mutex_unlock(&g_wmu);
     if (fg) { static uint64_t last; uint64_t now = mono(); if (now - last >= 10000000000ull) { uint64_t gn, pl; nr_fg_counts(&gn, &pl);
         if (last) NLOG("frame generation: %llu pictures made in 10 s, %llu frames without one (%dx now)", (unsigned long long)gn, (unsigned long long)pl, nshow > 1 ? nshow : 1 + npic); last = now; } }

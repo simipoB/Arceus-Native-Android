@@ -40,6 +40,7 @@
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) \
     X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyPipeline) X(vkDestroyPipelineLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
     X(vkCreateCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
@@ -51,7 +52,7 @@
     X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) \
-    X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
+    X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
 #define NR_X_DECL(n) PFN_##n n;
 typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR; } nr_vkfn;
 extern nr_vkfn nrv;
@@ -74,7 +75,8 @@ typedef struct {
     int custom_border;        // VK_EXT_custom_border_color
     int divisor;              // VK_EXT_vertex_attribute_divisor
     uint32_t maxpush;         // VK_KHR_push_descriptor: a program with at most this many descriptors has them pushed into the command buffer, no set (0: none; DM_NR_PUSH=0)
-    int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
+    int imageless;            // Vulkan 1.2 imagelessFramebuffer (nr_rp.c: only for DM_NR_FB_IMAGELESS=1; framebuffers holding their views need nothing)
+    int dynren;               // dynamic rendering (Vulkan 1.3 or VK_KHR_dynamic_rendering, feature on); without it (Vulkan 1.0-1.2 GPUs) every pass is a render pass (nr_rp.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
     VkBuffer zero_buf;        // 64 KB of zeros: unbound buffers and vertex attributes read 0, as on the Switch
@@ -144,7 +146,7 @@ typedef struct nr_img {
     const uint8_t *mem; nvn_texdesc d; VkFormat fmt; VkImageAspectFlags aspect;
     uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
     VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
-    int gpu, uploaded;
+    int gpu, uploaded; uint32_t nup;   // (nup: times uploaded, for the long-frame log: nr_upload_stats)
     VkImageUsageFlags usage; VkImageCreateFlags cflags; uint8_t fixed; VkFormat twin;   // (cflags: as made, for imageless framebuffers, nr_rp.c)
       // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
@@ -198,6 +200,10 @@ typedef struct nr_shader {
     uint8_t color_mask, color_known;           // fragment shaders: the colour outputs they write (reflection "colors")
     int tf[4][2]; uint16_t tf_stride[4];        // vertex shaders: transform feedback captures (reflection "tf"): per buffer { output location, components }, bytes a vertex
     VkShaderModule tfmod;                       // their capture variant (spv_tf_variant): the outputs stored into storage buffers NR_TF_BIND + b
+    spv_input glin[32]; int nglin;              // (the GL-depth variant's own inputs: their types decide the vertex formats when it is used, pso_make)
+    uint32_t *vcode, *glcode; size_t vnw, glnw;   // vertex shaders: their code (and the GL-depth variant's), kept for the integer-read variants below
+    struct { uint32_t um, sm; int gl; VkShaderModule m; } vraw[8]; int nvraw;   // (8 / 16-bit integer formats under float inputs: read as integers and bitcast, spv_vin_raw; Arm GPUs)
+    VkShaderModule glmod;                       // vertex shaders on a GPU without VK_EXT_depth_clip_control (Mali): the translator's GL-depth variant (<key>.gl.spv, z remapped from [-w, w]), used for GL-depth draws
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
@@ -207,6 +213,7 @@ typedef struct nr_prog {
     struct nr_prog *next;
 } nr_prog;
 nr_prog *nr_prog_get(const prog_t *const bst[6]);   // the programs bound per stage (NULL where none)
+nr_prog *nr_prog_of_vs(nr_shader *vs);              // a transform feedback capture's program: the vertex stage alone
 // A graphics pipeline's whole state (zeroed, then filled: it is hashed as bytes)
 typedef struct {
     nr_prog *prog;

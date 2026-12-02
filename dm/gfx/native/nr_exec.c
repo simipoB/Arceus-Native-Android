@@ -366,6 +366,16 @@ static VkFormat vfmt_for(int nvn_fmt, int cls) {
     if (cls) NRED_ONCE(71, "a float vertex format (%#x) under an integer input: read as it is", nvn_fmt);
     return f;
 }
+// The binding constant attributes read (one zero buffer, stride 0): 16, past the game's 16 streams, where the GPU has 17 or more vertex bindings; on GPUs with 16
+// (PowerVR, some Adreno and Mali: maxVertexInputBindings) the first stream this draw does not use instead (VUID-VkVertexInputBindingDescription-binding-00618).
+// Its bit moves in vbm too; the binding loops give it the zero buffer. 16 when every stream is in use (logged)
+static int const_bind(nr_pkey *k, uint32_t *vbm) {
+    if (!(*vbm >> 16 & 1) || N.props.limits.maxVertexInputBindings > 16) return 16;
+    uint32_t lim = N.props.limits.maxVertexInputBindings, b = 0; while (b < lim && (*vbm >> b & 1)) b++;
+    if (b >= lim) { NRED_ONCE(148, "a draw with all %u vertex bindings in use and constant attributes: past the GPU's limit", lim); return 16; }
+    for (int l = 0; l < 32; l++) if (k->attr[l].used && k->attr[l].bind == 16) k->attr[l].bind = (uint8_t)b;
+    *vbm = (*vbm & ~(1u << 16)) | 1u << b; return (int)b;
+}
 static VkCompareOp cmp_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkCompareOp)(nvn - 1) : VK_COMPARE_OP_ALWAYS; }
 static VkStencilOp sop_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkStencilOp)(nvn - 1) : VK_STENCIL_OP_KEEP; }
 // a draw's program: the graphics stages only. A compute program the game left bound must not join it: its bindings start at 0 like the vertex stage's, which made
@@ -383,6 +393,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     if (dw->count <= 0) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0] || !pr->tf) { NRED_ONCE(111, "transform feedback with a vertex shader that has no capture variant: not captured"); return; }
     nr_shader *vs = pr->sh[0];
+    pr = nr_prog_of_vs(vs); if (!pr || !pr->tf) return;   // (the vertex stage alone: the bound fragment shader takes no part in a capture)
     VkBuffer tb[4] = {0}; VkDeviceSize to[4] = {0}, tr[4] = {0}; uint32_t pc[5] = { (uint32_t)dw->first, 0, 0, 0, 0 };
     VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment ? N.props.limits.minStorageBufferOffsetAlignment : 256;
     for (int b = 0; b < 4; b++) { if (!vs->tf_stride[b]) continue;
@@ -400,6 +411,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
                                       k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
+    int cbnd = const_bind(&k, &vbm);
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
     pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1 };
@@ -418,7 +430,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     // (no stencil values: the capture pipeline has no stencil target, and setting them there is invalid, VUID 08608)
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0;
-        if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
+        if (b < 16 && (int)b != cbnd && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     nrv.vkCmdDraw(cb, (uint32_t)dw->count, 1, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     if (tfrp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb); nr_barrier_all(cb);
@@ -451,8 +463,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     int ccw = S.poly.front == NVN_FRONT_FACE_CCW; if (N.origin_ll) ccw = !ccw;
     k.front = (uint8_t)(ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     k.clamp = (uint8_t)!!S.depth_clamp; k.depth_zero = (uint8_t)N.depth_zero; k.a2c = S.ms.a2c;
-    k.logic_en = S.color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = (uint8_t)S.color.logic_op; k.blend_en = (uint8_t)S.color.blend_en; k.chmask = S.chmask.mask;
-    for (int i = 0; i < 8; i++) if (k.cfmt[i]) memcpy(&k.blend[i], &S.blend[i], sizeof S.blend[i]);
+    k.logic_en = S.color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = k.logic_en ? (uint8_t)S.color.logic_op : 0; k.chmask = S.chmask.mask;
+    // only what the pipeline uses goes into the key (pso_make reads a target's blend only when it blends): the game leaves old blend values in targets that do
+    // not blend, which made one pipeline many keys (the cooked list, scratchpad cook/, found title and field differing only there)
+    for (int i = 0; i < 8; i++) if (k.cfmt[i] && (S.color.blend_en >> i & 1)) { k.blend_en |= (uint8_t)(1u << i); memcpy(&k.blend[i], &S.blend[i], sizeof S.blend[i]); }
     k.dt = (uint8_t)(P.hd && S.ds.dt); k.dw = (uint8_t)(k.dt && S.ds.dw); k.dcmp = (uint8_t)(k.dt ? cmp_of(S.ds.df) : VK_COMPARE_OP_ALWAYS);
     k.st = (uint8_t)(P.hs && S.ds.st);
     if (k.st) { int f[2][4] = { { S.ds.fail_f, S.ds.zpass_f, S.ds.zfail_f, S.ds.sf_f }, { S.ds.fail_b, S.ds.zpass_b, S.ds.zfail_b, S.ds.sf_b } };
@@ -468,6 +482,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
                                       k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
+    int cbnd = const_bind(&k, &vbm);
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) { g_skips++; return; }
     { static const char *skip = (const char *)1; if (skip == (const char *)1) skip = getenv("DM_NR_SKIPFS");
       if (skip && pr->sh[1] && strstr(skip, pr->sh[1]->hex)) return; }
@@ -499,7 +514,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     // vertex buffers
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
-        if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; NRED_ONCE(74, "a vertex buffer in no memory pool"); }
+        if (b < 16 && (int)b != cbnd && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; NRED_ONCE(74, "a vertex buffer in no memory pool"); }
         if ((D.vbok >> b & 1) && D.vb[b] == vb && D.vo[b] == vo) { g_dynskip++; continue; }
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); D.vb[b] = vb; D.vo[b] = vo; D.vbok |= 1u << b; }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
