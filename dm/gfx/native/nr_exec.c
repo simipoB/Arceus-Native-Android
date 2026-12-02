@@ -27,7 +27,8 @@ static void state_reset(void) {
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.dr[1] = 1;
 }
 
-static uint64_t g_draws, g_skips, g_nsnap, g_nmdi, g_hazards;
+static uint64_t g_draws, g_skips, g_nsnap, g_nmdi, g_hazards, g_bd_drawn;
+static VkFormatFeatureFlags fmt_feat_t(VkFormat f) { VkFormatProperties p; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, f, &p); return p.optimalTilingFeatures; }   // (cached by the driver)
 static uint64_t g_dreuse, g_dnew, g_drvreuse, g_drvnew, g_dynskip, g_dpush;   // (DM_NR_STATS: descriptor sets and driver blocks used again or made, state left as it was)
 // ---------- Render pass: the render targets the game set, begun at the first draw or clear ----------
 static struct {
@@ -109,7 +110,7 @@ static void outside(void) { pass_end(); }   // (work that may not run inside a p
 
 uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
 uint64_t nr_sub_splits(void);
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made %llu pushed, driver blocks %llu reused %llu made, %llu state calls left out, %llu passes ended for a read of their attachment", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_dpush, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip, (unsigned long long)g_hazards); }
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made %llu pushed, driver blocks %llu reused %llu made, %llu state calls left out, %llu passes ended for a read of their attachment, %llu copies drawn", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_dpush, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip, (unsigned long long)g_hazards, (unsigned long long)g_bd_drawn); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -618,6 +619,86 @@ static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
     if (to_buffer) nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &rg); else nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     nr_barrier_all(cb);
 }
+// ---------- A scaled / mirrored colour copy drawn, where the destination's format is no blit destination (vkCmdBlitImage into it is invalid, VUID-vkCmdBlitImage-
+// dstImage-02000: B10G11R11_UFLOAT on Adreno 5xx / 615 / 616 / 630 drivers and lavapipe, 345 of the simdev profiles). One triangle into the destination level and
+// layer as a colour attachment, sampling the source level and layer (blit.vert / blit.frag, overlay/blit_spv.h), nearest or linear as the copy asks; mirroring by
+// the source rectangle's order. Render passes too (Vulkan 1.0). 0: not drawn (the caller blits as before). DM_NR_BLITDRAW=0: never drawn
+#include "../nvn/overlay/blit_spv.h"
+static struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkSampler sn, sl; int failed, n; VkFormat fmt[8]; VkPipeline p[8]; } BD;
+static int bd_init(void) {
+    if (BD.pl) return 1; if (BD.failed) return 0;
+    VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
+    VkSamplerCreateInfo sc = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 16 };
+    VkSamplerCreateInfo scl = sc; scl.magFilter = scl.minFilter = VK_FILTER_LINEAR;
+    if (nrv.vkCreateDescriptorSetLayout(N.dev, &dl, NULL, &BD.dsl) || nrv.vkCreateSampler(N.dev, &sc, NULL, &BD.sn) || nrv.vkCreateSampler(N.dev, &scl, NULL, &BD.sl)) { BD.failed = 1; return 0; }
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &BD.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
+    if (nrv.vkCreatePipelineLayout(N.dev, &pli, NULL, &BD.pl)) { BD.pl = VK_NULL_HANDLE; BD.failed = 1; return 0; }
+    return 1;
+}
+static VkPipeline bd_pipe(VkFormat fmt, int rp) {
+    for (int i = 0; i < BD.n; i++) if (BD.fmt[i] == fmt) return BD.p[i];
+    if (BD.n == 8) return VK_NULL_HANDLE;
+    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo mv = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof blit_vert_spv, .pCode = blit_vert_spv }, mf = mv; mf.codeSize = sizeof blit_frag_spv; mf.pCode = blit_frag_spv;
+    nrv.vkCreateShaderModule(N.dev, &mv, NULL, &vm); nrv.vkCreateShaderModule(N.dev, &mf, NULL, &fm);
+    VkPipelineShaderStageCreateInfo st[2] = { { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main" },
+                                              { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main" } };
+    VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1 };
+    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+    VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba };
+    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn };
+    VkPipelineRenderingCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt };
+    uint32_t cf[8] = { (uint32_t)fmt }; VkRenderPass rpass = rp ? nr_rp_compat(cf, 1, 0, 1) : VK_NULL_HANDLE;
+    VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = rp ? NULL : &rci, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = BD.pl, .renderPass = rpass };
+    VkPipeline p = VK_NULL_HANDLE; VkResult r = rp && !rpass ? VK_ERROR_INITIALIZATION_FAILED : nrv.vkCreateGraphicsPipelines(N.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p);
+    nrv.vkDestroyShaderModule(N.dev, vm, NULL); nrv.vkDestroyShaderModule(N.dev, fm, NULL);
+    if (r) { NRED_ONCE(152, "drawn copy: pipeline for format %d not made (%d): blitted", fmt, r); return VK_NULL_HANDLE; }
+    BD.fmt[BD.n] = fmt; BD.p[BD.n++] = p; NLOG("drawn copies into format %d (no blit destination on this GPU)", fmt);
+    return p;
+}
+static int copy_draw(VkCommandBuffer cb, nr_img *s, nr_img *d, uint32_t sl, uint32_t sy, uint32_t dl, uint32_t dy, const p_copy_t2t *c, int linear) {
+    { static int off = -1; if (off < 0) { const char *x = getenv("DM_NR_BLITDRAW"); off = x && !strcmp(x, "0"); } if (off) return 0; }
+    if (s->is3d || d->is3d || !(d->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(fmt_feat_t(d->fmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+    if (linear && !(fmt_feat_t(s->fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) linear = 0;
+    if (nr_fmt_is_int(s->fmt) || nr_fmt_is_int(d->fmt)) return 0;   // (the shader samples and writes float: integer copies keep the blit)
+    int rp = nr_rp_on(); if (!rp && !N.dynren) return 0;
+    if (!bd_init()) return 0;
+    VkPipeline p = bd_pipe(d->fmt, rp); if (!p) return 0;
+    VkImageView sv = nr_view_get(s, VK_IMAGE_VIEW_TYPE_2D_ARRAY, s->fmt, sl, 1, sy, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView dv = nr_view_get(d, VK_IMAGE_VIEW_TYPE_2D, d->fmt, dl, 1, dy, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkDescriptorSet ds = sv && dv ? nr_desc_alloc(BD.dsl) : VK_NULL_HANDLE; if (!ds) return 0;
+    VkDescriptorImageInfo ii = { linear ? BD.sl : BD.sn, sv, VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
+    nrv.vkUpdateDescriptorSets(N.dev, 1, &w, 0, NULL);
+    uint32_t sw = s->w >> sl ? s->w >> sl : 1, sh = s->h >> sl ? s->h >> sl : 1, dw = d->w >> dl ? d->w >> dl : 1, dh = d->h >> dl ? d->h >> dl : 1;
+    float pc[8] = { (float)c->sr.xoffset, (float)c->sr.yoffset, (float)(c->sr.xoffset + c->sr.width), (float)(c->sr.yoffset + c->sr.height), 1.0f / sw, 1.0f / sh, 0.0f, 0.0f };
+    if (c->flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { float t = pc[0]; pc[0] = pc[2]; pc[2] = t; }
+    if (c->flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { float t = pc[1]; pc[1] = pc[3]; pc[3] = t; }
+    VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { dw, dh } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
+    if (rp) { uint32_t cf[8] = { (uint32_t)d->fmt }, aw[9] = { dw }, ah[9] = { dh }, al[9] = { 1 }; nr_img *ax[9] = { d };
+        if (!nr_rp_begin(cb, &ri, cf, 0, 1, ax, aw, ah, al, VK_SUBPASS_CONTENTS_INLINE)) return 0; }
+    else nrv.vkCmdBeginRendering(cb, &ri);
+    VkViewport v = { (float)c->dr.xoffset, (float)c->dr.yoffset, (float)c->dr.width, (float)c->dr.height, 0, 1 };
+    int32_t x0 = c->dr.xoffset > 0 ? c->dr.xoffset : 0, y0 = c->dr.yoffset > 0 ? c->dr.yoffset : 0;
+    VkRect2D sc = { { x0, y0 }, { (uint32_t)(c->dr.xoffset + c->dr.width - x0), (uint32_t)(c->dr.yoffset + c->dr.height - y0) } };
+    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, BD.pl, 0, 1, &ds, 0, NULL);
+    nrv.vkCmdPushConstants(cb, BD.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    nrv.vkCmdDraw(cb, 3, 1, 0, 0);
+    if (rp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb);
+    g_bd_drawn++; dyn_forget();   // (the game's pipeline, sets and dynamic state are bound again at its next draw)
+    return 1;
+}
 static void copy_t2t(const p_copy_t2t *c) {
     nr_img *s = nr_img_for(c->src), *d = nr_img_for(c->dst); if (!s || !d || !s->img || !d->img) return;
     nr_img_ready(s, c->src); nr_img_ready(d, c->dst); nr_img_gpu_write(d); nr_img_read(s); nr_img_overwritten(d);
@@ -643,6 +724,7 @@ static void copy_t2t(const p_copy_t2t *c) {
         int linear = (c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && sa == VK_IMAGE_ASPECT_COLOR_BIT && !nr_fmt_is_int(s->fmt);
         if (s->samples > 1 || d->samples > 1) NRED_ONCE(94, "a scaled copy between multisampled textures: not done");
         else if (sa != da || (sa != VK_IMAGE_ASPECT_COLOR_BIT && s->fmt != d->fmt)) NRED_ONCE(95, "a scaled copy between depth formats that differ: not done");
+        else if (sa == VK_IMAGE_ASPECT_COLOR_BIT && !(fmt_feat_t(d->fmt) & VK_FORMAT_FEATURE_BLIT_DST_BIT) && copy_draw(cb, s, d, sl, sy, dl, dy, c, linear)) {}
         else nrv.vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     nr_barrier_all(cb);
