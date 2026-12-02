@@ -50,7 +50,11 @@ static void pend_drop(void) { memset(P.pc_on, 0, sizeof P.pc_on); P.pds_asp = 0;
 enum { ST_P = 1024, ST_S = 9 };   // (slots 0-7 colour, 8 depth / stencil)
 static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need; } g_st[ST_P][ST_S];
 static int g_pidx; static uint64_t g_st_skipped, g_st_late;
-static void pass_end(void) {
+static int g_end_line;   // (DM_NR_LOGPASS: the line that ended the pass)
+static void pass_end_(void);
+#define pass_end() (g_end_line = __LINE__, pass_end_())
+static void pass_end_(void) {
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (P.open && lg) NLOG("pass ends (nr_exec.c:%d)", g_end_line); }
     if (!P.open) { if (!pend_any()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: a pass of their own)
     if (P.rp) nr_rp_end(CB()); else nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0)); nr_barrier_all(CB()); P.open = 0;
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
@@ -106,7 +110,8 @@ static int rt_same(const p_set_rt *r) {
         if (r->has_cview[i] && memcmp(&r->cview[i], &o->cview[i], sizeof r->cview[i])) return 0; }
     return 1;
 }   // DM_NR_NOPEND: clears never folded into the pass's load (diagnosis)
-static void outside(void) { pass_end(); }   // (work that may not run inside a pass: copies, updates, compute; the barriers around it are nr_barrier_all)
+static void outside_(int line) { g_end_line = line; pass_end_(); }
+#define outside() outside_(__LINE__)   // (work that may not run inside a pass: copies, updates, compute; the barriers around it are nr_barrier_all)
 
 uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
 uint64_t nr_sub_splits(void);
