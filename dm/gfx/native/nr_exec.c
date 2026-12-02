@@ -27,6 +27,10 @@ static void state_reset(void) {
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.dr[1] = 1;
 }
 
+// compute's misaligned storage buffers (stage_writes, st 5): copied to an aligned arena slot before the dispatch, the written ones copied back after it. DM_NR_BOUNCE=0: off
+typedef struct { VkBuffer pb; VkDeviceSize po; VkBuffer ab; VkDeviceSize ao, n; int back; } bounce_t;
+static bounce_t g_bounce[16]; static int g_nbounce; static uint64_t g_nbounced;
+static int bounce_on(void) { static int v = -1; if (v < 0) { const char *x = getenv("DM_NR_BOUNCE"); v = !(x && !strcmp(x, "0")); } return v; }
 static uint64_t g_draws, g_skips, g_nsnap, g_nmdi, g_hazards, g_bd_drawn;
 static VkFormatFeatureFlags fmt_feat_t(VkFormat f) { VkFormatProperties p; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, f, &p); return p.optimalTilingFeatures; }   // (cached by the driver)
 static uint64_t g_dreuse, g_dnew, g_drvreuse, g_drvnew, g_dynskip, g_dpush;   // (DM_NR_STATS: descriptor sets and driver blocks used again or made, state left as it was)
@@ -286,8 +290,15 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                     VkDeviceSize cap = r->kind == SPV_RES_UBO ? N.props.limits.maxUniformBufferRange : N.props.limits.maxStorageBufferRange, want = left;
                     if (r->kind == SPV_RES_UBO && want > 65536) want = 65536; if (want > cap) want = cap;
                     VkDeviceSize al = r->kind == SPV_RES_UBO ? N.props.limits.minUniformBufferOffsetAlignment : N.props.limits.minStorageBufferOffsetAlignment;
+                    { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && r->kind == SPV_RES_SSBO && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }   // (test: a phone's storage alignment on the PC, 64 Adreno / 256 Mali)
                     static int snap = -1; if (snap < 0) snap = getenv("DM_NR_UBO_SNAP") != NULL;   // (debug: uniform blocks always copied, never bound in the pool)
                     if ((!al || po % al == 0) && !(snap && r->kind == SPV_RES_UBO)) { b = pb; o = po; n = want; }
+                    else if (st == 5 && r->kind == SPV_RES_SSBO && g_nbounce < 16 && bounce_on()) {   // compute (outside any pass): an aligned slot, copied in on the GPU now, back after the dispatch if written
+                        VkDeviceSize m = size && size < want ? size : (want < (1u << 20) ? want : 1u << 20); if (m > (64u << 20)) m = 64u << 20; m = (m + 3) & ~(VkDeviceSize)3;
+                        if (nr_arena(m, al, &b, &o)) { n = m; VkBufferCopy c = { po, o, m }; nrv.vkCmdCopyBuffer(CB(), pb, b, 1, &c); g_bounce[g_nbounce++] = (bounce_t){ pb, po, b, o, m, h->rw };
+                            NRED_ONCE(153, "a compute storage buffer at a misaligned offset (%llu, the device wants %llu): through an aligned copy%s", (unsigned long long)po, (unsigned long long)al, h->rw ? ", written back" : ""); }
+                        else { b = N.zero_buf; o = 0; n = 65536; }
+                    }
                     else if (r->kind == SPV_RES_UBO || !h->rw) {   // misaligned: a snapshot of the memory now (what the GPU wrote earlier in this submission is not in it)
                         VkDeviceSize m = r->kind == SPV_RES_UBO ? want : (size && size < want ? size : want); if (m > (1u << 20)) m = 1u << 20;
                         uint8_t *dd = nr_arena(m, al, &b, &o); if (dd) { memcpy(dd, (const void *)(uintptr_t)addr, m); n = m; } else { b = N.zero_buf; o = 0; n = 65536; }
@@ -584,11 +595,15 @@ static void dispatch(const p_dispatch *d) {
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     g_dispatch_dim[0] = (uint32_t)d->x; g_dispatch_dim[1] = (uint32_t)d->y; g_dispatch_dim[2] = (uint32_t)d->z;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    g_nbounce = 0;
     WR.n = 0; stage_writes(pr->sh[5], 5, VK_NULL_HANDLE);
+    if (g_nbounce) nr_barrier_all(cb);   // (the copies in before the dispatch reads them)
     if (!desc_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr)) return;
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     nr_barrier_all(cb);
+    for (int i = 0; i < g_nbounce; i++) if (g_bounce[i].back) { VkBufferCopy c = { g_bounce[i].ao, g_bounce[i].po, g_bounce[i].n }; nrv.vkCmdCopyBuffer(cb, g_bounce[i].ab, g_bounce[i].pb, 1, &c); g_nbounced++; }
+    if (g_nbounce) { nr_barrier_all(cb); g_nbounce = 0; }
 }
 
 // ---------- Copies and clears outside a pass ----------

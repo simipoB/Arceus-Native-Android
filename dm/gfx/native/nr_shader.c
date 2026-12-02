@@ -93,6 +93,28 @@ static void c1_store(nr_shader *s, const uint8_t *c1, uint32_t n) {   // the tra
 static void patch(uint32_t **code, size_t *ns, uint32_t *(*f)(const uint32_t *, size_t, size_t *)) {
     size_t nw; uint32_t *c2 = f(*code, *ns / 4, &nw); if (c2) { free(*code); *code = c2; *ns = nw * 4; }
 }
+// The storage buffers a shader writes, from its SPIR-V: an OpStore or atomic whose pointer comes (through access chains / copies) from the buffer's variable. The
+// reflection's rw flag (.vkr "b" lines) said read-only for buffers Arceus's compute shader bc6e3004cd3db956 writes (its vertex data for the next draw), and a
+// read-only buffer at a misaligned offset is bound as a snapshot, so the writes were lost on GPUs wanting 64 / 256-byte alignment (stock Adreno, Mali)
+static void spv_written(const uint32_t *code, size_t words, uint8_t wb[256]) {
+    memset(wb, 0, 256); if (words < 5 || code[0] != 0x07230203) return;
+    uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return;
+    uint32_t *root = calloc(bound, 4), *bind = calloc(bound, 4); uint8_t *isvar = calloc(bound, 1); if (!root || !bind || !isvar) { free(root); free(bind); free(isvar); return; }
+    for (size_t i = 5; i < words; ) { uint32_t op = code[i] & 0xffff, n = code[i] >> 16; if (!n || i + n > words) break;
+        if (op == 71 && n >= 4 && code[i + 2] == 33 && code[i + 1] < bound) bind[code[i + 1]] = code[i + 3] + 1;   // OpDecorate Binding
+        else if (op == 59 && n >= 4 && code[i + 2] < bound) isvar[code[i + 2]] = 1;   // OpVariable
+        else if ((op == 65 || op == 66 || op == 67 || op == 70) && n >= 4 && code[i + 2] < bound && code[i + 3] < bound) { uint32_t b = code[i + 3]; root[code[i + 2]] = isvar[b] ? b : root[b]; }   // access chains
+        else if (op == 83 && n >= 4 && code[i + 2] < bound && code[i + 3] < bound) { uint32_t b = code[i + 3]; root[code[i + 2]] = isvar[b] ? b : root[b]; }   // OpCopyObject
+        i += n; }
+    for (size_t i = 5; i < words; ) { uint32_t op = code[i] & 0xffff, n = code[i] >> 16; if (!n || i + n > words) break;
+        uint32_t ptr = 0;
+        if (op == 62 && n >= 3) ptr = code[i + 1];   // OpStore
+        else if (op == 228 && n >= 5) ptr = code[i + 1];   // OpAtomicStore
+        else if (((op >= 229 && op <= 242) || op == 6035 || op == 5614 || op == 5615) && n >= 4) ptr = code[i + 3];   // read-modify-write atomics (float add / min / max too)
+        if (ptr && ptr < bound) { uint32_t v = isvar[ptr] ? ptr : root[ptr]; if (v && v < bound && bind[v] && bind[v] <= 256) wb[bind[v] - 1] = 1; }
+        i += n; }
+    free(root); free(bind); free(isvar);
+}
 static nr_shader *shader_load(const uint8_t key[8]) {
     char hex[17]; for (int i = 0; i < 8; i++) sprintf(hex + 2 * i, "%02x", key[i]);
     uint32_t *code = NULL; char *meta = NULL; size_t ns = 0, nr = 0;
@@ -137,6 +159,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
         }
         else NRED_ONCE(41, "shader %s: binding kind %s not handled (%s)", hex, k, r->name);
     }
+    { uint8_t wb[256]; spv_written(code, ns / 4, wb); for (int i = 0; i < s->nres; i++) if (s->res[i].kind == SPV_RES_SSBO && s->res[i].binding < 256 && wb[s->res[i].binding] && !s->how[i].rw) { s->how[i].rw = 1; NLOG("shader %s: storage buffer %s is written (its reflection said read-only)", hex, s->res[i].name); } }
     c1_store(s, c1 ? c1 : (const uint8_t *)"", c1n); free(c1); free(meta);
     // the patches every driver needs (nvn_spv.c): bindings moved to this stage's range, unused capabilities and clip / cull arrays dropped, image capabilities,
     // vertex outputs starting at (0, 0, 0, 1) as on the hardware
