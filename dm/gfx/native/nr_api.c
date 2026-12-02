@@ -100,10 +100,11 @@ static uint64_t g_iv;         // (the frame interval nr_pace last asked for)
 // The frame's place on the grid is one interval after the one before; it is handed to the display (the present thread below) just after the vsync before that
 // place, so FIFO shows it there and never a refresh early. A frame that can not make its place any more (handed over later than that) takes the first place it
 // can make, and the grid goes on from there. No Choreographer (or not yet): a 60 Hz timer grid. Every 10 s: frames handed over, late ones, mean interval.
-// DM_NR_PACE=vsync uses this even with display timing (to test it on the S25+); DM_NR_PACE=0: off (as soon as ready)
+// The default, also where the driver has display timing: on the S25+ (Shield, 12-02) it held 300 frames / 10 s with 0 uneven, display timing 5 uneven.
+// DM_NR_PACE=timing: display timing where the driver has it, as before; DM_NR_PACE=0: off (as soon as ready)
 int nr_vsync_get(uint64_t *vs, uint64_t *period);
-static int pace_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_NR_PACE"); m = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "vsync") ? 2 : 1;
-    NLOG("frame pacing: %s", m == 0 ? "off (DM_NR_PACE=0)" : m == 2 ? "the display's vsyncs from Choreographer (DM_NR_PACE=vsync)" : N.dtiming ? "display timing" : "the display's vsyncs from Choreographer (no display timing)"); } return m; }
+static int pace_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_NR_PACE"); m = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "timing") ? 1 : 2;
+    NLOG("frame pacing: %s", m == 0 ? "off (DM_NR_PACE=0)" : m == 2 ? "the display's vsyncs from Choreographer" : N.dtiming ? "display timing" : "the display's vsyncs from Choreographer (no display timing)"); } return m; }
 static struct { uint64_t tgt, last_log, n, late, sum, nsum, prev; } VG;
 static uint64_t vsync_gate(uint64_t *iv_out) {
     uint64_t now = mono(), vs = 0, r = 0;
