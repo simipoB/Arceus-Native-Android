@@ -1231,6 +1231,25 @@ uint64_t recomp_base(const char *name) {
     if (!strncmp(name, "subsdk", 6)) return 0x2010000000ull + (uint64_t)atoi(name + 6) * 0x8000000ull;
     return 0;
 }
+// DM_RECOMP_FNS=all (recomp.c): the code as the setup wrote it (main.patched.bin), kept before the mods and the builtin patches go in, so recomp_init can
+//   tell which functions those changed: they stay native, as patched, and their recompiled C calls the native code (the C was lifted from the dump's code)
+static struct { const module_t *m; uint8_t *text; } g_rsnap[8]; static int g_nrsnap;
+static void recomp_snap(const module_t *m) {
+    const char *f = getenv("DM_RECOMP_FNS");
+    if (!recomp_base(m->name) || !f || !strstr(f, "all") || g_nrsnap >= 8 || !m->text_end) return;
+    uint8_t *t = malloc(m->text_end); if (!t) return;
+    memcpy(t, m->base, m->text_end); g_rsnap[g_nrsnap].m = m; g_rsnap[g_nrsnap].text = t; g_nrsnap++;
+}
+const uint8_t *recomp_snapshot(const module_t *m) { for (int i = 0; i < g_nrsnap; i++) if (g_rsnap[i].m == m) return g_rsnap[i].text; return NULL; }
+void recomp_snapshots_free(void) { for (int i = 0; i < g_nrsnap; i++) free(g_rsnap[i].text); g_nrsnap = 0; }
+// code the host rewrites while the game runs (the live 60 fps switch): the function holding it stays native
+const uint8_t *recomp_live_site(void) { return g_fp.on ? g_fp.itv : NULL; }
+// a code page mod_pages_open left writable (it stays so after recomp.c writes entries on it)
+int mod_page_open(const module_t *m, uint64_t pg) {
+    const char *e = getenv("DM_MODS_RWX"); if (e && !atoi(e)) return 0;
+    for (int k = 0; k < g_nmod_pg; k++) if (g_mod_pg[k].m == m && g_mod_pg[k].pg == pg) return 1;
+    return 0;
+}
 static void *map_fixed_or_any(uint64_t want, size_t len, const char *name) {
     if (want) { void *p = mmap((void *)(uintptr_t)want, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
         if (p == (void *)(uintptr_t)want) return p;
@@ -1252,6 +1271,7 @@ static void map_image(module_t *m, const char *dir) {
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - fl); free(raw);
+        recomp_snap(m);
         int modded = pchtxt_dir(m, fl, m->patch_off, m->patch_off + (int64_t)m->patch_len); modded += builtin_patches(m, fl, m->patch_off, m->patch_off + (int64_t)m->patch_len, modded);
         install_key_page(m);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
@@ -1266,6 +1286,7 @@ static void map_image(module_t *m, const char *dir) {
     m->base = map_fixed_or_any(recomp_base(m->name), m->size, m->name);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw);
+    recomp_snap(m);
     int modded = pchtxt_dir(m, m->key_page_off, m->patch_off, (int64_t)sz); modded += builtin_patches(m, m->key_page_off, m->patch_off, (int64_t)sz, modded);
     install_key_page(m);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
