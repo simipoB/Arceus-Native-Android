@@ -188,8 +188,12 @@ static void init_once(void) {
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
     N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader;
     N.u8_index = N.u8_index && f8.indexTypeUint8; N.clip_control = N.clip_control && fdc.depthClipControl; N.custom_border = N.custom_border && fcb.customBorderColorWithoutFormat;
-    float prio = 1;
-    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = 1, .pQueuePriorities = &prio };
+    // Two queues of the family where it has them: presents go on the second (nr_queue_present), so vkQueuePresentKHR blocking in the window system (Android's
+    //   queueBuffer with the FIFO full, a vsync or more) no longer holds the lock every vkQueueSubmit takes: in Scarlet the game then waited 47 ms a frame on fences
+    //   for work its GPU did in 18-20 (12-02, phone). DM_NR_PRESENT_QUEUE=0: one queue as before
+    float prio[2] = { 1, 1 };
+    int two_q = qp[N.qf].queueCount >= 2; { const char *e = getenv("DM_NR_PRESENT_QUEUE"); if (e && !strcmp(e, "0")) two_q = 0; }
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = two_q ? 2 : 1, .pQueuePriorities = prio };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = nde, .ppEnabledExtensionNames = dext };
     if (!have_f2) { dci.pNext = NULL; dci.pEnabledFeatures = &f2.features; }   // (features the 1.0 way)
     { extern void nr_test_device_info(VkDeviceCreateInfo *ci) __attribute__((weak)); if (nr_test_device_info) nr_test_device_info(&dci); }   // (PC tests only: golden_play.c's SIMGAP filter)
@@ -199,7 +203,9 @@ static void init_once(void) {
     NR_VK_DEVICE(D)
 #undef D
     if (!nrv.vkCmdBeginRendering) { nrv.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdBeginRenderingKHR"); nrv.vkCmdEndRendering = (PFN_vkCmdEndRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdEndRenderingKHR"); }
-    nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q);
+    nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q); N.qpres = N.q;
+    if (two_q) nrv.vkGetDeviceQueue(N.dev, N.qf, 1, &N.qpres);
+    NLOG("presents: %s", N.qpres != N.q ? "a queue of their own" : qp[N.qf].queueCount < 2 ? "the one queue (the family has one)" : "the one queue (DM_NR_PRESENT_QUEUE=0)");
     if (N.maxpush && !nrv.vkGetPhysicalDeviceProperties2) N.maxpush = 0;   // (no properties 2: its limit can not be read, so no push descriptors)
     if (N.maxpush) { VkPhysicalDevicePushDescriptorPropertiesKHR pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
@@ -282,6 +288,15 @@ static nr_sub g_subs[NSUB]; static int g_subi;
 static uint64_t g_fence_next = 1, g_fence_done;
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_nr_qmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_nr_pqmu = PTHREAD_MUTEX_INITIALIZER;   // N.qpres when it is a queue of its own
+VkResult nr_queue_present(const VkPresentInfoKHR *pi) {
+    pthread_mutex_t *m = N.qpres != N.q ? &g_nr_pqmu : &g_nr_qmu;
+    pthread_mutex_lock(m); VkResult r = nrv.vkQueuePresentKHR(N.qpres, pi); pthread_mutex_unlock(m); return r;
+}
+void nr_queue_idle_all(void) {
+    pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueWaitIdle(N.q); pthread_mutex_unlock(&g_nr_qmu);
+    if (N.qpres && N.qpres != N.q) { pthread_mutex_lock(&g_nr_pqmu); nrv.vkQueueWaitIdle(N.qpres); pthread_mutex_unlock(&g_nr_pqmu); }
+}
 static void sub_make(nr_sub *s) {
     VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = N.qf };
     nrv.vkCreateCommandPool(N.dev, &pi, NULL, &s->pool);

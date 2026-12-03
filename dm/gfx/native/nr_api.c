@@ -21,7 +21,7 @@ static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
 static void swap_destroy_now(void) {
     if (!N.dev) return;
-    pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueWaitIdle(N.q); pthread_mutex_unlock(&g_nr_qmu);
+    nr_queue_idle_all();
     if (W.pool) {   // (a present dropped with its swapchain leaves its semaphore signalled: fresh ones, so the next submit never signals a signalled one)
         VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         for (int i = 0; i < SC_MAX; i++) { nrv.vkDestroySemaphore(N.dev, W.done[i], NULL); nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.done[i]); } }
@@ -106,11 +106,19 @@ int nr_vsync_get(uint64_t *vs, uint64_t *period);
 static int pace_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_NR_PACE"); m = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "timing") ? 1 : 2;
     NLOG("frame pacing: %s", m == 0 ? "off (DM_NR_PACE=0)" : m == 2 ? "the display's vsyncs from Choreographer" : N.dtiming ? "display timing" : "the display's vsyncs from Choreographer (no display timing)"); } return m; }
 static struct { uint64_t tgt, last_log, n, late, sum, nsum, prev; } VG;
+// The frame interval to pace to: the one the present asked for (hle_nvn.c present_hold: whole vsyncs of the frame-step hold, so at 60 a frame the 60 fps controller
+//   holds 2 slots is paced at 33.3 ms, not left uneven at 16.7), else 1 / the target rate (live menu or DM_FPS_TARGET). DM_NR_PACE_PERIOD=0: the target rate only (before 12-02)
+static uint64_t g_want_ns;   // nr_present sets it from period_s
+static uint64_t want_frame_ns(void) {
+    static int use = -1; if (use < 0) { const char *e = getenv("DM_NR_PACE_PERIOD"); use = !(e && !strcmp(e, "0")); }
+    if (use && g_want_ns >= 4000000ull && g_want_ns <= 100000000ull) return g_want_ns;
+    int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
+    return 1000000000ull / (uint64_t)(fps > 0 ? fps : 30);
+}
 static uint64_t vsync_gate(uint64_t *iv_out) {
     uint64_t now = mono(), vs = 0, r = 0;
     if (!nr_vsync_get(&vs, &r) || !r) { r = 16666667ull; vs = 0; }
-    int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
-    uint64_t frame = 1000000000ull / (uint64_t)(fps > 0 ? fps : 30), k = (frame + r / 2) / r; if (!k) k = 1;
+    uint64_t frame = want_frame_ns(), k = (frame + r / 2) / r; if (!k) k = 1;
     uint64_t iv = k * r, eps = 1000000ull; *iv_out = iv;
     if (k < 2) return 0;   // (the display's own rate: FIFO paces it)
     uint64_t t = VG.tgt ? VG.tgt + iv : 0;
@@ -150,7 +158,7 @@ static void *present_main(void *a) {
         VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &j.pt };
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = j.timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &j.sem, .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &j.idx };
         VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
-        if (!PT.lost) { pthread_mutex_lock(&g_scmu); pthread_mutex_lock(&g_nr_qmu); r = nrv.vkQueuePresentKHR(N.q, &pi); pthread_mutex_unlock(&g_nr_qmu); pthread_mutex_unlock(&g_scmu); }
+        if (!PT.lost) { pthread_mutex_lock(&g_scmu); r = nr_queue_present(&pi); pthread_mutex_unlock(&g_scmu); }
         pthread_mutex_lock(&PT.mu);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) PT.lost = 1;   // (the rest of this swapchain's presents are dropped; the render thread remakes it)
         PT.head++; PT.busy = 0; pthread_cond_broadcast(&PT.cv);
@@ -191,8 +199,7 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
         if (!p_refresh(N.dev, sc, &rc) && rc.refreshDuration && (rc.refreshDuration > g_refresh + g_refresh / 16 || rc.refreshDuration + rc.refreshDuration / 16 < g_refresh)) {
             NLOG("display refresh %.3f ms (%.2f Hz)", rc.refreshDuration / 1e6, 1e9 / (double)rc.refreshDuration); g_refresh = rc.refreshDuration; g_vkp.next = 0; g_vkp.vs = 0; } } }
     if (!g_refresh) return 0;
-    int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
-    uint64_t r = g_refresh, frame = 1000000000ull / (uint64_t)(fps > 0 ? fps : 30), k = (frame + r / 2) / r; if (!k) k = 1;
+    uint64_t r = g_refresh, frame = want_frame_ns(), k = (frame + r / 2) / r; if (!k) k = 1;
     uint64_t iv = k * r;
     if (p_past) { uint32_t n = 0;
         if (!p_past(N.dev, sc, &n, NULL) && n) { VkPastPresentationTimingGOOGLE t[16]; if (n > 16) n = 16;
@@ -211,7 +218,7 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
 }
 static uint64_t g_presents;
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
-    (void)period_s; g_presents++;
+    g_presents++; g_want_ns = period_s > 0 ? (uint64_t)(period_s * 1e9 + 0.5) : 0;
     if (!N.dev || !front_metal_layer) return nr_last_fence();
     void *win = front_metal_layer(); if (!win) return nr_last_fence();
     nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { nr_exec_frame_end(); return nr_last_fence(); }
@@ -283,7 +290,7 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
         if (jb.gate) { struct timespec ts = { (time_t)(jb.gate / 1000000000ull), (long)(jb.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }
         VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &jb.pt };
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &ssem[j], .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &order[j] };
-        pthread_mutex_lock(&g_nr_qmu); r = nrv.vkQueuePresentKHR(N.q, &pi); pthread_mutex_unlock(&g_nr_qmu); }
+        r = nr_queue_present(&pi); }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) sc_drop();
     pthread_mutex_unlock(&g_wmu);
     if (fg) { static uint64_t last; uint64_t now = mono(); if (now - last >= 10000000000ull) { uint64_t gn, pl; nr_fg_counts(&gn, &pl);

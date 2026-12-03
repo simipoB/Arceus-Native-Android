@@ -64,7 +64,7 @@ void nr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // ---------- Device (nr_core.c) ----------
 typedef struct {
-    VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
+    VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf; VkQueue qpres;   /* qpres: presents (a 2nd queue of qf where there is one, else q) */
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties memp;
     int host_import;          // VK_EXT_external_memory_host: game pools imported as buffers
     VkDeviceSize import_align;
@@ -250,3 +250,5 @@ int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
 extern pthread_mutex_t g_nr_qmu;   // the queue: submissions and presents from different threads
+VkResult nr_queue_present(const VkPresentInfoKHR *pi);   // nr_core.c: on N.qpres under its own lock (a present blocked in the window system never holds up submits)
+void nr_queue_idle_all(void);
