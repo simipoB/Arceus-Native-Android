@@ -388,8 +388,28 @@ int nr_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) { (void)len;
 int nr_fps_target(void) { const char *e = getenv("DM_FPS_TARGET"); return e && atoi(e) == 60 ? 60 : 30; }   // (Sword / Shield and the other games run at 30; DM_FPS_TARGET=60 asks for 60)
 int nr_display_hz(void) { return 60; }
 int nr_has_window(void) { return front_metal_layer && front_metal_layer() != NULL; }
-int nr_link_active(void) { return 0; }   // (no display link: the game layer paces by its own clock)
-int nr_link_wait_tick(int vsyncs, uint64_t timeout_ns) { (void)vsyncs; (void)timeout_ns; return 0; }
+// The game's own pacer (hle_nvn.c, the window's image acquire) on the display's vsyncs, as on iOS with the display link. Before 12-03 it slept to its own clock
+//   while the present gate (vsync_gate) held each frame to Choreographer's vsyncs: two clocks a frame apart beat, and Scarlet's field on the S25+ had a long frame
+//   about every second with vsync pacing (78 over 50 ms in 2 min, "GPU sync" ~41 ms in them) against 27 with pacing off, all of those in one area change.
+//   Now with vsync pacing and Choreographer running, the game starts each frame on a vsync, `vsyncs` 60 Hz refreshes after the last (at once when it is already
+//   behind). DM_NR_LINK=0: the game's own clock, as before.
+int nr_vsync_wait_ticks(uint64_t ticks, uint64_t timeout_ns);
+int nr_link_active(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_LINK"); on = !(e && !strcmp(e, "0")); }
+    if (!on || pace_mode() != 2) return 0;
+    uint64_t vs, r; int a = nr_vsync_get(&vs, &r) && r;
+    static int said = -1; if (said != a) { said = a; NLOG("game pacing: %s", a ? "on the display's vsyncs (Choreographer)" : "the game's own clock (no vsyncs yet)"); }
+    return a;
+}
+int nr_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
+    uint64_t vs, r; if (!nr_vsync_get(&vs, &r) || !r) return 0;
+    if (vsyncs < 1) vsyncs = 1;
+    // the interval the present gate paces to (the hold the game layer asked for with the last present: a load's hold, the 60 fps controller's 2 slots), at least
+    //   the game's own present interval; in the display's refreshes: 2 at 60 Hz for a 30 fps frame, 4 at 120 Hz
+    uint64_t want = want_frame_ns(), iv = (uint64_t)vsyncs * 16666667ull; if (want > iv) iv = want;
+    uint64_t ticks = (iv + r / 2) / r;
+    return nr_vsync_wait_ticks(ticks ? ticks : 1, timeout_ns);
+}
 uint32_t nr_present_qos(void) { return 0; }
 void nr_present_wait(uint64_t ticket) { (void)ticket; }   // (nr_present hands each frame to the queue before it returns)
 double nr_presented_time(uint64_t n) { (void)n; return 0; }
