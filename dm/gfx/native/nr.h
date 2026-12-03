@@ -154,7 +154,17 @@ typedef struct nr_img {
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
     nr_view *views; int nviews;
     struct nr_img *next;
+    // Resolution scale (DM_NR_RES_SCALE, nr_res_scale): w / h are the image's own size; lw / lh the size the game gave it; scaled: they differ (a 3D render target
+    // drawn at fewer pixels). twin_img: the image at the game's size, made at the first copy to or from memory, through which such copies go (blitted)
+    uint32_t lw, lh; uint8_t scaled, elig; struct nr_img *twin_img;   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
 } nr_img;
+float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
+int nr_res_on(void);                          // a scale other than 1 is possible this run
+void nr_res_frame(void);                      // each frame's end (nr_exec_frame_end): the automatic scale, and objects freed once no frame in flight uses them
+static inline float nr_img_sx(const nr_img *x) { return x && x->scaled ? (float)x->w / (float)x->lw : 1.0f; }
+static inline float nr_img_sy(const nr_img *x) { return x && x->scaled ? (float)x->h / (float)x->lh : 1.0f; }
+nr_img *nr_img_twin(nr_img *x);               // x at the game's size (x itself when it is not scaled; NULL: not made)
+void nr_img_twin_sync(VkCommandBuffer cb, nr_img *x, uint32_t lvl, int to_twin);   // a level (all layers) blitted between x and its twin, barriers around
 void nr_img_read(nr_img *x);        // nr_exec.c: x's content is used (sampled, copied, loaded, shown): the pass that drew it must keep its store
 void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, storage): as a read (it may be partial), and no pass is its writer now
 void nr_tex_pre_test_flush(void);   // (DM_NR_PREUPLOAD_TEST: nr_tex.c)
@@ -209,6 +219,8 @@ typedef struct nr_shader {
     uint32_t *vcode, *glcode; size_t vnw, glnw;   // vertex shaders: their code (and the GL-depth variant's), kept for the integer-read variants below
     struct { uint32_t um, sm; int gl; VkShaderModule m; } vraw[8]; int nvraw;   // (8 / 16-bit integer formats under float inputs: read as integers and bitcast, spv_vin_raw; Arm GPUs)
     VkShaderModule glmod;                       // vertex shaders on a GPU without VK_EXT_depth_clip_control (Mali): the translator's GL-depth variant (<key>.gl.spv, z remapped from [-w, w]), used for GL-depth draws
+    int8_t sidx[64]; uint8_t nsidx;             // each texture / image binding's place among the support buffer's render scales (the translator's descriptor order: textures by
+                                                // binding, then images; -1 none, 100 past the table) and how many there are (nr_exec.c sup_prepare: resolution scale)
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {

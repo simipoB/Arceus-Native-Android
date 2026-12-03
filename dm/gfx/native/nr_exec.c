@@ -47,7 +47,9 @@ static struct {
     uint64_t draws0;   // (g_draws when the pass began: DM_NR_PASSGPU's draw count)
     uint8_t pc_on[8]; float pc_rgba[8][4]; VkImageAspectFlags pds_asp; float pd; uint32_t ps;
     int rp;   // (begun as a render pass, nr_rp.c)
+    int ddrop;   // resolution scale: the scaled depth / stencil target left out of this pass (its colour targets are full size: the HUD over the picture)
     uint32_t aw[9], ah[9], al[9];   // (each slot's view size and layers: nr_rp.c's framebuffers)
+    float scx, scy; int scaled;     // resolution scale (nr_res_scale): the attachments' own size over the game's; viewports and scissors are multiplied by it
 } P;
 static VkCommandBuffer CB(void) { return g_nr_sub->cb; }
 static int pass_begin(void);
@@ -98,6 +100,7 @@ void nr_img_read(nr_img *x) {
 void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; }
 void nr_exec_frame_end(void) {
     { void nr_gpu_floor_beat(void); nr_gpu_floor_beat(); }   // (DM_NR_GPU_FLOOR=1: nr_gpufloor.c, peanuts-native's clock floor)
+    nr_res_frame();   // (resolution scale: DM_NR_RES_SCALE=auto)
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
     g_pidx = 0;
 }
@@ -159,10 +162,19 @@ static int pass_begin(void) {
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
     VkImageView dv = VK_NULL_HANDLE;
-    if (rt && rt->depth) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
+    P.ddrop = 0;
+    if (rt && rt->depth && P.ncolor && nr_res_on()) {   // full-size colour over a scaled depth target (Sword / Shield's HUD pass keeps the scene's depth attached, unused): the depth is left out
+        int cs = -1; for (int k = 0; k < 8; k++) if (P.sx[k]) { cs = P.sx[k]->scaled; break; }
+        nr_img *dz = nr_img_for(rt->depth); if (cs == 0 && dz && dz->scaled) { P.ddrop = 1; static uint64_t n; if (!n++) NLOG("resolution scale: a pass with full-size colour targets over the scaled depth target: drawn without that depth (the HUD stays sharp)"); } }
+    if (rt && rt->depth && !P.ddrop) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
         if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dx = x; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
     P.dv = dv;
+    P.scx = P.scy = 1; P.scaled = 0;
+    { int seen = 0; for (int k = 0; k < 9; k++) { nr_img *x = k < 8 ? P.sx[k] : P.dx; if (!x) continue;
+        float fx = nr_img_sx(x), fy = nr_img_sy(x);
+        if (!seen) { P.scx = fx; P.scy = fy; P.scaled = x->scaled; seen = 1; }
+        else if (x->scaled != P.scaled) { static int said; if (said++ < 6) NLOG("[RED] resolution scale: a pass draws into scaled and unscaled targets together: slot %d (format %d, %ux%u, %s), first %s (pass %d)", k, x->fmt, x->lw, x->lh, x->scaled ? "scaled" : "full size", P.scaled ? "scaled" : "full size", P.pidx); } } }
     if (P.w == 0xffffffffu) {   // nothing attached: the viewport's size (draws still write buffers and images)
         P.w = S.has_vp && S.vp[0][2] > 0 ? (uint32_t)(S.vp[0][0] + S.vp[0][2]) : 1; P.h = S.has_vp && S.vp[0][3] > 0 ? (uint32_t)(S.vp[0][1] + S.vp[0][3]) : 1; P.layers = 1; }
     if (P.layers == 0xffffffffu || !P.layers) P.layers = 1;
@@ -188,6 +200,7 @@ static int pass_begin(void) {
 static VkRect2D scissor_rect(void) {
     VkRect2D sc = { { 0, 0 }, { P.w, P.h } };
     if (S.has_sc) { long x0 = S.sc.x < 0 ? 0 : S.sc.x, y0 = S.sc.y < 0 ? 0 : S.sc.y, x1 = (long)S.sc.x + S.sc.w, y1 = (long)S.sc.y + S.sc.h;
+        if (P.scaled) { x0 = (long)(x0 * P.scx); y0 = (long)(y0 * P.scy); x1 = (long)(x1 * P.scx + 0.999f); y1 = (long)(y1 * P.scy + 0.999f); }   // (whole pixels that cover the game's rectangle)
         if (x1 > (long)P.w) x1 = P.w; if (y1 > (long)P.h) y1 = P.h;
         if (x1 <= x0 || y1 <= y0) return (VkRect2D){ { 0, 0 }, { 0, 0 } };
         sc = (VkRect2D){ { (int32_t)x0, (int32_t)y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } }; }
@@ -218,6 +231,7 @@ static uint32_t ubo_word(int st, int reg, int off) {   // a bindless handle the 
 
 // ---------- Descriptors: each of a stage's bindings filled the way the Switch's GPU would read it ----------
 static uint32_t g_draw_binst, g_dispatch_dim[3]; static int g_logdraw;
+static VkBuffer g_sup_b; static VkDeviceSize g_sup_o;   // (resolution scale: this draw's support buffer, its render scales filled; 0: the shared one, all 1)
 // Reuse within a submission (DM_NR_REUSE=0 turns it off): a descriptor set with the same layout and writes as one made earlier in the submission is used again, as is a
 // driver constant block with the same bytes; within a command buffer, state already set to the same value (pipeline, set, viewport, scissor, ...) is not set again
 static int reuse_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_REUSE"); v = !(e && !strcmp(e, "0")); } return v; }
@@ -266,7 +280,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
         switch (r->kind) {
         case SPV_RES_UBO: case SPV_RES_SSBO: {
             VkBuffer b = N.zero_buf; VkDeviceSize o = 0, n = 65536;
-            if (h->what == NW_SUPPORT) b = N.support_buf;
+            if (h->what == NW_SUPPORT) { b = N.support_buf; if (g_sup_b) { b = g_sup_b; o = g_sup_o; n = 192 + 73 * 16; } }
             else if (h->what == NW_C1) { b = s->c1buf; o = s->c1off; n = s->c1len; }
             else if (h->what == NW_DRV0 || h->what == NW_DRV2) {   // the driver's constant segments: what NVN's driver keeps there, from the current bindings
                 static uint64_t d64[0xA00 / 8]; uint8_t *d = (uint8_t *)d64; n = 0xA00;   // (built here, then placed: drv_place)
@@ -470,6 +484,27 @@ static int res_tid(int st, const spv_res *r, const nr_how *h) {
     if (h->what == NW_IMG) return h->reg < 32 ? (int)(S.img[st][h->reg] & 0xfffff) : 0;
     (void)r; return 0;
 }
+// ---------- Resolution scale: the support buffer's render scales for a draw or dispatch (Ryujinx SupportBuffer: RenderScale[0] the render target's, then
+// fragment (or compute) textures and images at 1 + their descriptor index, vertex ones after the fragment stage's count, frag_scale_count at byte 176) ----------
+static void sup_prepare(nr_prog *pr, int compute) {
+    g_sup_b = VK_NULL_HANDLE; if (!nr_res_on()) return;
+    float rs[73]; for (int i = 0; i < 73; i++) rs[i] = 1.0f; int any = 0;
+    if (!compute && P.scaled) { rs[0] = P.scx; any = 1; }
+    int nfrag = !compute && pr->sh[1] ? pr->sh[1]->nsidx : 0;
+    for (int st = compute ? 5 : 0; st < (compute ? 6 : 2); st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue; int base = st == 0 ? nfrag : 0;
+        for (int i = 0; i < sh->nres; i++) { int k = sh->sidx[i]; if (k < 0 || 1 + base + k >= 73) continue;
+            int tid = res_tid(st, &sh->res[i], &sh->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
+            if (x && x->scaled) { rs[1 + base + k] = nr_img_sx(x); any = 1; } } }
+    if (!any) return;
+    static struct { uint64_t h; uint32_t gen; VkBuffer b; VkDeviceSize o; } c[64];
+    uint64_t h = mix64(0, (uint64_t)nfrag); for (int i = 0; i < 73; i++) { uint32_t u; memcpy(&u, &rs[i], 4); if (u != 0x3f800000u) h = mix64(h, (uint64_t)u << 8 | (uint64_t)i); }
+    unsigned k = (unsigned)(h ^ h >> 31) & 63;
+    if (c[k].gen == g_nr_subgen && c[k].h == h && c[k].b) { g_sup_b = c[k].b; g_sup_o = c[k].o; return; }
+    uint8_t *m = nr_arena(192 + 73 * 16, 256, &g_sup_b, &g_sup_o); if (!m) { g_sup_b = VK_NULL_HANDLE; return; }
+    memset(m, 0, 192 + 73 * 16); int32_t fc = nfrag; memcpy(m + 176, &fc, 4);
+    for (int i = 0; i < 73; i++) memcpy(m + 192 + 16 * i, &rs[i], 4);
+    c[k].h = h; c[k].gen = g_nr_subgen; c[k].b = g_sup_b; c[k].o = g_sup_o;
+}
 static int pass_hazard(nr_prog *pr) {
     if (!P.open || !hazard_mode()) return 0;
     for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
@@ -550,6 +585,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     for (int i = 0; i < 8; i++) if (k.cfmt[i] && (S.color.blend_en >> i & 1)) { k.blend_en |= (uint8_t)(1u << i); memcpy(&k.blend[i], &S.blend[i], sizeof S.blend[i]); }
     k.dt = (uint8_t)(P.hd && S.ds.dt); k.dw = (uint8_t)(k.dt && S.ds.dw); k.dcmp = (uint8_t)(k.dt ? cmp_of(S.ds.df) : VK_COMPARE_OP_ALWAYS);
     k.st = (uint8_t)(P.hs && S.ds.st);
+    if (P.ddrop && (S.ds.dt || S.ds.st)) NRED_ONCE(164, "resolution scale: a draw tests depth or stencil in a pass whose scaled depth target was left out: drawn without the test (DM_NR_RES_SCALE=1 to compare)");
     if (k.st) { int f[2][4] = { { S.ds.fail_f, S.ds.zpass_f, S.ds.zfail_f, S.ds.sf_f }, { S.ds.fail_b, S.ds.zpass_b, S.ds.zfail_b, S.ds.sf_b } };
         for (int fc = 0; fc < 2; fc++) { for (int j = 0; j < 3; j++) k.sop[fc][j] = (uint8_t)sop_of(f[fc][j]); k.sop[fc][3] = (uint8_t)cmp_of(f[fc][3]); } }
     else for (int fc = 0; fc < 2; fc++) k.sop[fc][3] = VK_COMPARE_OP_ALWAYS;
@@ -573,10 +609,13 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
     VkCommandBuffer cb = CB(); dyn_fresh();
     if (D.pipe != pipe) { nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); D.pipe = pipe; } else g_dynskip++;
+    sup_prepare(pr, 0);
     WR.n = 0; for (int st = 0; st < 5; st++) stage_writes(pr->sh[st], st, VK_NULL_HANDLE);
+    g_sup_b = VK_NULL_HANDLE;
     desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
     // dynamic state
-    float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S.has_vp) { vx = S.vp[0][0]; vy = S.vp[0][1]; vw = S.vp[0][2]; vh = S.vp[0][3]; }
+    float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S.has_vp) { vx = S.vp[0][0]; vy = S.vp[0][1]; vw = S.vp[0][2]; vh = S.vp[0][3];
+        if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; } }
     VkViewport v = { vx, vy, vw, vh, S.dr[0] < 0 ? 0 : S.dr[0] > 1 ? 1 : S.dr[0], S.dr[1] < 0 ? 0 : S.dr[1] > 1 ? 1 : S.dr[1] };
     { static int nf = -1; if (nf < 0) nf = getenv("DM_NR_NOFLIP") != NULL;   // (debug: the viewport unflipped, to see whether a driver drops flipped draws)
       if (!N.origin_ll && !nf) { v.y = vy + vh; v.height = -vh; } }   // NVN's upper-left origin: NDC +1 on the first row
@@ -638,7 +677,9 @@ static void dispatch(const p_dispatch *d) {
     g_dispatch_dim[0] = (uint32_t)d->x; g_dispatch_dim[1] = (uint32_t)d->y; g_dispatch_dim[2] = (uint32_t)d->z;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     g_nbounce = 0;
+    sup_prepare(pr, 1);
     WR.n = 0; stage_writes(pr->sh[5], 5, VK_NULL_HANDLE);
+    g_sup_b = VK_NULL_HANDLE;
     if (g_nbounce) nr_barrier_all(cb);   // (the copies in before the dispatch reads them)
     if (!desc_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr)) return;
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
@@ -674,12 +715,14 @@ static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
     if (row % bpb || img % row) { NRED_ONCE(93, "a texture copy pitch not a whole number of blocks"); return; }
     if (!to_buffer) { nr_img_ready(x, c->tex); nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
+    nr_img *sx_ = x; if (x->scaled) { nr_img *t = nr_img_twin(x); if (!t) return; nr_img_twin_sync(cb, x, level, 1); x = t; }   // (resolution scale: at the game's size; an upload may cover part of it, so the twin gets the content first)
     VkImageAspectFlags asp = x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = (uint32_t)(row / bpb * bw), .bufferImageHeight = (uint32_t)(img / row * bh),
         .imageSubresource = { asp, level, x->is3d ? 0 : layer0 + (uint32_t)c->r.zoffset, x->is3d ? 1 : (uint32_t)nz },
         .imageOffset = { c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, .imageExtent = { (uint32_t)c->r.width, (uint32_t)c->r.height, x->is3d ? (uint32_t)nz : 1 } };
     if (to_buffer) nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &rg); else nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     nr_barrier_all(cb);
+    if (sx_ != x && !to_buffer) nr_img_twin_sync(cb, sx_, level, 0);
 }
 // ---------- A scaled / mirrored colour copy drawn, where the destination's format is no blit destination (vkCmdBlitImage into it is invalid, VUID-vkCmdBlitImage-
 // dstImage-02000: B10G11R11_UFLOAT on Adreno 5xx / 615 / 616 / 630 drivers and lavapipe, 345 of the simdev profiles). One triangle into the destination level and
@@ -765,8 +808,16 @@ static int copy_draw(VkCommandBuffer cb, nr_img *s, nr_img *d, uint32_t sl, uint
     g_bd_drawn++; dyn_forget();   // (the game's pipeline, sets and dynamic state are bound again at its next draw)
     return 1;
 }
-static void copy_t2t(const p_copy_t2t *c) {
-    nr_img *s = nr_img_for(c->src), *d = nr_img_for(c->dst); if (!s || !d || !s->img || !d->img) return;
+static int rs_round(int v, float f) { return (int)((float)v * f + (v >= 0 ? 0.5f : -0.5f)); }
+static NVNcopyRegion rs_region(NVNcopyRegion r, const nr_img *x) {   // a copy rectangle in x's own pixels (its edges rounded alike, so equal rectangles stay equal)
+    if (!x->scaled) return r;
+    float fx = nr_img_sx(x), fy = nr_img_sy(x); int x0 = rs_round(r.xoffset, fx), x1 = rs_round(r.xoffset + r.width, fx), y0 = rs_round(r.yoffset, fy), y1 = rs_round(r.yoffset + r.height, fy);
+    r.xoffset = x0; r.yoffset = y0; r.width = x1 - x0 > 0 ? x1 - x0 : 1; r.height = y1 - y0 > 0 ? y1 - y0 : 1; return r;
+}
+static void copy_t2t(const p_copy_t2t *c0) {
+    nr_img *s = nr_img_for(c0->src), *d = nr_img_for(c0->dst); if (!s || !d || !s->img || !d->img) return;
+    p_copy_t2t cc_ = *c0; const p_copy_t2t *c = &cc_; cc_.sr = rs_region(c0->sr, s); cc_.dr = rs_region(c0->dr, d);
+    if ((s->scaled != d->scaled) && (c0->flags & DM_COPY_RESOLVE || s->samples > 1 || d->samples > 1)) NRED_ONCE(163, "resolution scale: a resolve or multisampled copy between a scaled and an unscaled target: left out");
     nr_img_ready(s, c->src); nr_img_ready(d, c->dst); nr_img_gpu_write(d); nr_img_read(s); nr_img_overwritten(d);
     uint32_t sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, sy = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0;
     uint32_t dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0, dy = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;

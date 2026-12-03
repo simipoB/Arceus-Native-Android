@@ -64,7 +64,45 @@ static int fmt_class_same(VkFormat a, VkFormat b) {   // depth / stencil formats
     if (nr_fmt_depth(a) || nr_fmt_depth(b) || nr_fmt_stencil(a) || nr_fmt_stencil(b)) return 0;
     return 1;   // (same bytes per block: same_shape checked it; MUTABLE_FORMAT views reinterpret)
 }
-static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) {   // (wcb: the upload-ahead worker's command buffer for its first layout and clear; NULL: the current submission's)
+// ---------- Resolution scale (DM_NR_RES_SCALE=0.25 .. 0.99; 1 or unset: off) ----------
+// The game's 3D render targets are made smaller by this factor in each direction; the passes drawing into them get their viewports and scissors scaled, and the
+// shaders (translated with Ryujinx's render-scale support: gl_FragCoord divided by RenderScale[0], texelFetch / imageLoad coordinates multiplied by the bound
+// texture's scale, textureSize divided by it) read them as if they had the game's size (nr_exec.c fills the scales per draw). Which images: 2D (or 2D
+// multisampled) colour or depth targets, of the screen's shape (width / height 1.25 .. 2.6, at least DM_NR_RES_MIN_W pixels wide, default 256), never the
+// window's own (display) textures, linear, packaged or CPU-written ones, or block-compressed formats: the 3D passes get cheaper, the HUD keeps the game's size.
+// Copies to and from the game's memory go through a twin at the game's size (nr_img_twin); copies between images are scaled by each side's factor.
+// DM_NR_RES_SCALE=auto: the scale follows the GPU's time per frame (nr_res_frame): lowered a step while the GPU takes more than the frame's budget, raised again
+// once it has room, between DM_NR_RES_MIN (default 0.5) and 1; each change remakes the scaled images at the frame's end (their content blitted over)
+static float g_res_cur = -1, g_res_min = 0.5f; static int g_res_auto;
+static void res_init(void) {
+    if (g_res_cur >= 0) return;
+    const char *e = getenv("DM_NR_RES_SCALE"), *m = getenv("DM_NR_RES_MIN");
+    if (m) { g_res_min = (float)atof(m); if (g_res_min < 0.25f) g_res_min = 0.25f; if (g_res_min > 1) g_res_min = 1; }
+    if (e && !strcmp(e, "auto")) { g_res_auto = 1; const char *st = getenv("DM_NR_RES_START"); float v = st ? (float)atof(st) : 1.0f; if (!(v > 0) || v > 0.99f) v = 1; if (v < g_res_min) v = g_res_min; g_res_cur = v;
+        NLOG("resolution scale: automatic, %d %% .. 100 %% by the GPU's time (DM_NR_RES_SCALE=auto), starting at %d %%", (int)(g_res_min * 100 + 0.5f), (int)(g_res_cur * 100 + 0.5f)); return; }
+    float v = e ? (float)atof(e) : 1.0f; if (!(v > 0)) v = 1; if (v < 0.25f) v = 0.25f; if (v > 0.99f) v = 1; g_res_cur = v;
+    if (v < 1) NLOG("resolution scale: the game's 3D targets drawn at %d %% (DM_NR_RES_SCALE)", (int)(v * 100 + 0.5f));
+}
+float nr_res_scale(void) { if (g_res_cur < 0) res_init(); return g_res_cur; }
+int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
+static int cpu_written(uint64_t serial);
+static uint64_t g_nscaled;
+static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {
+    if (!nr_res_on()) return 0;
+    const nvn_texdesc *d = &t->d;
+    if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) return 0;
+    if (!(use & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) return 0;
+    if (d->flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) return 0;
+    if (t->has_layout || cpu_written(t->serial)) return 0;
+    int bw = 1, bh = 1; nvn_fmt_bpb(d->format, &bw, &bh); if (bw > 1 || bh > 1) return 0;
+    static long minw = -1; if (minw < 0) { const char *e = getenv("DM_NR_RES_MIN_W"); minw = e ? atol(e) : 256; }
+    if ((long)x->w < minw || x->h < 64) return 0;
+    { const char *sk = getenv("DM_NR_RES_SKIP"); if (sk) { char k[16]; snprintf(k, sizeof k, ",%d,", (int)x->fmt); char b[256]; snprintf(b, sizeof b, ",%s,", sk); if (strstr(b, k)) return 0; } }   // (diagnosis: Vulkan formats left full size, comma-separated)
+    float a = (float)x->w / (float)x->h; return a >= 1.25f && a <= 2.6f;
+}
+static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb);
+static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) { return img_make_ex(t, -1, wcb); }
+static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {   // force: -1 as the rules say; else that scale (an eligible image remade, or a twin at 1). wcb: the upload-ahead worker's command buffer for its first layout and clear; NULL: the current submission's
     const nvn_texdesc *d = &t->d; nr_img *x = calloc(1, sizeof *x);
     x->mem = t->mem; x->d = *d; x->fmt = nr_vkfmt(d->format, NULL); x->aspect = fmt_aspect(x->fmt);
     x->samples = d->samples > 1 ? (uint32_t)d->samples : 1; x->levels = d->levels ? d->levels : 1; x->is3d = d->target == NVN_TEXTURE_TARGET_3D;
@@ -95,6 +133,12 @@ static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) {   // (wcb: the up
     if (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { if (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) use |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
                                                 if ((ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && x->samples == 1 && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) use |= VK_IMAGE_USAGE_STORAGE_BIT; }   // (storage only where the game asked for an image texture: storage usage turns framebuffer compression off)
     else if (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) use |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    x->lw = x->w; x->lh = x->h;
+    if (force < 0) x->elig = (uint8_t)res_eligible(t, x, use);
+    if (force < 0 ? x->elig && nr_res_scale() < 1 : force < 1) { float f = force < 0 ? nr_res_scale() : force;
+        x->w = (uint32_t)(x->lw * f + 0.5f); x->h = (uint32_t)(x->lh * f + 0.5f); if (!x->w) x->w = 1; if (!x->h) x->h = 1; x->scaled = 1;
+        uint32_t m = x->w > x->h ? x->w : x->h, ml = 1; while (m >>= 1) ml++; if (x->levels > ml) x->levels = ml;
+        if (g_nscaled++ < 24) NLOG("resolution scale: %ux%u target (format %d, %u levels) made %ux%u", x->lw, x->lh, x->fmt, x->levels, x->w, x->h); }
     x->cube_ok = !x->is3d && x->layers >= 6 && x->w == x->h && x->samples == 1;
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = x->is3d ? VK_IMAGE_TYPE_3D : x->h == 1 && (d->target == NVN_TEXTURE_TARGET_1D || d->target == NVN_TEXTURE_TARGET_1D_ARRAY) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
         .format = x->fmt, .extent = { x->w, x->h, x->depth }, .mipLevels = x->levels, .arrayLayers = x->layers, .samples = (VkSampleCountFlagBits)x->samples,
@@ -157,6 +201,28 @@ nr_img *nr_img_for(const tex_t *t) {
 }
 void nr_img_each(void (*fn)(nr_img *x, void *u), void *u) { for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) fn(x, u); }
 void nr_img_gpu_write(nr_img *x) { if (x) { x->gpu = 1; x->uploaded = 1; } }
+nr_img *nr_img_twin(nr_img *x) {
+    if (!x || !x->scaled) return x;
+    if (x->twin_img) return x->twin_img;
+    tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem;
+    x->twin_img = img_make_ex(&tt, 1.0f, NULL);
+    if (x->twin_img) { x->twin_img->gpu = x->twin_img->uploaded = 1; NLOG("resolution scale: a %ux%u target is copied to or from memory: through a twin at that size", x->lw, x->lh); }
+    return x->twin_img;
+}
+void nr_img_twin_sync(VkCommandBuffer cb, nr_img *x, uint32_t lvl, int to_twin) {
+    nr_img *t = nr_img_twin(x); if (!t || t == x) return;
+    if (x->samples > 1) { NRED_ONCE(160, "resolution scale: a multisampled target copied to or from memory: not carried over"); return; }
+    if (lvl >= x->levels || lvl >= t->levels) return;
+    uint32_t sw = x->w >> lvl ? x->w >> lvl : 1, sh = x->h >> lvl ? x->h >> lvl : 1, tw = t->w >> lvl ? t->w >> lvl : 1, th = t->h >> lvl ? t->h >> lvl : 1;
+    VkImageAspectFlags a = x->aspect;
+    VkImageBlit b = { { a, lvl, 0, x->layers }, { { 0, 0, 0 }, { (int32_t)sw, (int32_t)sh, 1 } }, { a, lvl, 0, x->layers }, { { 0, 0, 0 }, { (int32_t)tw, (int32_t)th, 1 } } };
+    VkFilter f = a == VK_IMAGE_ASPECT_COLOR_BIT && !nr_fmt_is_int(x->fmt) && fmt_linear(x->fmt) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    nr_barrier_all(cb);
+    if (to_twin) nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, f);
+    else { VkOffset3D o0 = b.srcOffsets[0], o1 = b.srcOffsets[1]; b.srcOffsets[0] = b.dstOffsets[0]; b.srcOffsets[1] = b.dstOffsets[1]; b.dstOffsets[0] = o0; b.dstOffsets[1] = o1;
+           nrv.vkCmdBlitImage(cb, t->img, VK_IMAGE_LAYOUT_GENERAL, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, f); }
+    nr_barrier_all(cb);
+}
 
 static nr_img *img_find(const tex_t *t);
 // CPU textures: textures whose content the CPU wrote (packaged textures, WriteTexels) are uploaded from the game's memory
@@ -169,6 +235,7 @@ void nr_tex_cpu_written(const tex_t *t) {
     if (g_ncpuw == g_ccpuw) { g_ccpuw = g_ccpuw ? 2 * g_ccpuw : 256; g_cpuw = realloc(g_cpuw, g_ccpuw * sizeof *g_cpuw); }
     g_cpuw[g_ncpuw++] = serial; pthread_mutex_unlock(&g_tmu);
     nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; }   // (written again by the CPU: uploaded again at its next use)
+    if (x && x->scaled) NRED_ONCE(161, "resolution scale: the CPU wrote a scaled target's texels (format %d, %ux%u): not uploaded", x->fmt, x->lw, x->lh);
 }
 static int cpu_written(uint64_t serial) { for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) return 1; return 0; }
 // a texture object initialized over storage that may already have an image (the game streams textures into memory it used before): the image's content is
@@ -209,7 +276,7 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
         if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) x->uploaded = 0; }
     }
     if (x && x->pre_bytes) pre_used(x);   // (uploaded ahead: drawn now, off the worker's budget)
-    if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
+    if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem || x->scaled) return;   // (a scaled target: never from memory)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     if (!(t->has_layout || linear || cpu_written(t->serial))) return;   // (render targets and the like: their content is the GPU's)
     if (!g_nr_sub) return;
@@ -584,4 +651,72 @@ VkBufferView nr_tex_bview(int tid, int sclass) {
     tex_t t; view_t v; int hv = 0;
     if (tid && nr_treg(tid, &t, &v, &hv)) { nr_img *x = nr_img_for(&t); if (x && x->bview) return x->bview; }
     return g_dtbuf[sclass < 3 ? sclass : 0];
+}
+
+// ---------- Resolution scale changed while running (DM_NR_RES_SCALE=auto) ----------
+// Objects the GPU may still use (images, views, framebuffers of frames in flight, and the present's blit) are destroyed 8 frames later
+typedef struct { int kind; uint64_t h, h2; uint64_t at; } grave_t;   // kind 0 image + memory, 1 view, 2 framebuffer
+static grave_t *g_grave; static int g_ngrave, g_cgrave; static uint64_t g_res_frames;
+void nr_grave_add(int kind, uint64_t h, uint64_t h2) {
+    if (g_ngrave == g_cgrave) { g_cgrave = g_cgrave ? 2 * g_cgrave : 256; g_grave = realloc(g_grave, g_cgrave * sizeof *g_grave); }
+    g_grave[g_ngrave++] = (grave_t){ kind, h, h2, g_res_frames };
+}
+static void grave_tick(void) {
+    int k = 0;
+    for (int i = 0; i < g_ngrave; i++) { grave_t *e = &g_grave[i];
+        if (g_res_frames - e->at < 8) { g_grave[k++] = *e; continue; }
+        if (e->kind == 0) { nrv.vkDestroyImage(N.dev, (VkImage)(uintptr_t)e->h, NULL); nrv.vkFreeMemory(N.dev, (VkDeviceMemory)(uintptr_t)e->h2, NULL); }
+        else if (e->kind == 1) nrv.vkDestroyImageView(N.dev, (VkImageView)(uintptr_t)e->h, NULL);
+        else nrv.vkDestroyFramebuffer(N.dev, (VkFramebuffer)(uintptr_t)e->h, NULL); }
+    g_ngrave = k;
+}
+void nr_rp_drop_view_fbs(void);   // nr_rp.c: framebuffers holding views, to the graveyard (views are about to change)
+static int res_remake(nr_img *x, float f) {   // x made again at scale f, its content blitted over (level by level); 1 changed
+    uint32_t nw = f < 1 ? (uint32_t)(x->lw * f + 0.5f) : x->lw, nh = f < 1 ? (uint32_t)(x->lh * f + 0.5f) : x->lh; if (!nw) nw = 1; if (!nh) nh = 1;
+    if (nw == x->w && nh == x->h) return 0;
+    tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem;
+    nr_img *n = img_make_ex(&tt, f, NULL); if (!n) return 0;   // (made outside any submission: its clear is done by now)
+    VkCommandBuffer cb = nr_once_begin(); nr_barrier_all(cb);
+    if (x->samples == 1) for (uint32_t l = 0; l < x->levels && l < n->levels; l++) {
+        uint32_t sw = x->w >> l ? x->w >> l : 1, sh = x->h >> l ? x->h >> l : 1, dw = n->w >> l ? n->w >> l : 1, dh = n->h >> l ? n->h >> l : 1;
+        VkImageBlit b = { { x->aspect, l, 0, x->layers }, { { 0, 0, 0 }, { (int32_t)sw, (int32_t)sh, 1 } }, { x->aspect, l, 0, x->layers }, { { 0, 0, 0 }, { (int32_t)dw, (int32_t)dh, 1 } } };
+        VkFilter fl = x->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !nr_fmt_is_int(x->fmt) && fmt_linear(x->fmt) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, n->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, fl); }
+    nr_barrier_all(cb); nr_once_end(cb);
+    pthread_mutex_lock(&g_tmu);
+    nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
+    for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
+    free(x->views); x->views = NULL; x->nviews = 0;
+    x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = n->scaled; x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin;
+    pthread_mutex_unlock(&g_tmu);
+    free(n->views); free(n);
+    return 1;
+}
+static void res_apply(float f) {
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    int n = 0; for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->elig && x->img) n += res_remake(x, f);
+    if (n) nr_rp_drop_view_fbs();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    NLOG("resolution scale: now %d %% (%d targets made again in %.1f ms)", (int)(f * 100 + 0.5f), n, (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+    g_res_cur = f;
+}
+// The automatic scale: the GPU's time per frame (nr_core.c) against the frame's budget (DM_FPS_TARGET: 30 or 60, DM_NR_RES_BUDGET=<ms> overrides), judged every
+// 2 s of frames: above 90 % of the budget a step down; below 60 % (and below 80 % once the step up's extra pixels are counted) for 6 s a step up. Steps of 10 %
+static const float RES_STEPS[] = { 1.0f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.33f, 0.25f };
+double nr_gpu_last_ms(void);
+void nr_res_frame(void) {
+    g_res_frames++; grave_tick();
+    if (!g_res_auto || g_nr_sub || !N.dev) return;
+    static double sum; static int n, up_ok, cool; static double budget = -1;
+    if (budget < 0) { const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); budget = b ? atof(b) : 1000.0 / (t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; }
+    double g = nr_gpu_last_ms(); if (g > 0 && g < 1000) { sum += g; n++; }
+    if (n < 60) return;
+    double avg = sum / n; sum = 0; n = 0;
+    if (cool > 0) { cool--; return; }
+    int k = 0; while (k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) && RES_STEPS[k] > g_res_cur + 0.001f) k++;
+    float down = k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) ? RES_STEPS[k + 1] : g_res_cur, up = k > 0 ? RES_STEPS[k - 1] : 1.0f;
+    if (avg > 0.9 * budget && down >= g_res_min - 0.001f && down < g_res_cur) { NLOG("resolution scale: GPU %.1f ms of %.1f: lower", avg, budget); res_apply(down); up_ok = 0; cool = 1; return; }
+    double r = (double)up * up / ((double)g_res_cur * g_res_cur);   // (the pixels a step up adds; the GPU's time grows less than that, so this errs on staying)
+    if (avg < 0.6 * budget && avg * r < 0.8 * budget && up > g_res_cur) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: higher", avg, budget); res_apply(up); up_ok = 0; cool = 2; } }
+    else up_ok = 0;
 }

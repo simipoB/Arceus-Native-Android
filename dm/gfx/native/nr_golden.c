@@ -30,6 +30,8 @@ int nr_golden_shot(const tex_t *t, const int crop[4], const char *path) {
     NLOG("golden: shot of %p (%ux%u, format %d, gpu %d)", (const void *)x->mem, x->w, x->h, x->fmt, x->gpu);
     int32_t cx = 0, cy = 0; uint32_t w = x->w, h = x->h;
     if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; w = (uint32_t)crop[2]; h = (uint32_t)crop[3]; }
+    if (x->scaled && !(crop && crop[2] > 0 && crop[3] > 0)) { w = x->lw; h = x->lh; }   // (resolution scale: the picture at the game's size, the image stretched over it)
+    int32_t sx0 = cx, sy0 = cy, sx1 = cx + (int32_t)w, sy1 = cy + (int32_t)h; if (x->scaled) { float fx = nr_img_sx(x), fy = nr_img_sy(x); sx0 = (int32_t)(sx0 * fx + 0.5f); sy0 = (int32_t)(sy0 * fy + 0.5f); sx1 = (int32_t)(sx1 * fx + 0.5f); sy1 = (int32_t)(sy1 * fy + 0.5f); }
     int srgb = x->fmt == VK_FORMAT_R8G8B8A8_SRGB || x->fmt == VK_FORMAT_B8G8R8A8_SRGB;
     VkFormat of = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = of, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
@@ -43,8 +45,8 @@ int nr_golden_shot(const tex_t *t, const int crop[4], const char *path) {
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = oi, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
-    VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { cx, cy, 0 }, { cx + (int32_t)w, cy + (int32_t)h, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } } };
-    nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, oi, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { sx0, sy0, 0 }, { sx1, sy1, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } } };
+    nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, oi, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, x->scaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     nr_barrier_all(cb);
     VkBufferImageCopy rg = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
     nrv.vkCmdCopyImageToBuffer(cb, oi, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &rg);
@@ -62,6 +64,7 @@ int nr_golden_tex_fill(const golden_texi *h, const uint8_t *data, size_t n) {
     nr_img *x = nr_img_for(&h->t);
     { const char *nf = getenv("DM_NR_NOFILL"); if (nf && x && (!strcmp(nf, "all") || strtoull(nf, NULL, 16) == (uint64_t)(uintptr_t)x->mem)) { NLOG("golden: %p not filled (DM_NR_NOFILL)", (const void *)x->mem); return 1; } }   // (debug: what the replay itself draws there)
     if (!x || !x->img) { NLOG("[RED] golden: no image for texture ser=%llu (format %#x)", (unsigned long long)h->t.serial, h->nvnfmt); return 0; }
+    nr_img *xs = NULL; if (x->scaled) { xs = x; x = nr_img_twin(x); if (!x) return 0; }   // (resolution scale: filled at the recorded size, then blitted into the scaled image)
     int depth = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, stencil = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     uint32_t nlay = x->is3d ? 1 : x->layers;
     if (x->w != h->w || x->h != h->h || x->levels != h->levels || (x->is3d ? x->depth != h->d : nlay != h->layers) || (h->kind == 0) != (!depth && !stencil)) {
@@ -91,7 +94,9 @@ int nr_golden_tex_fill(const golden_texi *h, const uint8_t *data, size_t n) {
                         else { uint32_t u = (uint32_t)(f * 16777215.0f + 0.5f); memcpy(d + 4 * i, &u, 4); } } }
                 s += px * 4; }
             if (h->has_stencil) { if (stencil) memcpy((uint8_t *)m + rg[r++].bufferOffset, s, px); s += px; } } }
-    VkCommandBuffer cb = nr_once_begin(); nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg); nr_once_end(cb);
+    VkCommandBuffer cb = nr_once_begin(); nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+    if (xs) for (uint32_t l = 0; l < xs->levels; l++) nr_img_twin_sync(cb, xs, l, 0);
+    nr_once_end(cb); if (xs) nr_img_gpu_write(xs);
     nrv.vkDestroyBuffer(N.dev, b, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
     nr_img_gpu_write(x);
     return 1;
