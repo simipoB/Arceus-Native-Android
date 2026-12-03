@@ -65,7 +65,7 @@ extern void recomp_enter(void);           // recomp_entry.S
 extern void recomp_call_native_raw(RecompCpu *c, uint64_t addr);
 
 static RecompFn (*g_lookup)(uint64_t);
-static uint64_t *g_stats; static int g_lib_v2;
+static uint64_t *g_stats, *g_fpcr_traps; static int g_lib_v2;
 int g_recomp_on;
 
 // ---------- stacks: each thread's C side runs on a recompiled-code stack of its own; while that code is inside a native call, a nested entry continues below
@@ -90,12 +90,18 @@ void recomp_run(uint64_t *fr, RecompFn fn) {
     c.sp = (uint64_t)(uintptr_t)fr + 816; c.nzcv = fr[96]; c.fpsr = fr[97]; c.fpcr = fr[98];
     c.tpidr = (uint64_t)(uintptr_t)dm_slot_get(DM_SLOT_KTLS); c.tpidrro = (uint64_t)(uintptr_t)dm_slot_get(DM_SLOT_KTLR);
     uint64_t tp = c.tpidr, sp0 = c.sp;
+    { uint64_t f; __asm__ volatile("mrs %0, fpcr" : "=r"(f));   // (trap enables already on in the native FPCR: cleared for the C, said once; the Switch's CPU has none)
+      if (f & 0x9f00ull) { static int said; if (!said++) LOG("[RED] recomp: the native FPCR had floating-point traps on (%#llx) entering the C: cleared", (unsigned long long)f);
+                           f &= ~0x9f00ull; __asm__ volatile("msr fpcr, %0" :: "r"(f)); } }
     fn(&c);
     if (c.sp != sp0) { static int said; if (!said++) LOG("[RED] recomp: a recompiled function returned with sp %#llx, entered with %#llx", (unsigned long long)c.sp, (unsigned long long)sp0); }
     memcpy(fr, c.x, 31 * 8); memcpy((uint8_t *)fr + 256, c.v, 512); fr[96] = c.nzcv;
     if (c.tpidr != tp) dm_slot_set(DM_SLOT_KTLS, (void *)(uintptr_t)c.tpidr);
 }
-static void api_svc(RecompCpu *c, uint32_t imm, uint64_t pc) { (void)pc; svc_thread((int)imm, c->x); }
+// every system call as the gate takes it (hle.c gate_dispatch): the thread context noted, svc_dispatch (svc_thread alone has only the thread and sync calls:
+//   the S25+ aborted in nn::os QueryMemoryInfo, svcGetInfo unanswered, 2026-12-03), the registers in and out in c->x
+uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr); void thr_svc_enter(uint64_t *regs, uint64_t pc, uint32_t num); void thr_svc_leave(void);
+static void api_svc(RecompCpu *c, uint32_t imm, uint64_t pc) { thr_svc_enter(c->x, pc, imm); svc_dispatch((int)imm, c->x, pc); thr_svc_leave(); }
 static uint64_t api_ticks(void) { return guest_ns() * 12 / 625; }   // (19.2 MHz, as the mrs cntpct gate)
 __attribute__((noreturn)) static void api_fatal(const char *what, uint64_t pc, uint64_t imm) { die("recomp: %s at %#llx (%#llx)", what, (unsigned long long)pc, (unsigned long long)imm); }
 
@@ -115,6 +121,14 @@ static uint32_t *thunk_to_c(RecompFn fn) {
                      (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)recomp_enter); }
 static void entry_words(uint32_t e[4], const void *to) { uint64_t a = (uint64_t)(uintptr_t)to; e[0] = 0x58000051; e[1] = 0xd61f0220; memcpy(e + 2, &a, 8); }   // ldr x17, +8 ; br x17 ; .quad to
 static void flush_threads_icache(void *a, size_t n) { __builtin___clear_cache((char *)a, (char *)a + n); }
+// the thunks are written while their pages are read + write; once all are made (recomp_init's end) the used pages become read + execute (the S25+ ran the
+//   first one from a read + write page: SIGSEGV at the thunk, 2026-12-03)
+static void thunks_seal(void) {
+    if (!g_thunks || !g_nthunk) return;
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE), n = ((size_t)g_nthunk * 32 + ps - 1) & ~(ps - 1);
+    flush_threads_icache(g_thunks, (size_t)g_nthunk * 32);
+    if (mprotect(g_thunks, n, PROT_READ | PROT_EXEC)) die("recomp: the thunks could not be made executable (%s)", strerror(errno));
+}
 static int patch_entry(uint64_t addr, RecompFn fn) {
     uint32_t *t = thunk_to_c(fn); if (!t) return 0;
     uint32_t e[4]; entry_words(e, t);
@@ -222,7 +236,7 @@ void recomp_init(void) {
     void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
     if (!h) { LOG("[RED] recomp: %s not loaded: %s (the game runs natively)", lib, dlerror()); return; }
     int (*bind)(const RecompApi *) = (int (*)(const RecompApi *))dlsym(h, "recomp_bind"); g_lookup = (RecompFn (*)(uint64_t))dlsym(h, "recomp_lookup");
-    g_stats = (uint64_t *)dlsym(h, "recomp_stats");
+    g_stats = (uint64_t *)dlsym(h, "recomp_stats"); g_fpcr_traps = (uint64_t *)dlsym(h, "recomp_fpcr_traps");
     static const RecompApi api = { 2, sizeof(RecompApi), call_native, api_svc, api_ticks, api_fatal, api_gr_fn };
     static const RecompApi api1 = { 1, offsetof(RecompApi, gr_fn), call_native, api_svc, api_ticks, api_fatal, NULL };
     int nt = bind && g_lookup ? bind(&api) : -1;
@@ -239,8 +253,10 @@ void recomp_init(void) {
             uint64_t a = parse_addr(tok); RecompFn fn = a ? g_lookup(a) : NULL;
             if (fn && patch_entry(a, fn)) n++; else { bad++; LOG("[RED] recomp: %s (%#llx) not switched: %s", tok, (unsigned long long)a, fn ? "entry not writable" : "no recompiled function there"); } }
         free(l); }
+    thunks_seal();
     LOG("recomp: %s loaded (%d modules' tables), %d functions switched to their recompiled C%s", lib, nt, n, bad ? ", some not (above)" : "");
 }
 void recomp_log_stats(void) {
+    if (g_fpcr_traps && *g_fpcr_traps) LOG("recomp: the game asked for floating-point traps (FPCR %#llx); left off, as on the Switch", (unsigned long long)*g_fpcr_traps);
     if (g_stats) LOG("recomp: indirect-call cache misses %llu, calls into native code %llu, into the game renderer %llu", (unsigned long long)g_stats[2],
                      (unsigned long long)g_stats[3], g_lib_v2 ? (unsigned long long)g_stats[4] : 0ull); }

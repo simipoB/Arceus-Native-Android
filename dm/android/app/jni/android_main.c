@@ -1490,6 +1490,7 @@ static void *log_mirror(void *p) {
         { static int at = -2; if (at == -2) { const char *e = getenv("DM_STATE_DUMP_AT"); at = e && atoi(e) > 0 ? atoi(e) : -1; }
           extern void crash_dump_now(const char *why) __attribute__((weak));
           if (at > 0 && (n + 1) * 5 >= at && crash_dump_now) { at = -1; fprintf(stderr, "[dm] DM_STATE_DUMP_AT: what each thread waits on follows\n"); crash_dump_now("DM_STATE_DUMP_AT"); } }
+        { extern void recomp_log_stats(void) __attribute__((weak)); if (recomp_log_stats && n % 12 == 11) recomp_log_stats(); }   // (DM_RECOMP: the recompiled code's counts, each minute)
         if (n % 6 == 0) fprintf(stderr, "[mem] app %ld MB resident (%ld MB swapped), phone %ld MB available of %ld MB; heat %s\n", kb_of("/proc/self/status", "VmRSS:") / 1024,
                                 kb_of("/proc/self/status", "VmSwap:") / 1024, kb_of("/proc/meminfo", "MemAvailable:") / 1024, kb_of("/proc/meminfo", "MemTotal:") / 1024, thermal_text(th, sizeof th));
         // A freeze report: no frame shown for two of these 5 s looks (5 to 10 s) while the game is in the foreground with its window: what each guest thread waits on is
