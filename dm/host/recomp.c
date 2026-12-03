@@ -173,6 +173,7 @@ static void switch_all(void *h, int nt, int with_sdk) {
     if (!tab) { LOG("[RED] recomp: DM_RECOMP_FNS=all: the library has no recomp_table (rebuild it with the current rtshim.c)"); return; }
     pthread_once(&g_gr_once, gr_map_build);
     const uint8_t *live = recomp_live_site();
+    uint64_t (*keep)(uint64_t) = (uint64_t (*)(uint64_t))dlsym(h, "recomp_keep_native");   // (functions whose C the library says must not run here: guest setjmp)
     for (int i = 0; i < g_nmod; i++) {
         module_t *m = &g_mod[i];
         if (!recomp_base(m->name) || (!with_sdk && strcmp(m->name, "main"))) continue;
@@ -183,7 +184,7 @@ static void switch_all(void *h, int nt, int with_sdk) {
         if (!n) { LOG("[RED] recomp: %s: no table of the library's is this module's", m->name); continue; }
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_WRITE)) { LOG("[RED] recomp: %s: code not writable (%s)", m->name, strerror(errno)); continue; }
-        int sw = 0, kept = 0, gr = 0, small = 0, full = 0, cb = 0;
+        int sw = 0, kept = 0, gr = 0, small = 0, full = 0, cb = 0, sj = 0;
         for (uint64_t k = 0; k < n; k++) {
             uint64_t a = A[k], end = k + 1 < n ? A[k + 1] : hi, off = a - lo;
             if (a < lo || end > hi || end <= a) continue;
@@ -191,6 +192,7 @@ static void switch_all(void *h, int nt, int with_sdk) {
             int same = !memcmp(nat, org, len), is_gr = 0;
             if (!same && g_lib_v2 && len > 16 && gr_has(a) && !memcmp(nat + 16, org + 16, len - 16)) same = is_gr = 1;   // (gr's entry hook only: the C calls gr itself)
             if (same && live && live >= nat && live < nat + len) same = 0;
+            if (same && keep && keep(a)) { same = 0; sj++; }
             if (!same) { kept++; if (c_entry_bounce(F[k], a)) cb++; continue; }
             if (len < 16) { small++; continue; }
             uint32_t *t = thunk_to_c(F[k]); if (!t) { full++; continue; }
@@ -199,8 +201,8 @@ static void switch_all(void *h, int nt, int with_sdk) {
         mprotect(m->base, rx, PROT_READ | PROT_EXEC);
         for (uint64_t pg = 0; pg < rx; pg += 0x4000) if (mod_page_open(m, pg)) mprotect(m->base + pg, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);   // (as mod_pages_open left them)
         flush_threads_icache(m->base, rx);
-        LOG("recomp: %s runs as C: %d functions switched (%d of them the game renderer's), %d changed by mods / patches stay native (%d C entries bounce to them), "
-            "%d under 16 bytes keep their native entry%s", m->name, sw, gr, kept, cb, small, full ? ", thunks ran out for some" : "");
+        LOG("recomp: %s runs as C: %d functions switched (%d of them the game renderer's), %d stay native (%d changed by mods / patches, %d with a setjmp; %d C entries "
+            "bounce to them), %d under 16 bytes keep their native entry%s", m->name, sw, gr, kept, kept - sj, sj, cb, small, full ? ", thunks ran out for some" : "");
     }
     recomp_snapshots_free();
 }
