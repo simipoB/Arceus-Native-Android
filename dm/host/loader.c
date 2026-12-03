@@ -45,6 +45,7 @@ static uint64_t *slot_block(void) {
     return g_slot_blk;
 }
 void dm_slot_set(int slot, void *v) { slot_block()[1 + slot] = (uint64_t)(uintptr_t)v; }
+void *dm_slot_get(int slot) { return (void *)(uintptr_t)slot_block()[1 + slot]; }
 static void tsd_check(void) {   // the key page entry of K18 must lead patched code to this thread's K18 slot
     dm_slot_set(DM_SLOT_K18, (void *)0x1234);
     uint64_t *tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
@@ -54,6 +55,7 @@ static void tsd_check(void) {   // the key page entry of K18 must lead patched c
 }
 #else
 void dm_slot_set(int slot, void *v) { pthread_setspecific(key_value((unsigned)slot), v); }
+void *dm_slot_get(int slot) { return pthread_getspecific(key_value((unsigned)slot)); }
 // K slot check: the pthread TSD layout is fixed, slot = tpidrro_el0 + 8*key
 static void tsd_check(void) {
     pthread_setspecific(g_key18, (void *)0x1234);
@@ -1217,6 +1219,25 @@ static uint8_t *slurp(const char *path, size_t *n) {
 }
 
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
+// Static recompilation (recomp.c, DM_RECOMP): each module where the recompiled library was lifted for, so the native code's data pointers are the library's
+//   (main 0x2000000000, sdk 0x2008000000, subsdkN 0x2010000000 + N * 0x8000000: Android leaves that range free). 0: anywhere, as before
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+uint64_t recomp_base(const char *name) {
+    const char *e = getenv("DM_RECOMP"); if (!e || !*e) return 0;
+    if (!strcmp(name, "main")) return 0x2000000000ull;
+    if (!strcmp(name, "sdk")) return 0x2008000000ull;
+    if (!strncmp(name, "subsdk", 6)) return 0x2010000000ull + (uint64_t)atoi(name + 6) * 0x8000000ull;
+    return 0;
+}
+static void *map_fixed_or_any(uint64_t want, size_t len, const char *name) {
+    if (want) { void *p = mmap((void *)(uintptr_t)want, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == (void *)(uintptr_t)want) return p;
+        if (p != MAP_FAILED) munmap(p, len);
+        LOG("[RED] recomp: %s not mapped at %#llx (taken): anywhere, so its recompiled code cannot be used", name, (unsigned long long)want); }
+    return mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+}
 // what lies between (ro and data on the same page can only go together) is writable
 static void map_image(module_t *m, const char *dir) {
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
@@ -1227,7 +1248,7 @@ static void map_image(module_t *m, const char *dir) {
         if (sz < fl) die("%s is shorter than FILE_IMAGE_LEN %#llx", path, (unsigned long long)fl);
         m->size = m->image_size; m->patch_len = (sz - fl + 0x3FFF) & ~0x3FFFull;
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
-        uint8_t *a = mmap(NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint64_t rb = recomp_base(m->name); uint8_t *a = map_fixed_or_any(rb ? rb - pre : 0, pre + m->size, m->name);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - fl); free(raw);
@@ -1242,7 +1263,7 @@ static void map_image(module_t *m, const char *dir) {
         return;
     }
     m->size = (sz + 0x3FFF) & ~0x3FFFull;
-    m->base = mmap(NULL, m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    m->base = map_fixed_or_any(recomp_base(m->name), m->size, m->name);
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw);
     int modded = pchtxt_dir(m, m->key_page_off, m->patch_off, (int64_t)sz); modded += builtin_patches(m, m->key_page_off, m->patch_off, (int64_t)sz, modded);
@@ -1278,6 +1299,7 @@ void load_modules(const char *dir, const char **names, int n) {
     force_init();
     t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
     force_check();
+    { void recomp_init(void); recomp_init(); }   // (DM_RECOMP: the recompiled library, its functions switched in; relocated data is final now)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);
     if (g_flag.bootprof) LOG("① breakdown: mapping (read + copy + seal pages) %.1f ms, dynamic section parsing %.1f ms, gate registration %.1f ms, relocation + forced takeover %.1f ms, total %.1f ms",

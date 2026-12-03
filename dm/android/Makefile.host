@@ -39,7 +39,7 @@ SRC += $(wildcard $(GFXD)/gr/*.c)
 $(OUT)/obj/gfx/gr/%.o: CFLAGS += -I$(GFXD)/gr
 $(patsubst $(GFXD)/gr/%.c,$(OUT)/obj/gfx/gr/%.o,$(wildcard $(GFXD)/gr/*.c)): $(wildcard $(GFXD)/gr/*.h) $(GFXD)/gr/gr_hooks.inc $(GFXD)/native/nr.h $(GFXD)/nvn/nvn_obj.h   # (no header dependency files here: the generated table must rebuild its object)
 LOCAL = compat/compat.c compat/apkfs.c compat/aaudio_unit.c compat/audio_converter.c host/movie_avc_android.c host/front_null.c $(if $(filter null,$(GFX)),host/null_gfx.c)
-ASM = $(HOST)/entry.S $(GFXD)/nvn/nvn_entry.S $(GFXD)/nvn/nvn_thunks.S
+ASM = $(HOST)/entry.S $(HOST)/recomp_entry.S $(GFXD)/nvn/nvn_entry.S $(GFXD)/nvn/nvn_thunks.S
 ASM_ELF = $(patsubst %.S,$(OUT)/asm/%.S,$(notdir $(ASM)))
 OBJ = $(patsubst ../%.c,$(OUT)/obj/%.o,$(SRC)) $(patsubst %.c,$(OUT)/obj/android/%.o,$(LOCAL)) $(ASM_ELF:.S=.o)
 VPX = ../third_party/libvpx
@@ -54,6 +54,8 @@ $(OUT)/obj/%.o: ../%.c $(GAME_H) $(wildcard compat/*.h compat/*/*.h)
 $(OUT)/obj/android/%.o: %.c $(GAME_H) $(wildcard compat/*.h compat/*/*.h)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/asm/entry.S: $(HOST)/entry.S elf_asm.py
+	@mkdir -p $(dir $@); python3 elf_asm.py $< $@
+$(OUT)/asm/recomp_entry.S: $(HOST)/recomp_entry.S elf_asm.py
 	@mkdir -p $(dir $@); python3 elf_asm.py $< $@
 $(OUT)/asm/%.S: $(GFXD)/nvn/%.S elf_asm.py
 	@mkdir -p $(dir $@); python3 elf_asm.py $< $@
