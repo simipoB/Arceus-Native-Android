@@ -168,6 +168,31 @@ static uint64_t vsync_gate(uint64_t *iv_out) {
 // the render thread acquires without waiting inside the lock (timeout 0, retried), so a present held for its gate (up to the lead) never blocks it. It waits
 // for the queue to be empty only to drop the swapchain. DM_NR_PRESENT_THREAD=0: presents on the render thread as before.
 static pthread_mutex_t g_scmu = PTHREAD_MUTEX_INITIALIZER;
+// ---------- Present-path log (DM_NR_PRESENTLOG=1, off by default): where a frame's time goes between hand-over and the screen, every 10 s, p50/p95 ms:
+//   acq = the render thread waiting for a swapchain image; q = presents waiting in the present thread's queue at hand-over (frames); gate = the present thread
+//   sleeping to its vsync gate; wake = how late it woke past the gate; qp = vkQueuePresentKHR itself; late = actualPresentTime - earliestPresentTime from the display's
+//   record (>0: shown later than it could have been; display-timing GPUs only); gpu = earliestPresentTime - the present call (the GPU finishing the frame and the
+//   compositor latching it); show = actualPresentTime - the present call. Written for the Scarlet battle stall (12-02 S25+: acquire waits ~24 ms with a 16-18 ms GPU).
+enum { PL_N = 1024, PL_K = 8, PL_ID = 64 };
+static struct { pthread_mutex_t mu; float v[PL_K][PL_N]; int n[PL_K]; uint64_t last, ids[PL_ID], at[PL_ID]; } PL = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static int pl_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PRESENTLOG"); v = e && !strcmp(e, "1"); } return v; }
+static int pl_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
+static void pl_add(int k, double ms) { if (!pl_on()) return; pthread_mutex_lock(&PL.mu); if (PL.n[k] < PL_N) PL.v[k][PL.n[k]++] = (float)ms; pthread_mutex_unlock(&PL.mu); }
+static void pl_sent(uint32_t id, uint64_t t) { if (!pl_on() || !id) return; pthread_mutex_lock(&PL.mu); PL.ids[id % PL_ID] = id; PL.at[id % PL_ID] = t; pthread_mutex_unlock(&PL.mu); }
+static uint64_t pl_sent_at(uint32_t id) { pthread_mutex_lock(&PL.mu); uint64_t t = PL.ids[id % PL_ID] == id ? PL.at[id % PL_ID] : 0; pthread_mutex_unlock(&PL.mu); return t; }
+static void pl_log(uint64_t now) {
+    if (!pl_on()) return;
+    pthread_mutex_lock(&PL.mu);
+    if (!PL.last) PL.last = now;
+    if (now - PL.last < 10000000000ull) { pthread_mutex_unlock(&PL.mu); return; }
+    static const char *nm[PL_K] = { "acq", "q", "gate", "wake", "qp", "late", "gpu", "show" };
+    char b[640]; int o = snprintf(b, sizeof b, "present path (10 s, p50/p95 ms):");
+    for (int k = 0; k < PL_K; k++) { int n = PL.n[k]; if (!n) continue; qsort(PL.v[k], (size_t)n, sizeof(float), pl_cmp);
+        o += snprintf(b + o, sizeof b - (size_t)o, " %s %.1f/%.1f (%d)", nm[k], PL.v[k][n / 2], PL.v[k][(n * 95) / 100 < n ? (n * 95) / 100 : n - 1], n); PL.n[k] = 0;
+        if (o >= (int)sizeof b) break; }
+    PL.last = now; pthread_mutex_unlock(&PL.mu);
+    NLOG("%s", b);
+}
 typedef struct { uint32_t idx; VkSemaphore sem; int timed; VkPresentTimeGOOGLE pt; uint64_t gate; } pjob;
 static struct { pjob q[8]; int head, tail, busy, lost, started, on; pthread_mutex_t mu; pthread_cond_t cv; } PT = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 static void *present_main(void *a) {
@@ -186,11 +211,13 @@ static void *present_main(void *a) {
             pthread_cond_broadcast(&PT.cv);
         }
         pjob j = PT.q[PT.head % 8]; PT.busy = 1; pthread_mutex_unlock(&PT.mu);
-        if (j.gate) { struct timespec ts = { (time_t)(j.gate / 1000000000ull), (long)(j.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }
+        if (j.gate) { uint64_t t0 = pl_on() ? mono() : 0; struct timespec ts = { (time_t)(j.gate / 1000000000ull), (long)(j.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ;
+            if (t0) { uint64_t t1 = mono(); pl_add(2, t1 > t0 ? (t1 - t0) / 1e6 : 0); pl_add(3, t1 > j.gate ? (t1 - j.gate) / 1e6 : 0); } }
         VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &j.pt };
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = j.timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &j.sem, .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &j.idx };
         VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
-        if (!PT.lost) { pthread_mutex_lock(&g_scmu); r = nr_queue_present(&pi); pthread_mutex_unlock(&g_scmu); }
+        if (!PT.lost) { uint64_t t0 = pl_on() ? mono() : 0; pthread_mutex_lock(&g_scmu); r = nr_queue_present(&pi); pthread_mutex_unlock(&g_scmu);
+            if (t0) { pl_add(4, (mono() - t0) / 1e6); if (j.timed) pl_sent(j.pt.presentID, t0); pl_log(t0); } }
         pthread_mutex_lock(&PT.mu);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) PT.lost = 1;   // (the rest of this swapchain's presents are dropped; the render thread remakes it)
         PT.head++; PT.busy = 0; pthread_cond_broadcast(&PT.cv);
@@ -224,7 +251,7 @@ static void present_drain(void) {   // (the queue empty and no present running: 
 }
 static int present_lost_take(void) { pthread_mutex_lock(&PT.mu); int l = PT.lost; PT.lost = 0; pthread_mutex_unlock(&PT.mu); return l; }
 static void present_push(const pjob *j) {   // (at most 8 waiting: with the lead about two frames' worth, frame generation's pictures included)
-    pthread_mutex_lock(&PT.mu); while (PT.tail - PT.head >= 8) pthread_cond_wait(&PT.cv, &PT.mu);
+    pthread_mutex_lock(&PT.mu); pl_add(1, PT.tail - PT.head); while (PT.tail - PT.head >= 8) pthread_cond_wait(&PT.cv, &PT.mu);
     PT.q[PT.tail++ % 8] = *j; pthread_cond_signal(&PT.cv); pthread_mutex_unlock(&PT.mu); }
 // an image of the swapchain: tried at once under g_scmu and again every half millisecond outside it, up to timeout_ns (the present thread gets the lock between)
 static VkResult acquire(VkSemaphore sem, uint64_t timeout_ns, uint32_t *idx) {
@@ -251,6 +278,9 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     if (p_past) { uint32_t n = 0;
         if (!p_past(N.dev, sc, &n, NULL) && n) { VkPastPresentationTimingGOOGLE t[16]; if (n > 16) n = 16;
             if (p_past(N.dev, sc, &n, t) >= 0) for (uint32_t i = 0; i < n; i++) { uint64_t a = t[i].actualPresentTime; if (!a) continue; PS.n++; g_vkp.vs = a;
+                if (pl_on()) { uint64_t e = t[i].earliestPresentTime, s0 = pl_sent_at(t[i].presentID);
+                    if (e && a >= e) pl_add(5, (a - e) / 1e6);
+                    if (s0) { if (e && e >= s0) pl_add(6, (e - s0) / 1e6); if (a >= s0) pl_add(7, (a - s0) / 1e6); } }
                 if (PS.prev && a > PS.prev) { uint64_t dd = a - PS.prev, ivs = iv / (uint64_t)g_fg_shown; if (dd > 4 * iv) PS.pauses++; else { PS.sum += dd; PS.nsum++; if (dd + r / 2 < ivs || dd > ivs + r / 2) PS.uneven++; } }
                 PS.prev = a; } } }
     if (now - PS.last_log >= 10000000000ull) {
@@ -286,7 +316,9 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     nrv.vkWaitForFences(N.dev, 1, &W.fence[s], VK_TRUE, UINT64_MAX);
     VkSemaphore asem = W.acq[s], xsem[3] = { W.acqx[s][0], W.acqx[s][1], W.acqx[s][2] }; int pa = pa_on();
     if (pa) { pa_release(s); pthread_mutex_lock(&PT.mu); PA.pause = 0; pthread_cond_broadcast(&PT.cv); pthread_mutex_unlock(&PT.mu); }
+    uint64_t ta = pl_on() ? mono() : 0;
     uint32_t idx; VkResult r = pa ? pa_take(s, 1000000000ull, &idx, &asem) : acquire(W.acq[s], 1000000000ull, &idx);
+    if (ta) pl_add(0, (mono() - ta) / 1e6);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { sc_drop(); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     int32_t cx = 0, cy = 0, cw = (int32_t)x->w, ch = (int32_t)x->h; if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
