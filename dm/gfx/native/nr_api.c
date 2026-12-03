@@ -19,9 +19,30 @@ enum { SC_MAX = 32, NSLOT = 3 };
 static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_MAX]; uint32_t n; VkFormat fmt; VkExtent2D ext; int srgb;
                 VkSemaphore acq[NSLOT], acqx[NSLOT][3], done[SC_MAX]; VkFence fence[NSLOT]; VkCommandPool pool; VkCommandBuffer cb[NSLOT]; uint32_t slot; } W;
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
+// ---------- Pre-acquired images: with the present thread on, it alone touches the swapchain. vkQueuePresentKHR can block a refresh or more in Android's queueBuffer,
+// and the swapchain is externally synchronized for acquire and present alike, so a render thread acquiring under the same lock waited out whole presents
+// (Scarlet battle on the S25+, 12-02: "image acquire 30.7 ms" a frame with 6 images and a 19 ms GPU, about 20 fps). Now the present thread acquires the next images
+// itself when it has no present to run (2 ms tries, so a present queued meanwhile is never held up), up to the images the swapchain can have out at once, each
+// with a semaphore of its own pool; the render thread takes them ready (frame generation's pictures too, without waiting) and gives the semaphores back once its
+// slot's fence passed. Remade with each swapchain. OFF by default (12-02 S25+ Scarlet battle: acquire waits stayed ~24 ms with it); DM_NR_PREACQUIRE=1 turns it on
+enum { PA_SEM = 16, PA_MAX = 8 };
+static struct { VkSemaphore sem[PA_SEM]; uint8_t used[PA_SEM]; uint32_t ridx[PA_MAX]; int rsem[PA_MAX]; int head, tail, cap, acquiring, pause, made;
+                int slot_sem[3][4], slot_n[3]; uint64_t waits, taken; } PA;
+static int pa_on(void);
+static void pa_make(uint32_t nimg, uint32_t minimg) {   // (swap_make_now, the render thread waiting for it: the present thread is drained and paused)
+    VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (int i = 0; i < PA_SEM; i++) { if (!PA.sem[i]) nrv.vkCreateSemaphore(N.dev, &sci, NULL, &PA.sem[i]); PA.used[i] = 0; }
+    PA.head = PA.tail = 0; memset(PA.slot_n, 0, sizeof PA.slot_n);
+    int cap = (int)nimg - (int)minimg; if (cap < 1) cap = 1; if (cap > PA_MAX - 1) cap = PA_MAX - 1; PA.cap = cap; PA.made = 1;
+}
+static void pa_drop(void) {   // (swap_destroy_now, after the queues are idle: semaphores an acquire signalled and nobody waited on cannot be used again)
+    for (int i = 0; i < PA_SEM; i++) if (PA.sem[i]) { nrv.vkDestroySemaphore(N.dev, PA.sem[i], NULL); PA.sem[i] = VK_NULL_HANDLE; }
+    PA.head = PA.tail = 0; PA.made = 0;
+}
 static void swap_destroy_now(void) {
     if (!N.dev) return;
     nr_queue_idle_all();
+    pa_drop();
     if (W.pool) {   // (a present dropped with its swapchain leaves its semaphore signalled: fresh ones, so the next submit never signals a signalled one)
         VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         for (int i = 0; i < SC_MAX; i++) { nrv.vkDestroySemaphore(N.dev, W.done[i], NULL); nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.done[i]); } }
@@ -67,7 +88,8 @@ static int swap_make_now(void *win, int srgb) {
         for (int i = 0; i < SC_MAX; i++) nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.done[i]);
     }
     W.win = win;
-    NLOG("window: %ux%u, %u images, format %d", W.ext.width, W.ext.height, W.n, W.fmt);
+    pa_make(W.n, caps.minImageCount);
+    NLOG("window: %ux%u, %u images, format %d%s", W.ext.width, W.ext.height, W.n, W.fmt, pa_on() ? "; the present thread acquires them" : "");
     return 1;
 }
 // making and dropping the surface on a thread of its own: the present runs on a game thread whose stack is the game's, and releasing an Android surface calls into
@@ -152,7 +174,17 @@ static void *present_main(void *a) {
     (void)a;
     pthread_mutex_lock(&PT.mu);
     for (;;) {
-        while (PT.head == PT.tail) pthread_cond_wait(&PT.cv, &PT.mu);
+        while (PT.head == PT.tail) {
+            int k = -1;
+            if (pa_on() && PA.made && !PA.pause && !PT.lost && W.sc && PA.tail - PA.head < PA.cap) for (int i = 0; i < PA_SEM; i++) if (!PA.used[i]) { k = i; break; }
+            if (k < 0) { pthread_cond_wait(&PT.cv, &PT.mu); continue; }
+            PA.used[k] = 1; PA.acquiring = 1; VkSwapchainKHR sc = W.sc; pthread_mutex_unlock(&PT.mu);
+            uint32_t idx = 0; pthread_mutex_lock(&g_scmu); VkResult r = nrv.vkAcquireNextImageKHR(N.dev, sc, 2000000ull, PA.sem[k], VK_NULL_HANDLE, &idx); pthread_mutex_unlock(&g_scmu);
+            pthread_mutex_lock(&PT.mu); PA.acquiring = 0;
+            if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) { PA.ridx[PA.tail % PA_MAX] = idx; PA.rsem[PA.tail % PA_MAX] = k; PA.tail++; }
+            else { PA.used[k] = 0; if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) PT.lost = 1; }
+            pthread_cond_broadcast(&PT.cv);
+        }
         pjob j = PT.q[PT.head % 8]; PT.busy = 1; pthread_mutex_unlock(&PT.mu);
         if (j.gate) { struct timespec ts = { (time_t)(j.gate / 1000000000ull), (long)(j.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }
         VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &j.pt };
@@ -165,6 +197,21 @@ static void *present_main(void *a) {
     }
     return NULL;
 }
+static int pa_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PREACQUIRE"); v = e && !strcmp(e, "1"); } return v && PT.on; }
+// the render thread: an image the present thread acquired (waiting up to timeout_ns), its semaphore kept with slot s until the slot's fence passed
+static VkResult pa_take(uint32_t s, uint64_t timeout_ns, uint32_t *idx, VkSemaphore *sem) {
+    pthread_mutex_lock(&PT.mu);
+    if (PA.head == PA.tail && timeout_ns) { PA.waits++; struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + timeout_ns;
+        ts.tv_sec = (time_t)(t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
+        while (PA.head == PA.tail && !PT.lost) { pthread_cond_broadcast(&PT.cv); if (pthread_cond_timedwait(&PT.cv, &PT.mu, &ts) == ETIMEDOUT) break; } }
+    if (PA.head == PA.tail) { VkResult r = PT.lost ? VK_ERROR_OUT_OF_DATE_KHR : VK_TIMEOUT; pthread_mutex_unlock(&PT.mu); return r; }
+    *idx = PA.ridx[PA.head % PA_MAX]; int k = PA.rsem[PA.head % PA_MAX]; PA.head++; *sem = PA.sem[k]; PA.taken++;
+    if (PA.slot_n[s] < 4) PA.slot_sem[s][PA.slot_n[s]++] = k; else PA.used[k] = 0;
+    pthread_cond_broadcast(&PT.cv); pthread_mutex_unlock(&PT.mu); return VK_SUCCESS;
+}
+static void pa_release(uint32_t s) {   // (slot s's fence passed: its submission waited on these semaphores, they can be acquired with again)
+    pthread_mutex_lock(&PT.mu); for (int i = 0; i < PA.slot_n[s]; i++) PA.used[PA.slot_sem[s][i]] = 0; PA.slot_n[s] = 0; pthread_cond_broadcast(&PT.cv); pthread_mutex_unlock(&PT.mu);
+}
 static int present_thread_on(void) {
     if (!PT.started) { PT.started = 1; const char *e = getenv("DM_NR_PRESENT_THREAD"); int want = !(e && !strcmp(e, "0"));
         pthread_t t; PT.on = want && !pthread_create(&t, NULL, present_main, NULL); if (PT.on) pthread_detach(t);
@@ -173,7 +220,7 @@ static int present_thread_on(void) {
 }
 static void present_drain(void) {   // (the queue empty and no present running: the swapchain is the caller's)
     if (!PT.on) return;
-    pthread_mutex_lock(&PT.mu); while (PT.head != PT.tail || PT.busy) pthread_cond_wait(&PT.cv, &PT.mu); pthread_mutex_unlock(&PT.mu);
+    pthread_mutex_lock(&PT.mu); PA.pause = 1; while (PT.head != PT.tail || PT.busy || PA.acquiring) pthread_cond_wait(&PT.cv, &PT.mu); pthread_mutex_unlock(&PT.mu);
 }
 static int present_lost_take(void) { pthread_mutex_lock(&PT.mu); int l = PT.lost; PT.lost = 0; pthread_mutex_unlock(&PT.mu); return l; }
 static void present_push(const pjob *j) {   // (at most 8 waiting: with the lead about two frames' worth, frame generation's pictures included)
@@ -237,14 +284,16 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     if (!W.sc && !swap_job(1, win, srgb)) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     uint32_t s = W.slot; W.slot = (W.slot + 1) % NSLOT;
     nrv.vkWaitForFences(N.dev, 1, &W.fence[s], VK_TRUE, UINT64_MAX);
-    uint32_t idx; VkResult r = acquire(W.acq[s], 1000000000ull, &idx);
+    VkSemaphore asem = W.acq[s], xsem[3] = { W.acqx[s][0], W.acqx[s][1], W.acqx[s][2] }; int pa = pa_on();
+    if (pa) { pa_release(s); pthread_mutex_lock(&PT.mu); PA.pause = 0; pthread_cond_broadcast(&PT.cv); pthread_mutex_unlock(&PT.mu); }
+    uint32_t idx; VkResult r = pa ? pa_take(s, 1000000000ull, &idx, &asem) : acquire(W.acq[s], 1000000000ull, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { sc_drop(); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     int32_t cx = 0, cy = 0, cw = (int32_t)x->w, ch = (int32_t)x->h; if (crop && crop[2] > 0 && crop[3] > 0) { cx = crop[0]; cy = crop[1]; cw = crop[2]; ch = crop[3]; }
     // frame generation (nr_fg.c): pictures between the frame before and this one, each shown before it on an image of its own (none free within 4 ms: fewer)
     uint32_t imgs[4] = { idx }; int npic = 0, fg = nr_fg_on() && g_refresh && nr_fg_ready(x->fmt, (uint32_t)cw, (uint32_t)ch);
     if (fg && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv);
-        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = acquire(W.acqx[s][k], 4000000ull, &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; } }
+        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = pa ? pa_take(s, 0, &imgs[1 + k], &xsem[k]) : acquire(W.acqx[s][k], 4000000ull, &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; } }
     nrv.vkResetFences(N.dev, 1, &W.fence[s]);
     VkCommandBuffer cb = W.cb[s];
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(cb, &bi);
@@ -269,9 +318,9 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
     nrv.vkEndCommandBuffer(cb);
-    VkPipelineStageFlags ws[4]; VkSemaphore wsem[4] = { W.acq[s] }, ssem[4];
+    VkPipelineStageFlags ws[4]; VkSemaphore wsem[4] = { asem }, ssem[4];
     for (int k = 0; k < 4; k++) ws[k] = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    for (int k = 0; k < npic; k++) wsem[1 + k] = W.acqx[s][k];
+    for (int k = 0; k < npic; k++) wsem[1 + k] = xsem[k];
     for (int j = 0; j < nshow; j++) ssem[j] = W.done[order[j]];
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = (uint32_t)(1 + npic), .pWaitSemaphores = wsem, .pWaitDstStageMask = ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
                         .signalSemaphoreCount = (uint32_t)nshow, .pSignalSemaphores = ssem };
