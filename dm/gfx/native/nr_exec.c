@@ -611,7 +611,7 @@ static int sgsr_prepare(nr_prog *pr) {
     for (int i = 0; i < fs->nres; i++) { const spv_res *r = &fs->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG) continue;
         int tid = res_tid(1, r, &fs->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
         if (!x || !x->scaled || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        if (!x->sgsr_ok) { if (P.open) pass_end(); outside(); nr_img *tw = nr_sgsr_up(CB(), x); if (!tw) continue; x->twin_img = tw; x->sgsr_ok = 1; }
+        if (!x->sgsr_ok) { if (P.open) pass_end(); outside(); nr_img *tw = nr_sgsr_up(CB(), x); dyn_forget(); if (!tw) continue; x->twin_img = tw; x->sgsr_ok = 1; }   // (dyn_forget: its pipeline, set and viewport replaced the game's, as copy_draw)
         any = 1; }
     return any;
 }
