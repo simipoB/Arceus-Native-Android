@@ -181,7 +181,8 @@ void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with ev
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
-static struct { int open, rp; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9]; } P;   // (rp: begun as a render pass, nr_rp.c)
+static struct { int open, rp; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
+                float scx, scy; int scaled; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, t); nr_img_gpu_write(x);
@@ -211,8 +212,14 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     }
     VkImageView dv = VK_NULL_HANDLE;
     if (rt && rt->depth) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
+        int cs = -1; for (int k = 0; k < 8; k++) if (P.ax[k]) { cs = P.ax[k]->scaled; break; }
+        if (dv && cs == 0 && x && x->scaled && nr_res_on()) { dv = VK_NULL_HANDLE; static uint64_t n; if (!n++) NLOG("[gr] resolution scale: a pass with full-size colour targets over the scaled depth target: drawn without that depth (the HUD stays sharp)"); }
         if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.ax[8] = x; P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
+    P.scx = P.scy = 1; P.scaled = 0;
+    for (int k = 0, seen = 0; k < 9; k++) { nr_img *x = P.ax[k]; if (!x) continue;
+        if (!seen) { P.scx = nr_img_sx(x); P.scy = nr_img_sy(x); P.scaled = x->scaled; seen = 1; }
+        else if (x->scaled != P.scaled) NRED_ONCE(214, "[gr] resolution scale: a pass draws into scaled and unscaled targets together (slot %d)", k); }
     if (P.w == 0xffffffffu) { P.w = P.h = 1; NRED_ONCE(201, "DM_GR=2: a pass with no attachments: drawn 1x1"); }
     if (P.layers == 0xffffffffu || !P.layers) P.layers = 1;
     da = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
@@ -254,6 +261,7 @@ void gr_vk_execute(gr_vk_cb *c) { if (c && P.open) p_vkCmdExecuteCommands(PRI(),
 void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; gr_vk_dead_n++; }
 
 // ---------- Descriptors (nr_exec.c's stage_writes, on gr's bindings and the secondary's own sets and memory) ----------
+static VkBuffer g_gsup_b; static VkDeviceSize g_gsup_o;   // (resolution scale: the draw's own support buffer, gr_sup below; 0: the shared one)
 static uint32_t ubo_word(gr_vk_cb *c, const gr_bindings *B, int st, int reg, int off) {
     if (st < 0 || st >= 6 || reg < 0 || reg >= 16) return 0;
     const gr_buf *u = &B->ubo[st][reg]; uint32_t h = 0;
@@ -285,7 +293,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
         switch (r->kind) {
         case SPV_RES_UBO: case SPV_RES_SSBO: {
             VkBuffer b = N.zero_buf; VkDeviceSize o = 0, n = 65536;
-            if (h->what == NW_SUPPORT) b = N.support_buf;
+            if (h->what == NW_SUPPORT) { b = N.support_buf; if (g_gsup_b) { b = g_gsup_b; o = g_gsup_o; n = 192 + 73 * 16; } }   // (resolution scale: gr_sup)
             else if (h->what == NW_C1) { b = s->c1buf; o = s->c1off; n = s->c1len; }
             else if (h->what == NW_DRV0 || h->what == NW_DRV2) {
                 uint8_t *d = cb_arena(c, 0xA00, 256, &b, &o); n = 0xA00; if (!d) { b = N.zero_buf; o = 0; break; }
@@ -351,6 +359,33 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
     if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
 }
 
+// ---------- Resolution scale: each draw's / dispatch's support buffer with its render scales (nr_exec.c sup_prepare on gr's bindings: RenderScale[0] the pass's,
+// then the fragment (or compute) stage's textures and images at 1 + their place, the vertex stage's after the fragment stage's count, frag_scale_count at byte 176).
+// In the secondary's own memory (cb_arena), since a secondary can outlive the frame; with any scale but 1 the secondary is marked volatile (DM_NR_RES_SCALE=auto
+// remakes images). g_gsup_b 0: the shared support buffer, all 1 ----------
+static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *r, const nr_how *h) {   // (the texture id a binding reads: stage_writes's own rule)
+    if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) return 0;
+    if (h->what == NW_TEX) return h->reg < 128 ? (int)(B->tex[st][h->reg] & 0xfffff) : 0;
+    if (h->what == NW_TEXU) return (int)(ubo_word(c, B, st, h->reg, h->off) & 0xfffff);
+    if (h->what == NW_IMG) return h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0;
+    return 0;
+}
+static void gr_sup(gr_vk_cb *c, const gr_bindings *B, nr_prog *pr, int compute) {
+    g_gsup_b = VK_NULL_HANDLE; if (!c || !nr_res_on()) return;
+    float rs[73]; for (int i = 0; i < 73; i++) rs[i] = 1.0f; int any = 0;
+    if (!compute && P.scaled) { rs[0] = P.scx; any = 1; }
+    int nfrag = !compute && pr->sh[1] ? pr->sh[1]->nsidx : 0;
+    for (int st = compute ? 5 : 0; st < (compute ? 6 : 2); st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue; int base = st == 0 ? nfrag : 0;
+        for (int i = 0; i < sh->nres; i++) { int k = sh->sidx[i]; if (k < 0 || 1 + base + k >= 73) continue;
+            int tid = res_tid_gr(c, B, st, &sh->res[i], &sh->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
+            if (x && x->scaled && !(g_nr_sgsr_bind && x->sgsr_ok && x->twin_img && sh->res[i].kind != SPV_RES_IMG)) { rs[1 + base + k] = nr_img_sx(x); any = 1; } } }
+    if (!any) return;
+    uint8_t *m = cb_arena(c, 192 + 73 * 16, 256, &g_gsup_b, &g_gsup_o); if (!m) { g_gsup_b = VK_NULL_HANDLE; return; }
+    memset(m, 0, 192 + 73 * 16); int32_t fc = nfrag; memcpy(m + 176, &fc, 4);
+    for (int i = 0; i < 73; i++) memcpy(m + 192 + 16 * i, &rs[i], 4);
+    c->volatile_ = 1;
+}
+
 // ---------- Draws (nr_exec.c's draw, into the secondary) ----------
 static VkPrimitiveTopology topo_of(int prim) {
     switch (prim) { case NVN_DRAW_PRIMITIVE_POINTS: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST; case NVN_DRAW_PRIMITIVE_LINES: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
@@ -376,6 +411,7 @@ static VkStencilOp sop_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkStencilOp)
 static VkRect2D scissor_rect(const gr_draw_state *S) {
     VkRect2D sc = { { 0, 0 }, { P.w, P.h } };
     if (S->nsc > 0) { long x0 = S->sc[0][0] < 0 ? 0 : S->sc[0][0], y0 = S->sc[0][1] < 0 ? 0 : S->sc[0][1], x1 = (long)S->sc[0][0] + S->sc[0][2], y1 = (long)S->sc[0][1] + S->sc[0][3];
+        if (P.scaled) { x0 = (long)(x0 * P.scx); y0 = (long)(y0 * P.scy); x1 = (long)(x1 * P.scx + 0.999f); y1 = (long)(y1 * P.scy + 0.999f); }   // (resolution scale: whole pixels that cover the game's rectangle)
         if (x1 > (long)P.w) x1 = P.w; if (y1 > (long)P.h) y1 = P.h;
         if (x1 <= x0 || y1 <= y0) return (VkRect2D){ { 0, 0 }, { 0, 0 } };
         sc = (VkRect2D){ { (int32_t)x0, (int32_t)y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } }; }
@@ -435,8 +471,9 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = cb_set(c, pr->dsl);
     if (!set) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); return 0; }
-    for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
-    float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; }
+    gr_sup(c, B, pr, 0);
+    for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); g_gsup_b = VK_NULL_HANDLE; nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+    float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; } }
     float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
     if (!N.origin_ll) { v.y = vy + vh; v.height = -vh; }   // NVN's upper-left origin: NDC +1 on the first row (nr_exec.c)
@@ -515,7 +552,7 @@ void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispat
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     VkDescriptorSet set = nr_desc_alloc(pr->dsl); if (!set) return;   // (the primary's own sets: per submission, as the native renderer's)
     gr_vk_cb *tmp = calloc(1, sizeof *tmp); if (!tmp) return;
-    stage_writes(tmp, B, pr->sh[5], 5, set);
+    gr_sup(tmp, B, pr, 1); stage_writes(tmp, B, pr->sh[5], 5, set); g_gsup_b = VK_NULL_HANDLE;
     gr_vk_secondary_free(tmp);   // (its scratch memory goes once this submission is done)
     nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pl, 0, 1, &set, 0, NULL);
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
