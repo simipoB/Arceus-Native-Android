@@ -1075,3 +1075,11 @@ void nr_exec(const uint8_t *handle) {
 }
 void nr_exec_rest(const uint64_t *handles, int n) { (void)handles; (void)n; }
 void nr_sub_index(const uint64_t *h, int n) { (void)h; (void)n; }
+// The game renderer's copies and texture clears (dm/gfx/gr/gr_vk.c), through the same code as the records': the resolution scale's twins and scaled regions,
+//   the BC conversions and the image state (read / overwritten / SGSR) all stay in one place. Strides as the game set them (0: tightly packed)
+void nr_exec_copy_b2t(const p_copy_b2t *c, int64_t row, int64_t img, int to_buffer) {
+    int64_t r0 = S.copy_stride, i0 = S.copy_img_stride; S.copy_stride = row; S.copy_img_stride = img;
+    copy_b2t(c, to_buffer); S.copy_stride = r0; S.copy_img_stride = i0;
+}
+void nr_exec_copy_t2t(const p_copy_t2t *c) { copy_t2t(c); }
+void nr_exec_clear_tex(const p_clear_tex *c) { clear_tex(c); }

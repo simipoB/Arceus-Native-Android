@@ -128,6 +128,9 @@ uint64_t nr_cur_frame(void); void nr_frame_gpu_pending(uint64_t f, int d);
 void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df);   // DM_NR_PASSGPU: around each pass (nr_exec.c)
 void nr_pass_ts_end(VkCommandBuffer cb, uint32_t draws);
 void nr_exec_frame_end(void);       // nr_present: the frame's passes are numbered from 0 again   // what is recorded so far goes to the GPU now (no fence): the GPU starts while the rest of the submission is translated
+void nr_exec_copy_b2t(const p_copy_b2t *c, int64_t row, int64_t img, int to_buffer);   // the game renderer's copies and texture clears through nr_exec.c's own (gr_vk.c)
+void nr_exec_copy_t2t(const p_copy_t2t *c);
+void nr_exec_clear_tex(const p_clear_tex *c);
 uint64_t nr_sub_commit(void);
 int nr_wait(uint64_t fence, uint64_t timeout_ns);
 void nr_finish(void);

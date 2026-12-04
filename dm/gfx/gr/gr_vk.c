@@ -597,65 +597,17 @@ void gr_vk_update_buffer(uint64_t dst, uint64_t n, const void *data) {
     else { VkBuffer sb; VkDeviceSize so; uint8_t *m = nr_arena(n, 16, &sb, &so); if (!m) return; memcpy(m, data, n); VkBufferCopy c = { so, dO, n }; nrv.vkCmdCopyBuffer(cb, sb, db, 1, &c); }
     nr_barrier_all(cb);
 }
+// Copies and texture clears: nr_exec.c's own (nr_exec_copy_*), so the resolution scale's twins and scaled regions, the BC conversions and the image state
+//   (read / overwritten, SGSR's) are the records' exactly. Before, gr had copies of them that knew none of that
 void gr_vk_copy_b2t(const p_copy_b2t *c, const p_copy_stride *row_s, const p_copy_stride *img_s, int to_buffer) {
     if (!PRI()) return;
-    nr_img *x = nr_img_for(c->tex); if (!x || !x->img) return;
-    int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh); if (!bpb) return;
-    uint32_t level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
-    size_t row = row_s && row_s->stride ? (size_t)row_s->stride : (size_t)((c->r.width + bw - 1) / bw) * bpb, rows = (size_t)(c->r.height + bh - 1) / bh,
-           img = img_s && img_s->stride ? (size_t)img_s->stride : row * rows;
-    int nz = c->r.depth ? c->r.depth : 1;
-    VkBuffer b; VkDeviceSize o; if (!nr_pool_buf(c->src, &b, &o, NULL)) return;
-    if (row % bpb || img % row) { NRED_ONCE(204, "DM_GR=2: a texture copy pitch not a whole number of blocks"); return; }
-    if (!to_buffer) { nr_img_ready(x, c->tex); nr_img_gpu_write(x); }
-    VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
-    VkImageAspectFlags asp = x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
-    VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = (uint32_t)(row / bpb * bw), .bufferImageHeight = (uint32_t)(img / row * bh),
-        .imageSubresource = { asp, level, x->is3d ? 0 : layer0 + (uint32_t)c->r.zoffset, x->is3d ? 1 : (uint32_t)nz },
-        .imageOffset = { c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, .imageExtent = { (uint32_t)c->r.width, (uint32_t)c->r.height, x->is3d ? (uint32_t)nz : 1 } };
-    if (to_buffer) nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &rg); else nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-    nr_barrier_all(cb);
+    nr_exec_copy_b2t(c, row_s ? row_s->stride : 0, img_s ? img_s->stride : 0, to_buffer);
 }
-void gr_vk_copy_t2t(const p_copy_t2t *c) {
-    if (!PRI()) return;
-    nr_img *s = nr_img_for(c->src), *d = nr_img_for(c->dst); if (!s || !d || !s->img || !d->img) return;
-    nr_img_ready(s, c->src); nr_img_ready(d, c->dst); nr_img_gpu_write(d);
-    uint32_t sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, sy = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0;
-    uint32_t dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0, dy = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
-    VkImageAspectFlags sa = s->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : s->aspect, da = d->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : d->aspect;
-    int snz = c->sr.depth ? c->sr.depth : 1, dnz = c->dr.depth ? c->dr.depth : 1;
-    VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
-    VkImageSubresourceLayers ss = { sa, sl, s->is3d ? 0 : sy + (uint32_t)c->sr.zoffset, s->is3d ? 1 : (uint32_t)snz }, ds = { da, dl, d->is3d ? 0 : dy + (uint32_t)c->dr.zoffset, d->is3d ? 1 : (uint32_t)dnz };
-    if (c->flags & DM_COPY_RESOLVE) {
-        VkImageResolve r = { ss, { c->sr.xoffset, c->sr.yoffset, 0 }, ds, { c->dr.xoffset, c->dr.yoffset, 0 }, { (uint32_t)c->sr.width, (uint32_t)c->sr.height, 1 } };
-        if (s->samples > 1 && d->samples == 1) nrv.vkCmdResolveImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    } else if (c->sr.width == c->dr.width && c->sr.height == c->dr.height && snz == dnz && s->samples == d->samples && sa == da &&
-               (s->fmt == d->fmt || (sa == VK_IMAGE_ASPECT_COLOR_BIT && nvn_fmt_bpb(c->src->d.format, NULL, NULL) == nvn_fmt_bpb(c->dst->d.format, NULL, NULL))) && !(c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))) {
-        VkImageCopy r = { ss, { c->sr.xoffset, c->sr.yoffset, s->is3d ? c->sr.zoffset : 0 }, ds, { c->dr.xoffset, c->dr.yoffset, d->is3d ? c->dr.zoffset : 0 }, { (uint32_t)c->sr.width, (uint32_t)c->sr.height, s->is3d ? (uint32_t)snz : 1 } };
-        nrv.vkCmdCopyImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    } else {
-        int32_t x0 = c->dr.xoffset, x1 = c->dr.xoffset + c->dr.width, y0 = c->dr.yoffset, y1 = c->dr.yoffset + c->dr.height;
-        if (c->flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { int32_t t = x0; x0 = x1; x1 = t; } if (c->flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { int32_t t = y0; y0 = y1; y1 = t; }
-        VkImageBlit r = { ss, { { c->sr.xoffset, c->sr.yoffset, 0 }, { c->sr.xoffset + c->sr.width, c->sr.yoffset + c->sr.height, 1 } }, ds, { { x0, y0, 0 }, { x1, y1, 1 } } };
-        int linear = (c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && sa == VK_IMAGE_ASPECT_COLOR_BIT && !nr_fmt_is_int(s->fmt);
-        if (s->samples == 1 && d->samples == 1 && sa == da && (sa == VK_IMAGE_ASPECT_COLOR_BIT || s->fmt == d->fmt))
-            nrv.vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-    }
-    nr_barrier_all(cb);
-}
+void gr_vk_copy_t2t(const p_copy_t2t *c) { if (PRI()) nr_exec_copy_t2t(c); }
 void gr_vk_clear_tex(const p_clear_tex *c) {
-    if (!PRI()) return;
-    nr_img *x = nr_img_for(c->tex);
     static int lp2 = -1; if (lp2 < 0) lp2 = getenv("DM_NR_LOGPASS") != NULL;
-    if (lp2) NLOG("clear texture %p fmt %#x %ux%u (%s)", c->tex ? (const void *)c->tex->mem : NULL, c->tex ? c->tex->d.format : 0, c->tex ? c->tex->d.width : 0, c->tex ? c->tex->d.height : 0, x && x->img ? "image" : "no image");
-    if (!x || !x->img) return;
-    nr_img_gpu_write(x);
-    uint32_t lvl = c->has_view && c->view.set_levels ? c->view.base_level : 0, lay = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
-    VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
-    VkImageSubresourceRange r = { x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect, lvl, 1, x->is3d ? 0 : lay + (uint32_t)c->r.zoffset, x->is3d ? 1 : (uint32_t)(c->r.depth ? c->r.depth : 1) };
-    if (r.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue v; memcpy(&v, c->c.u, 16); nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r); }
-    else { VkClearDepthStencilValue v = { c->c.f[0], x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? c->c.u[1] : c->c.u[0] }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r); }
-    nr_barrier_all(cb);
+    if (lp2) NLOG("clear texture %p fmt %#x %ux%u", c->tex ? (const void *)c->tex->mem : NULL, c->tex ? c->tex->d.format : 0, c->tex ? c->tex->d.width : 0, c->tex ? c->tex->d.height : 0);
+    if (PRI()) nr_exec_clear_tex(c);
 }
 void gr_vk_barrier(uint32_t bits) { (void)bits; if (PRI()) nr_barrier_all(PRI()); }
 void gr_vk_timestamp(uint64_t addr) { nr_cpu_write_at_end((void *)(uintptr_t)addr, 2, 0); }   // (a counter report: 16 bytes, value 0 and the time, as nr_exec.c's)
