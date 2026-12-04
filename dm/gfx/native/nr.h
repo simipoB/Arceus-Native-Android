@@ -147,6 +147,7 @@ typedef struct nr_img {
     uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
     VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
     int gpu, uploaded; uint32_t nup;   // (nup: times uploaded, for the long-frame log: nr_upload_stats)
+    int pre; uint64_t pre_bytes;   // (pre 1: the upload-ahead worker is making or uploading it, not usable until it is done; pre_bytes: uploaded ahead, not drawn yet: nr_tex.c)
     uint64_t stamp, seen; const void *span;   // (CPU-filled: the dirty-page generation of the uploaded content, the last check, its tracked range: nr_img_ready)
     VkImageUsageFlags usage; VkImageCreateFlags cflags; uint8_t fixed; VkFormat twin;   // (cflags: as made, for imageless framebuffers, nr_rp.c)
       // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
@@ -156,6 +157,7 @@ typedef struct nr_img {
 } nr_img;
 void nr_img_read(nr_img *x);        // nr_exec.c: x's content is used (sampled, copied, loaded, shown): the pass that drew it must keep its store
 void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, storage): as a read (it may be partial), and no pass is its writer now
+void nr_tex_pre_test_flush(void);   // (DM_NR_PREUPLOAD_TEST: nr_tex.c)
 nr_img *nr_img_for(const tex_t *t);            // the image of a texture object (made on first use; NULL: the format or shape has no Vulkan image)
 void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image
 void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: content from the game's memory where it comes from there

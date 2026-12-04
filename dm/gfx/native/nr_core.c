@@ -481,6 +481,7 @@ static void reset_take(nr_sub *s) {   // at the slot's next use: wait for the he
 }
 void nr_sub_begin(void) {
     nr_init(); if (!N.dev) return;
+    nr_tex_pre_test_flush();   // (DM_NR_PREUPLOAD_TEST only: nr_tex.c)
 #ifndef __ANDROID__
     { static int hooked; if (!hooked++ && dm_fault_hook_register) dm_fault_hook_register(segv_hook); }
 #endif

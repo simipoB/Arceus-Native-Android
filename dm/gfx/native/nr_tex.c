@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdio.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -60,7 +64,7 @@ static int fmt_class_same(VkFormat a, VkFormat b) {   // depth / stencil formats
     if (nr_fmt_depth(a) || nr_fmt_depth(b) || nr_fmt_stencil(a) || nr_fmt_stencil(b)) return 0;
     return 1;   // (same bytes per block: same_shape checked it; MUTABLE_FORMAT views reinterpret)
 }
-static nr_img *img_make(const tex_t *t) {
+static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) {   // (wcb: the upload-ahead worker's command buffer for its first layout and clear; NULL: the current submission's)
     const nvn_texdesc *d = &t->d; nr_img *x = calloc(1, sizeof *x);
     x->mem = t->mem; x->d = *d; x->fmt = nr_vkfmt(d->format, NULL); x->aspect = fmt_aspect(x->fmt);
     x->samples = d->samples > 1 ? (uint32_t)d->samples : 1; x->levels = d->levels ? d->levels : 1; x->is3d = d->target == NVN_TEXTURE_TARGET_3D;
@@ -126,7 +130,7 @@ static nr_img *img_make(const tex_t *t) {
     if (nrv.vkAllocateMemory(N.dev, &ai, NULL, &x->dmem)) { NLOG("[RED] image memory (%llu bytes) not allocated", (unsigned long long)mr.size); nrv.vkDestroyImage(N.dev, x->img, NULL); free(x); return NULL; }
     nrv.vkBindImageMemory(N.dev, x->img, x->dmem, 0);
     // into GENERAL (its layout for good), cleared to 0: storage never written reads 0 here, not garbage
-    VkCommandBuffer cb = g_nr_sub ? nr_pre_cb() : nr_once_begin();
+    VkCommandBuffer cb = wcb ? wcb : g_nr_sub ? nr_pre_cb() : nr_once_begin();
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img, .subresourceRange = { x->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
@@ -135,16 +139,19 @@ static nr_img *img_make(const tex_t *t) {
     if (bw > 1 || bh > 1) ;   // (block-compressed: Vulkan clears no such image; its content comes from memory)
     else if (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue c = {{0}}; nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
     else { VkClearDepthStencilValue c = { 0, 0 }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
-    if (!g_nr_sub) nr_once_end(cb); else nr_barrier_all(cb);
+    if (wcb || g_nr_sub) nr_barrier_all(cb); else nr_once_end(cb);
     return x;
 }
+static pthread_cond_t g_pre_cv = PTHREAD_COND_INITIALIZER;   // (with g_tmu: an image the upload-ahead worker had in hand is done)
+static void pre_wait_locked(nr_img *x) { while (x && x->pre) pthread_cond_wait(&g_pre_cv, &g_tmu); }
 nr_img *nr_img_for(const tex_t *t) {
     if (!t || !t->mem || !N.dev) return NULL;
     pthread_mutex_lock(&g_tmu);
     uint32_t h = img_hash(t->mem); nr_img *x;
     VkFormat f = nr_vkfmt(t->d.format, NULL);
     for (x = g_imgs[h]; x; x = x->next) if (x->mem == t->mem && same_shape(&x->d, &t->d) && fmt_class_same(x->fmt, f)) break;
-    if (!x && (x = img_make(t))) { x->next = g_imgs[h]; g_imgs[h] = x; }
+    if (!x && (x = img_make(t, VK_NULL_HANDLE))) { x->next = g_imgs[h]; g_imgs[h] = x; }
+    pre_wait_locked(x);   // (the upload-ahead worker has it in hand: its batch is on the queue before anything recorded from here)
     pthread_mutex_unlock(&g_tmu);
     return x;
 }
@@ -188,7 +195,9 @@ void nr_pkg_stats(uint64_t *u, uint64_t *r) { if (u) *u = __atomic_load_n(&g_up_
 uint64_t nr_upload_bytes(void) { return __atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED); }
 uint64_t nr_upload_ns_take(void) { return __atomic_exchange_n(&g_up_ns, 0, __ATOMIC_RELAXED); }
 uint64_t nr_upload_gpu_ns_take(void) { return 0; }
-static void img_upload(nr_img *x, const tex_t *t, int linear);
+typedef void *(*stage_fn)(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *o, void *u);
+static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb, stage_fn stage, void *su);
+static void pre_used(nr_img *x);
 // A CPU-filled texture (packaged layout, linear, or written by the CPU) is uploaded from guest memory, its pages write-protected first; at each later use, pages the
 // game wrote since (a fault gave them a newer generation) make it uploaded again, as the older engine does (nvn_vk.c tex_res). Before, nr uploaded once: Scarlet's
 // font atlas, filled glyph by glyph as text appears, showed only the letters it held at its first use ("e you ea y" for "Are you ready", S25+ 12-02).
@@ -199,26 +208,28 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
         uint64_t now = nvn_dirty_now();
         if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) x->uploaded = 0; }
     }
+    if (x && x->pre_bytes) pre_used(x);   // (uploaded ahead: drawn now, off the worker's budget)
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     if (!(t->has_layout || linear || cpu_written(t->serial))) return;   // (render targets and the like: their content is the GPU's)
     if (!g_nr_sub) return;
-    x->uploaded = 1;
+    pthread_mutex_lock(&g_tmu); pre_wait_locked(x); int mine = !x->uploaded; x->uploaded = 1; pthread_mutex_unlock(&g_tmu);   // (claimed against the upload-ahead worker)
+    if (!mine) return;
     if (reup_on() && t->L.size) { nvn_dirty_protect(t->mem, t->L.size); x->stamp = x->seen = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem, t->L.size); }   // (before the read: a write during it is caught next time)
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    img_upload(x, t, linear);
+    img_upload(x, t, linear, nr_pre_cb(), NULL, NULL);
     clock_gettime(CLOCK_MONOTONIC, &b);
     __atomic_add_fetch(&g_up_ns, (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED);
     __atomic_add_fetch(x->nup++ ? &g_up_re : &g_up_n, 1, __ATOMIC_RELAXED);
 }
-static void img_upload(nr_img *x, const tex_t *t, int linear) {
+// staging for an upload: the current submission's arena (stage NULL), or the upload-ahead worker's own buffers
+static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb, stage_fn stage, void *su) {
     if (x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     int bw, bh; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb) return;
     // A GPU without BC textures (Mali, Xclipse, PowerVR: about 6 in 10 Android GPUs) has the image in another format (nvn_fmt_vk.c, set up by nr_core.c): the
     // blocks are laid out linearly first, then transcoded (ETC2 / EAC / ASTC: etc_encode.h) or decoded (RGBA / RG / R: bc_decode.h) into staging, as the older
     // engine does (nvn_vk.c bc_convert). Before this the BC blocks went into such an image as they were: wrong pictures and copies past the staging's end.
     int bck = nvn_fmt_vk_decode(t->d.format), etk = bck ? nvn_fmt_vk_transcode(t->d.format) : 0;
-    VkCommandBuffer cb = nr_pre_cb();
     for (uint32_t l = 0; l < x->levels; l++) {
         uint32_t w = x->w >> l, h = x->h >> l, z = x->depth >> l; if (!w) w = 1; if (!h) h = 1; if (!z) z = 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, lsize = pitch * by * z;
@@ -226,7 +237,8 @@ static void img_upload(nr_img *x, const tex_t *t, int linear) {
         // the staging's layout: as the texture's (rows of blocks), or what the conversion makes (rows of output blocks, or of texels)
         int oblk = bck && etk && bc_transcode_blocks(bck); size_t ob = !bck ? (size_t)bpb : etk ? (size_t)bc_transcode_bytes(bck) : (size_t)bc_texel_bytes(bck);
         uint32_t ocols = !bck || oblk ? bx : w, orows = !bck || oblk ? by : h; size_t opitch = (size_t)ocols * ob, osize = opitch * orows * z;
-        VkBuffer b; VkDeviceSize o; uint8_t *dst = nr_arena(osize * nlay, (VkDeviceSize)(ob < 4 ? 4 : ob) * 4, &b, &o); if (!dst) return;
+        VkBuffer b; VkDeviceSize o, al = (VkDeviceSize)(ob < 4 ? 4 : ob) * 4;
+        uint8_t *dst = stage ? stage(osize * nlay, al, &b, &o, su) : nr_arena(osize * nlay, al, &b, &o); if (!dst) return;
         uint8_t *blk = bck ? malloc(lsize) : NULL; if (bck && !blk) return;
         __atomic_add_fetch(&g_up_bytes, (uint64_t)(osize * nlay), __ATOMIC_RELAXED);
         for (uint32_t ly = 0; ly < nlay; ly++) {
@@ -243,6 +255,118 @@ static void img_upload(nr_img *x, const tex_t *t, int linear) {
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, nlay }, .imageExtent = { w, h, z } };
         nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     }
+}
+
+// ---------- Packaged textures uploaded ahead (DM_NR_PREUPLOAD=0: off), as the older engine does (nvn_vk.c mtl_tex_preupload) ----------
+// nr uploaded a packaged texture at its first draw, on the replay thread: deswizzled, and on GPUs without BC transcoded to ETC2 / ASTC or decoded, on the CPU, inside
+// that frame. The first frame of play after a load drew a whole area's at once (S25+ 12-03 nr37: Scarlet 426 textures 67 MB, Shield 508 / 55 MB, Arceus 171 / 49 MB:
+// frames of 100-170 ms with GPU sync waits up to 135 ms; on Mali and PowerVR the transcode makes it far longer). Now each one is handed, as the game initializes it
+// (hle_nvn.c nvnTextureInitialize, its data in place), to a worker below the game's priority that makes its image and uploads it through command buffers of its own,
+// a batch at a time (up to 64 textures or 24 MB), submitted and waited for; the image is "in flight" (x->pre) until then and a draw reaching it waits for the batch.
+// One already made or drawn is left alone; one the game changes later is caught by the dirty pages as before. Budget of uploaded-ahead-and-not-drawn bytes as the
+// older engine's: 512 MB on phones of 11 GB and up, 256 MB from 7 GB, 96 MB below (DM_NR_PREUPLOAD_MB)
+enum { PRE_N = 8192, PRE_BATCH = 64 };   // (8192: a load initializes thousands at once; the older engine's 2048 overflowed in golden3 route4)
+static tex_t g_preq[PRE_N]; static unsigned g_pre_head, g_pre_tail; static pthread_mutex_t g_pre_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pre_qcv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_pre_unused, g_pre_done, g_pre_skip, g_pre_gone, g_pre_full, g_pre_qfull, g_pre_bytes_all, g_pre_ns;   // (__atomic_* builtins)
+static tex_t g_test[4096]; static int g_ntest;
+static int g_pre_test;   // (DM_NR_PREUPLOAD_TEST=1, golden_play: texture memory there is the recording's, outside every pool)
+static int pre_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PREUPLOAD"); v = !(e && !strcmp(e, "0"));
+    NLOG("packaged textures: %s", v ? "uploaded ahead by a worker as the game makes them" : "uploaded at their first draw (DM_NR_PREUPLOAD=0)"); } return v; }
+static uint64_t pre_budget(void) {
+    static uint64_t b; if (b) return b;
+    const char *e = getenv("DM_NR_PREUPLOAD_MB"); long mb = e ? atol(e) : 0;
+    if (!e || mb <= 0) { long kb = 0; FILE *f = fopen("/proc/meminfo", "r"); char ln[128]; while (f && fgets(ln, sizeof ln, f)) if (sscanf(ln, "MemTotal: %ld kB", &kb) == 1) break; if (f) fclose(f);
+        double gb = kb / 1048576.0; mb = gb >= 11.0 ? 512 : gb >= 7.0 ? 256 : 96; }
+    b = (uint64_t)mb << 20; NLOG("packaged textures: up to %ld MB uploaded ahead and not drawn yet", mb); return b;
+}
+static void pre_used(nr_img *x) { uint64_t n = __atomic_exchange_n(&x->pre_bytes, 0, __ATOMIC_RELAXED); if (n) __atomic_sub_fetch(&g_pre_unused, n, __ATOMIC_RELAXED); }
+// the worker's staging: host-visible buffers of its own, kept for the next batch (a batch is waited for before the next begins)
+typedef struct { struct { VkBuffer b; VkDeviceMemory m; uint8_t *map; VkDeviceSize size, used; } c[16]; int n; } pre_stage;
+static void *pre_stage_get(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *o, void *u) {
+    pre_stage *s = u; if (align < 16) align = 16;
+    for (int i = 0; i < s->n; i++) { VkDeviceSize at = (s->c[i].used + align - 1) & ~(align - 1); if (at + n <= s->c[i].size) { s->c[i].used = at + n; *b = s->c[i].b; *o = at; return s->c[i].map + at; } }
+    if (s->n == 16) return NULL;
+    VkDeviceSize sz = n > (32u << 20) ? n : (32u << 20); void *m = NULL;
+    VkBuffer nb = nr_buf_make(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &s->c[s->n].m);
+    if (!nb || !m) return NULL;
+    s->c[s->n].b = nb; s->c[s->n].map = m; s->c[s->n].size = sz; s->c[s->n].used = n; *b = nb; *o = 0; return s->c[s->n++].map;
+}
+static void pre_stage_trim(pre_stage *s) {   // (after a batch: the first buffer kept, the rest given back; a load's burst does not hold hundreds of MB of staging)
+    for (int i = 1; i < s->n; i++) { nrv.vkDestroyBuffer(N.dev, s->c[i].b, NULL); nrv.vkFreeMemory(N.dev, s->c[i].m, NULL); }
+    if (s->n > 1) s->n = 1; if (s->n) s->c[0].used = 0;
+}
+static void *pre_main(void *a) {
+    (void)a;
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 4);   // (below the game's threads: it only saves them work)
+#endif
+    VkCommandPool pool; VkFence fence; static pre_stage st;
+    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (nrv.vkCreateCommandPool(N.dev, &pci, NULL, &pool) || nrv.vkCreateFence(N.dev, &fci, NULL, &fence)) { NRED_ONCE(160, "upload-ahead worker: no command pool"); return NULL; }
+    VkCommandBuffer cb; VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    nrv.vkAllocateCommandBuffers(N.dev, &cai, &cb);
+    static tex_t got[PRE_BATCH]; nr_img *xs[PRE_BATCH]; uint64_t xs_n[PRE_BATCH];
+    for (;;) {
+        int ng = 0; size_t bytes = 0;
+        pthread_mutex_lock(&g_pre_mu);
+        while (g_pre_tail == g_pre_head) pthread_cond_wait(&g_pre_qcv, &g_pre_mu);
+        while (g_pre_tail != g_pre_head && ng < PRE_BATCH && (ng == 0 || bytes + g_preq[g_pre_tail % PRE_N].L.size <= (24u << 20))) { got[ng] = g_preq[g_pre_tail++ % PRE_N]; bytes += got[ng].L.size; ng++; }
+        pthread_mutex_unlock(&g_pre_mu);
+        struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        nrv.vkResetCommandPool(N.dev, pool, 0); nrv.vkBeginCommandBuffer(cb, &bi); nr_barrier_all(cb);   // (after everything submitted before it: an image drawn earlier and re-initialized is not written under a draw)
+        int nx = 0;
+        for (int i = 0; i < ng; i++) {
+            tex_t *t = &got[i];
+            if (__atomic_load_n(&g_pre_unused, __ATOMIC_RELAXED) + t->L.size > pre_budget()) { __atomic_add_fetch(&g_pre_full, 1, __ATOMIC_RELAXED); continue; }   // (over the budget: its first draw uploads it)
+            if (!g_pre_test) { VkBuffer pb; VkDeviceSize po, pl; if (!nr_pool_buf((uint64_t)(uintptr_t)t->mem, &pb, &po, &pl) || pl < t->L.size) { __atomic_add_fetch(&g_pre_gone, 1, __ATOMIC_RELAXED); continue; } }   // (its pool gone since: nothing to read)
+            VkFormat f = nr_vkfmt(t->d.format, NULL); uint32_t h = img_hash(t->mem); nr_img *x;
+            pthread_mutex_lock(&g_tmu);
+            for (x = g_imgs[h]; x; x = x->next) if (x->mem == t->mem && same_shape(&x->d, &t->d) && fmt_class_same(x->fmt, f)) break;
+            int made = 0;
+            if (!x) { if ((x = img_make(t, cb))) { x->next = g_imgs[h]; g_imgs[h] = x; made = 1; } }   // (made here: its first layout and clear go in this batch)
+            int take = x && x->img && !x->bview && !x->gpu && !x->pre && (made || !x->uploaded);
+            if (take) x->pre = 1;
+            pthread_mutex_unlock(&g_tmu);
+            if (!take) { __atomic_add_fetch(&g_pre_skip, 1, __ATOMIC_RELAXED); continue; }   // (drawn already, or the GPU's: its first use took it)
+            if (reup_on() && t->L.size) { nvn_dirty_protect(t->mem, t->L.size); x->stamp = x->seen = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem, t->L.size); }   // (before the read, as nr_img_ready)
+            img_upload(x, t, 0, cb, pre_stage_get, &st);
+            xs_n[nx] = t->L.size; xs[nx++] = x;
+        }
+        nr_barrier_all(cb); nrv.vkEndCommandBuffer(cb);
+        if (nx) {
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+            nrv.vkResetFences(N.dev, 1, &fence);
+            pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, fence); pthread_mutex_unlock(&g_nr_qmu);
+            if (r) NRED_ONCE(161, "upload-ahead batch not submitted (%d)", r);
+            else nrv.vkWaitForFences(N.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
+        uint64_t up = 0; for (int i = 0; i < nx; i++) up += xs_n[i];
+        __atomic_add_fetch(&g_pre_unused, up, __ATOMIC_RELAXED);   // (counted before a draw can see pre_bytes and take it off: never below 0)
+        pthread_mutex_lock(&g_tmu);
+        for (int i = 0; i < nx; i++) { nr_img *x = xs[i]; x->uploaded = 1; x->nup++; x->pre = 0; x->pre_bytes = xs_n[i]; }
+        pthread_cond_broadcast(&g_pre_cv); pthread_mutex_unlock(&g_tmu);
+        __atomic_add_fetch(&g_pre_done, (uint64_t)nx, __ATOMIC_RELAXED); __atomic_add_fetch(&g_pre_bytes_all, up, __ATOMIC_RELAXED);
+        pre_stage_trim(&st);
+        clock_gettime(CLOCK_MONOTONIC, &t1); __atomic_add_fetch(&g_pre_ns, (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)), __ATOMIC_RELAXED);
+        static uint64_t last; uint64_t now = (uint64_t)t1.tv_sec * 1000000000ull + (uint64_t)t1.tv_nsec;
+        if (now - last >= 10000000000ull) { last = now;
+            NLOG("packaged textures uploaded ahead: %llu (%.1f MB, %.0f ms of the worker), %llu left to their first draw (drawn first or the GPU's), %llu outside every pool, %llu over the budget, %llu with the queue full; %.1f MB not drawn yet",
+                 (unsigned long long)__atomic_load_n(&g_pre_done, __ATOMIC_RELAXED), __atomic_load_n(&g_pre_bytes_all, __ATOMIC_RELAXED) / 1048576.0, __atomic_load_n(&g_pre_ns, __ATOMIC_RELAXED) / 1e6,
+                 (unsigned long long)__atomic_load_n(&g_pre_skip, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pre_gone, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pre_full, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pre_qfull, __ATOMIC_RELAXED), __atomic_load_n(&g_pre_unused, __ATOMIC_RELAXED) / 1048576.0); }
+    }
+    return NULL;
+}
+void nr_tex_preupload(const tex_t *t) {   // hle_nvn.c nvnTextureInitialize (through rsel_select.c): a texture whose content is in place
+    if (!t || !t->mem || !t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || !N.dev || !pre_on()) return;
+    if (t->d.samples > 1) return;
+    static int started;
+    pthread_mutex_lock(&g_pre_mu);
+    if (!started) { started = 1; pre_budget(); pthread_t th; if (pthread_create(&th, NULL, pre_main, NULL)) started = -1; else pthread_detach(th); }
+    if (started < 0 || g_pre_head - g_pre_tail >= PRE_N) { __atomic_add_fetch(&g_pre_qfull, 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_pre_mu); return; }   // (full: its first draw uploads it)
+    g_preq[g_pre_head++ % PRE_N] = *t; pthread_cond_signal(&g_pre_qcv);
+    pthread_mutex_unlock(&g_pre_mu);
 }
 
 // ---------- Views ----------
@@ -308,6 +432,17 @@ void nr_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id >= g_ntreg) { int n = id + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
     treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->x = NULL; e->gen++;
     pthread_mutex_unlock(&g_tmu);
+    // test (DM_NR_PREUPLOAD_TEST=1, golden_play: its recordings never initialize textures): each registered packaged texture handed to the upload-ahead worker when
+    //   the next submission begins (nr_tex_pre_test_flush: the recording's memory and fills before it are in place by then, as a game's data is at its texture's
+    //   initialize), which then races the drawing thread for it; the pictures must not change
+    static int test = -1; if (test < 0) { const char *s = getenv("DM_NR_PREUPLOAD_TEST"); test = s && !strcmp(s, "1"); }
+    if (test && t && t->has_layout) { g_pre_test = 1; pthread_mutex_lock(&g_pre_mu); if (g_ntest < 4096) g_test[g_ntest++] = *t; pthread_mutex_unlock(&g_pre_mu); }
+}
+void nr_tex_pre_test_flush(void) {
+    if (!g_pre_test) return;
+    pthread_mutex_lock(&g_pre_mu); int n = g_ntest; tex_t *c = n ? malloc((size_t)n * sizeof *c) : NULL; if (c) memcpy(c, g_test, (size_t)n * sizeof *c); g_ntest = 0; pthread_mutex_unlock(&g_pre_mu);
+    for (int i = 0; i < n && c; i++) nr_tex_preupload(&c[i]);
+    free(c);
 }
 // nr_treg and the registration's image together: one lock in the usual case instead of two and nr_img_for's search
 static int treg_img(int id, tex_t *t, view_t *v, int *has_v, nr_img **xo) {

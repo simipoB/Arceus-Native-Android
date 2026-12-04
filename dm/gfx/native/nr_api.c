@@ -418,7 +418,6 @@ void nr_prog_release(prog_t *p) { (void)p; }
 
 void nr_ub_present(double iv_ms) { (void)iv_ms; }
 void nr_xv_window_tex(uint64_t serial) { (void)serial; }
-void nr_tex_preupload(const tex_t *t) { (void)t; }
 
    // (the GPU time is only logged: DM_NR_GPUTIME, nr_core.c gpu_time; the game layer would steer the render scale by it)
 void nr_early_init(void) { nr_init(); }
