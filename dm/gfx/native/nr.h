@@ -270,6 +270,7 @@ void nr_set_tex_pool_n(int n);
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]);
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr_golden.c: the texture as a PNG (golden_play; DM_NR_SHOT on the phone)
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
+int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32_t cw, int32_t ch, int flip, VkImage dst, VkFormat fmt, VkExtent2D ext, const int32_t box[4], int set);   // nr_scale.c: the menu's upscaler (sharp / SGSR) from src's crop into box of a swapchain image in TRANSFER_DST layout (left so); 0: not drawn, blit
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
 extern pthread_mutex_t g_nr_qmu;   // the queue: submissions and presents from different threads
 VkResult nr_queue_present(const VkPresentInfoKHR *pi);   // nr_core.c: on N.qpres under its own lock (a present blocked in the window system never holds up submits)

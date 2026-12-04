@@ -3,6 +3,8 @@
 #include "nvn_tex.h"
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include "nvn_ovl.h"   // dm_picture_box (the menu's Picture setting)
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #include <vulkan/vulkan_android.h>
@@ -342,11 +344,15 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
         nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
         VkClearColorValue black = {{ 0, 0, 0, 1 }}; VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         nrv.vkCmdClearColorImage(cb, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
-        double sx = (double)W.ext.width / cw, sy = (double)W.ext.height / ch, sc = sx < sy ? sx : sy; int32_t dw = (int32_t)(cw * sc), dh = (int32_t)(ch * sc);
-        int32_t ox = ((int32_t)W.ext.width - dw) / 2, oy = ((int32_t)W.ext.height - dh) / 2;
+        // the picture's box as the menu's Picture setting says (nvn_ovl.h dm_picture_box: fit / 20:9 / fill, DM_ASPECT, live), the same box the touch menu maps
+        //   touches with (before this nr always fitted the picture's own aspect, whatever was chosen)
+        int32_t pb[4]; dm_picture_box((int32_t)W.ext.width, (int32_t)W.ext.height, cw, ch, pb);
+        int32_t dw = pb[2], dh = pb[3], ox = pb[0], oy = pb[1];
         VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { sx0, sy0, 0 }, { sx0 + cw, sy0 + ch, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
         if (N.origin_ll) { bl.dstOffsets[0].y = oy + dh; bl.dstOffsets[1].y = oy; }   // (row 0 of a lower-left texture is the bottom of the picture)
-        nrv.vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        { int32_t box[4] = { ox, oy, dw, dh };   // the upscaler the menu chose (nr_scale.c: sharp, SGSR); else, or when it cannot, the plain stretch
+          if (!nr_scale_draw(cb, (nr_img *)src, sx0, sy0, cw, ch, N.origin_ll, W.img[im], W.fmt, W.ext, box, (int)s * 4 + j))
+              nrv.vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR); }
         nr_ovl_draw(cb, W.img[im], W.fmt, W.ext);   // the touch controls over the picture (nr_ovl.c)
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
