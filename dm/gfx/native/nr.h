@@ -155,7 +155,25 @@ typedef struct nr_img {
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
     nr_view *views; int nviews;
     struct nr_img *next;
+    // Resolution scale (DM_NR_RES_SCALE, nr_res_scale): w / h are the image's own size; lw / lh the size the game gave it; scaled: they differ (a 3D render target
+    // drawn at fewer pixels). twin_img: the image at the game's size, made at the first copy to or from memory, through which such copies go (blitted)
+    uint32_t lw, lh; uint8_t scaled, elig; struct nr_img *twin_img;
+    uint8_t sgsr_ok;    // (DM_NR_SGSR: the twin holds an upscale of the current content; cleared whenever the image is written)
+    uint32_t att_gen;   // (nr_exec.c narrow barriers: drawn into as an attachment since full barrier number att_gen)   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
 } nr_img;
+float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
+int nr_res_on(void);
+void nr_res_host(float s);                    // the settings' 3D render scale (0.25 .. 1), applied at a frame's end (native renderer)
+// Upscaling at the scale's boundary (nr_sgsr.c, optional: weak here): a scaled image sampled by a pass drawing into full-size targets is read through its twin,
+// filled by nr_sgsr_up outside any pass (it returns the twin, or NULL: the scaled image is bound as before). g_nr_sgsr_bind: set by nr_exec.c around such a draw's bindings
+int nr_sgsr_on(void) __attribute__((weak));
+nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *scaled) __attribute__((weak));
+extern int g_nr_sgsr_bind;                          // a scale other than 1 is possible this run
+void nr_res_frame(void);                      // each frame's end (nr_exec_frame_end): the automatic scale, and objects freed once no frame in flight uses them
+static inline float nr_img_sx(const nr_img *x) { return x && x->scaled ? (float)x->w / (float)x->lw : 1.0f; }
+static inline float nr_img_sy(const nr_img *x) { return x && x->scaled ? (float)x->h / (float)x->lh : 1.0f; }
+nr_img *nr_img_twin(nr_img *x);               // x at the game's size (x itself when it is not scaled; NULL: not made)
+void nr_img_twin_sync(VkCommandBuffer cb, nr_img *x, uint32_t lvl, int to_twin);   // a level (all layers) blitted between x and its twin, barriers around
 void nr_img_read(nr_img *x);        // nr_exec.c: x's content is used (sampled, copied, loaded, shown): the pass that drew it must keep its store
 void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, storage): as a read (it may be partial), and no pass is its writer now
 void nr_tex_pre_test_flush(void);   // (DM_NR_PREUPLOAD_TEST: nr_tex.c)
@@ -211,10 +229,12 @@ typedef struct nr_shader {
     struct { uint32_t um, sm; int gl; VkShaderModule m; } vraw[8]; int nvraw;   // (8 / 16-bit integer formats under float inputs: read as integers and bitcast, spv_vin_raw; Arm GPUs)
     VkShaderModule glmod;                       // vertex shaders on a GPU without VK_EXT_depth_clip_control (Mali): the translator's GL-depth variant (<key>.gl.spv, z remapped from [-w, w]), used for GL-depth draws
     VkShaderModule ptsmod;                      // and as points (spv_tf_points_variant, nr_tfp.c), where vertex shaders cannot store
+    int8_t sidx[64]; uint8_t nsidx;             // each texture / image binding's place among the support buffer's render scales (the translator's descriptor order: textures by
+                                                // binding, then images; -1 none, 100 past the table) and how many there are (nr_exec.c sup_prepare: resolution scale)
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute, tf, push;   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    nr_shader *sh[6]; int compute, tf, push, stw;   // (stw: nr_exec.c prog_stw)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;
@@ -262,6 +282,7 @@ void nr_set_tex_pool_n(int n);
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]);
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr_golden.c: the texture as a PNG (golden_play; DM_NR_SHOT on the phone)
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
+int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32_t cw, int32_t ch, int flip, VkImage dst, VkFormat fmt, VkExtent2D ext, const int32_t box[4], int set);   // nr_scale.c: the menu's upscaler (sharp / SGSR) from src's crop into box of a swapchain image in TRANSFER_DST layout (left so); 0: not drawn, blit
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
 extern pthread_mutex_t g_nr_qmu;   // the queue: submissions and presents from different threads
 VkResult nr_queue_present(const VkPresentInfoKHR *pi);   // nr_core.c: on N.qpres under its own lock (a present blocked in the window system never holds up submits)

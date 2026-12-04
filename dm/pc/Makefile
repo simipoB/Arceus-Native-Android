@@ -54,7 +54,7 @@ $(OUT)/nobj/nr_stub.o: nr_stub.c $(GEN)
 $(OUT)/libnr.a: $(NROBJ) $(NRHELP) $(MOOBJ)
 	rm -f $@; ar rcs $@ $^
 $(OUT)/golden_play_native: $(OUT)/obj/golden_play.o $(OUT)/libnr.a
-	$(CC) -o $@ $^ $(LIBS)
+	$(CC) -o $@ -Wl,-u,nr_sgsr_up $^ $(LIBS)   # (-u: nr.h declares nr_sgsr_* weak, and a weak reference alone does not take nr_sgsr.o out of the archive)
 native: $(OUT)/golden_play_native
 # golden_play_gr: the same player through the game renderer's executor (dm/gfx/gr: gr_exec.c, gr_vk.c) on the native renderer (gr_shim.c in place of nr_shim.c)
 #   bash build.sh gr

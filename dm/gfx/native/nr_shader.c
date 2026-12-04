@@ -159,6 +159,17 @@ static nr_shader *shader_load(const uint8_t key[8]) {
         }
         else NRED_ONCE(41, "shader %s: binding kind %s not handled (%s)", hex, k, r->name);
     }
+    // the render-scale slots (Ryujinx ResourceManager.GetTextureDescriptors / GetImageDescriptors: textures, then images, each in binding order, arrays left out;
+    // TexturePass.InsertTexelFetchScale reads RenderScale[1 + that index]). 100: past the table, read as 1
+    { memset(s->sidx, -1, sizeof s->sidx); int n = 0;
+      for (int pass = 0; pass < 2; pass++) for (;;) { int best = -1;
+          for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i]; if (s->sidx[i] >= 0 || r->count > 1) continue;
+              int is_t = r->kind == SPV_RES_TEX || r->kind == SPV_RES_SIMG || r->kind == SPV_RES_TBUF, is_i = r->kind == SPV_RES_IMG || r->kind == SPV_RES_IBUF;
+              if (!(pass ? is_i : is_t)) continue;
+              if (best < 0 || r->binding < s->res[best].binding) best = i; }
+          if (best < 0) break;
+          s->sidx[best] = (int8_t)(n < 72 ? n : 100); n++; }
+      s->nsidx = (uint8_t)(n < 72 ? n : 72); }
     { uint8_t wb[256]; spv_written(code, ns / 4, wb); for (int i = 0; i < s->nres; i++) if (s->res[i].kind == SPV_RES_SSBO && s->res[i].binding < 256 && wb[s->res[i].binding] && !s->how[i].rw) { s->how[i].rw = 1; NLOG("shader %s: storage buffer %s is written (its reflection said read-only)", hex, s->res[i].name); } }
     c1_store(s, c1 ? c1 : (const uint8_t *)"", c1n); free(c1); free(meta);
     // the patches every driver needs (nvn_spv.c): bindings moved to this stage's range, unused capabilities and clip / cull arrays dropped, image capabilities,

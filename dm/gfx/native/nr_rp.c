@@ -142,6 +142,12 @@ static VkFramebuffer fbv_get(const fbv_key *k) {
     if (n % 500 == 0) NLOG("[nr] %llu framebuffers made", (unsigned long long)n);
     return fb;
 }
+void nr_grave_add(int kind, uint64_t h, uint64_t h2);
+void nr_rp_drop_view_fbs(void) {   // (resolution scale remade images: their views are going, and with them every framebuffer that held one)
+    pthread_mutex_lock(&g_rpmu);
+    for (int h = 0; h < FBVH; h++) { fbv_ent *e = g_fbv[h]; g_fbv[h] = NULL; while (e) { fbv_ent *nx = e->next; if (e->fb) nr_grave_add(2, (uint64_t)(uintptr_t)e->fb, 0); free(e); e = nx; } }
+    pthread_mutex_unlock(&g_rpmu);
+}
 static void att_desc(fb_att *a, const nr_img *x, uint32_t fmt, uint32_t w, uint32_t h, uint32_t layers) {
     memset(a, 0, sizeof *a);
     a->flags = x->cflags; a->w = w; a->h = h; a->layers = layers; a->fmt = fmt;
