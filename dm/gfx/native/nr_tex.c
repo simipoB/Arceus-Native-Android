@@ -616,6 +616,7 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     if (!tid || !treg_img(tid, &t, &v, &hv, &x)) return VK_NULL_HANDLE;
     if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, &t);
+    if (g_nr_sgsr_bind && !storage && x->scaled && x->sgsr_ok && x->twin_img) x = x->twin_img;   // (DM_NR_SGSR: read through its upscaled twin)
     if (storage && !(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { NRED_ONCE(134, "a storage image over a texture made without the image flag (format %d): not bound", x->fmt); return VK_NULL_HANDLE; }
     if (storage) { nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);   // (store bookkeeping, nr_exec.c)
     int fmt_n = hv && v.set_format ? v.format : t.d.format;

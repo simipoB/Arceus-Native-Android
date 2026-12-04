@@ -170,7 +170,8 @@ void nr_img_read(nr_img *x) {
     if (p < ST_P && s < ST_S && !g_st[p][s].need) { g_st[p][s].need = 1; if (x->wr_skipped) { g_st_late++; NRED_ONCE(132, "a store left out was needed after all (pass %d slot %d): kept from now on", p, s); } }
     x->wr_skipped = 0;
 }
-void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; }
+void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; x->sgsr_ok = 0; }
+int g_nr_sgsr_bind;
 void nr_exec_frame_end(void) {
     { void nr_gpu_floor_beat(void); nr_gpu_floor_beat(); }   // (DM_NR_GPU_FLOOR=1: nr_gpufloor.c, peanuts-native's clock floor)
     nr_res_frame();   // (resolution scale: DM_NR_RES_SCALE=auto)
@@ -229,7 +230,7 @@ static int pass_begin(void) {
         // the pass's count ends at its last real target, as the pipelines' does (nr_shader.c pso_make: the last format set): the two must be equal without
         // dynamicRenderingUnusedAttachments, and Adreno draws nothing for a pipeline whose count differs (empty slots up to the game's 8 made it 8 against 5 or 6)
         P.ncolor = i + 1; ca[i].imageView = v; P.cv[i] = v; P.cfmt[i] = f; P.samples = x->samples;
-        P.sx[i] = x;
+        P.sx[i] = x; x->sgsr_ok = 0;
         if (P.pc_on[i]) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, P.pc_rgba[i]); if (g_ncarry) { VkClearValue old_; carry_take(x, v, VK_IMAGE_ASPECT_COLOR_BIT, &old_); } }   // (an older carried clear of it: superseded)
         else if (g_ncarry && carry_take(x, v, VK_IMAGE_ASPECT_COLOR_BIT, &ca[i].clearValue)) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;   // (a clear carried from before)
         else nr_img_read(x);   // (loaded: what drew it before is needed)
@@ -242,7 +243,7 @@ static int pass_begin(void) {
         int cs = -1; for (int k = 0; k < 8; k++) if (P.sx[k]) { cs = P.sx[k]->scaled; break; }
         nr_img *dz = nr_img_for(rt->depth); if (cs == 0 && dz && dz->scaled) { P.ddrop = 1; static uint64_t n; if (!n++) NLOG("resolution scale: a pass with full-size colour targets over the scaled depth target: drawn without that depth (the HUD stays sharp)"); } }
     if (rt && rt->depth && !P.ddrop) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
-        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dx = x; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
+        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { x->sgsr_ok = 0; P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dx = x; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
     P.dv = dv;
     P.scx = P.scy = 1; P.scaled = 0;
@@ -574,7 +575,7 @@ static void sup_prepare(nr_prog *pr, int compute) {
     for (int st = compute ? 5 : 0; st < (compute ? 6 : 2); st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue; int base = st == 0 ? nfrag : 0;
         for (int i = 0; i < sh->nres; i++) { int k = sh->sidx[i]; if (k < 0 || 1 + base + k >= 73) continue;
             int tid = res_tid(st, &sh->res[i], &sh->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
-            if (x && x->scaled) { rs[1 + base + k] = nr_img_sx(x); any = 1; } } }
+            if (x && x->scaled && !(g_nr_sgsr_bind && x->sgsr_ok && x->twin_img && sh->res[i].kind != SPV_RES_IMG)) { rs[1 + base + k] = nr_img_sx(x); any = 1; } } }
     if (!any) return;
     static struct { uint64_t h; uint32_t gen; VkBuffer b; VkDeviceSize o; } c[64];
     uint64_t h = mix64(0, (uint64_t)nfrag); for (int i = 0; i < 73; i++) { uint32_t u; memcpy(&u, &rs[i], 4); if (u != 0x3f800000u) h = mix64(h, (uint64_t)u << 8 | (uint64_t)i); }
@@ -598,6 +599,21 @@ static int vs_reads_fresh(nr_prog *pr) {   // a vertex-side stage (vertex, tesse
             int tid = res_tid(VST[q], r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
             if (x && x->att_gen == g_full_gen) return 1; } }
     return 0;
+}
+// DM_NR_SGSR (nr_sgsr.c): before a draw into full-size targets, each scaled image its fragment stage samples (one level) gets an upscale into its twin, once per
+// content (sgsr_ok), outside any pass; the draw then binds the twin (nr_tex_view) at scale 1. 1: the draw binds through twins
+static int sgsr_prepare(nr_prog *pr) {
+    if (!nr_sgsr_on || !nr_sgsr_up || !nr_sgsr_on() || !nr_res_on() || !P.rt) return 0;
+    const p_set_rt *rt = P.rt; nr_img *t0 = NULL;
+    for (int i = 0; i < rt->n && i < 8 && !t0; i++) if (rt->color[i]) t0 = nr_img_for(rt->color[i]);
+    if (!t0 || t0->scaled) return 0;   // (a scaled pass reads scaled images as they are)
+    nr_shader *fs = pr->sh[1]; if (!fs) return 0; int any = 0;
+    for (int i = 0; i < fs->nres; i++) { const spv_res *r = &fs->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG) continue;
+        int tid = res_tid(1, r, &fs->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
+        if (!x || !x->scaled || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        if (!x->sgsr_ok) { if (P.open) pass_end(); outside(); nr_img *tw = nr_sgsr_up(CB(), x); if (!tw) continue; x->twin_img = tw; x->sgsr_ok = 1; }
+        any = 1; }
+    return any;
 }
 static int pass_hazard(nr_prog *pr) {
     if (!P.open || !hazard_mode()) return 0;
@@ -664,6 +680,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (narrow_on() && (g_bar_pend == 2 || (P.open && P.narrow)) && vs_reads_fresh(pr)) {   // (narrow barriers: its vertex side must see what was drawn)
         if (P.open) { pass_end(); g_nbreak++; } if (g_bar_pend) g_bar_pend = 1; }
     gfx_bounce_prepare(pr);   // (misaligned writable storage: copied to aligned slots outside the pass first)
+    int sgsr = sgsr_prepare(pr);
     if (!pass_begin()) return;
     if (narrow_on() && prog_stw(pr)) P.stw = 1;   // (after pass_begin, which starts the flag over)
     // the pipeline's state
@@ -706,9 +723,9 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
     VkCommandBuffer cb = CB(); dyn_fresh();
     if (D.pipe != pipe) { nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); D.pipe = pipe; } else g_dynskip++;
-    sup_prepare(pr, 0);
+    g_nr_sgsr_bind = sgsr; sup_prepare(pr, 0);
     WR.n = 0; for (int st = 0; st < 5; st++) stage_writes(pr->sh[st], st, VK_NULL_HANDLE);
-    g_sup_b = VK_NULL_HANDLE;
+    g_sup_b = VK_NULL_HANDLE; g_nr_sgsr_bind = 0;
     desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
     // dynamic state
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S.has_vp) { vx = S.vp[0][0]; vy = S.vp[0][1]; vw = S.vp[0][2]; vh = S.vp[0][3];

@@ -157,10 +157,16 @@ typedef struct nr_img {
     // Resolution scale (DM_NR_RES_SCALE, nr_res_scale): w / h are the image's own size; lw / lh the size the game gave it; scaled: they differ (a 3D render target
     // drawn at fewer pixels). twin_img: the image at the game's size, made at the first copy to or from memory, through which such copies go (blitted)
     uint32_t lw, lh; uint8_t scaled, elig; struct nr_img *twin_img;
+    uint8_t sgsr_ok;    // (DM_NR_SGSR: the twin holds an upscale of the current content; cleared whenever the image is written)
     uint32_t att_gen;   // (nr_exec.c narrow barriers: drawn into as an attachment since full barrier number att_gen)   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
 } nr_img;
 float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
-int nr_res_on(void);                          // a scale other than 1 is possible this run
+int nr_res_on(void);
+// Upscaling at the scale's boundary (nr_sgsr.c, optional: weak here): a scaled image sampled by a pass drawing into full-size targets is read through its twin,
+// filled by nr_sgsr_up outside any pass (it returns the twin, or NULL: the scaled image is bound as before). g_nr_sgsr_bind: set by nr_exec.c around such a draw's bindings
+int nr_sgsr_on(void) __attribute__((weak));
+nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *scaled) __attribute__((weak));
+extern int g_nr_sgsr_bind;                          // a scale other than 1 is possible this run
 void nr_res_frame(void);                      // each frame's end (nr_exec_frame_end): the automatic scale, and objects freed once no frame in flight uses them
 static inline float nr_img_sx(const nr_img *x) { return x && x->scaled ? (float)x->w / (float)x->lw : 1.0f; }
 static inline float nr_img_sy(const nr_img *x) { return x && x->scaled ? (float)x->h / (float)x->lh : 1.0f; }
