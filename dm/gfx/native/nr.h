@@ -179,6 +179,7 @@ nr_img *nr_img_twin(nr_img *x);               // x at the game's size (x itself 
 void nr_img_twin_sync(VkCommandBuffer cb, nr_img *x, uint32_t lvl, int to_twin);   // a level (all layers) blitted between x and its twin, barriers around
 void nr_img_read(nr_img *x);        // nr_exec.c: x's content is used (sampled, copied, loaded, shown): the pass that drew it must keep its store
 void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, storage): as a read (it may be partial), and no pass is its writer now
+int nr_bc_gpu_on(void);            // (nr_core.c: the BC layer converts BC textures on the GPU)
 void nr_tex_pre_test_flush(void);   // (DM_NR_PREUPLOAD_TEST: nr_tex.c)
 nr_img *nr_img_for(const tex_t *t);            // the image of a texture object (made on first use; NULL: the format or shape has no Vulkan image)
 void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image

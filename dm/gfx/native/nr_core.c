@@ -11,6 +11,8 @@
 enum { RQ_PER = 64, RQ_END = RQ_PER - 1 };   // (counter report queries per submission: nr_report_counter)
 static int rts_on(void);
 #include "../tex/nvn_fmt_vk.h"
+#include "../tex/bc_gpu.h"
+static void bc_layer_setup(void);
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -184,6 +186,7 @@ static void init_once(void) {
     N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
     N.imageless = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.imagelessFramebuffer;   // (nr_rp.c: render passes only with it)
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
+    if (getenv("DM_VK_NO_BC") && atoi(getenv("DM_VK_NO_BC"))) f2.features.textureCompressionBC = VK_FALSE;   // (a test: the path of GPUs without BC on any GPU, as the older engine's switch)
     N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
     N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader; N.vstores = f2.features.vertexPipelineStoresAndAtomics;
@@ -229,6 +232,27 @@ static void init_once(void) {
     N.support_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
     for (int i = 0; i < 73; i++) *(float *)((uint8_t *)m + 192 + 16 * i) = 1.0f;   // render scale 1.0 (float4 [73] from byte 192, .x read)
     nr_tex_setup();
+    bc_layer_setup();
+}
+// ---------- The BC layer (gfx/tex/bc_gpu.c) on GPUs without BC (Mali, Xclipse, PowerVR), as the older engine has it (nvn_vk.c g_bcgpu): BC textures decoded or
+// transcoded by a compute shader instead of on the CPU at upload (nr_tex.c img_upload). Set up here, before the queue is shared (one checking submission: each kind
+// both ways against the CPU, bit for bit, or that kind stays on the CPU). Not on Vulkan 1.0 (its shader is SPIR-V 1.3). A driver that crashed setting it up is not
+// asked again: a marker beside the pipeline cache (DM_VK_PCACHE's folder) stays while it runs. DM_NR_BC_GPU=0: never; =1: try even after a crash
+static int g_bcgpu;
+int nr_bc_gpu_on(void) { return g_bcgpu; }
+static void bc_log(const char *fmt, ...) { char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a); NLOG("BC layer: %s", b); }
+static void bc_layer_setup(void) {
+    const char *e = getenv("DM_NR_BC_GPU");
+    if (N.has_bc || (e && !strcmp(e, "0"))) return;
+    if (N.props.apiVersion < VK_API_VERSION_1_1) { NLOG("BC layer: not on Vulkan 1.0: BC textures converted on the CPU"); return; }
+    char mk[1200] = ""; const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL;
+    if (sl) snprintf(mk, sizeof mk, "%.*s/nr_bc_gpu_setup.mark", (int)(sl - pc), pc);
+    if (*mk && !(e && !strcmp(e, "1"))) { FILE *f = fopen(mk, "r"); if (f) { fclose(f); NLOG("[RED] BC layer: the driver crashed setting it up at an earlier start: BC textures converted on the CPU (DM_NR_BC_GPU=1 tries again)"); return; } }
+    FILE *f = *mk ? fopen(mk, "w") : NULL; if (f) { fputs("setting up the BC layer; if this file is still here the driver crashed doing so, and later starts convert on the CPU\n", f); fclose(f); }
+    bc_gpu_info bi = { N.dev, N.q, N.qf, nrv.vkGetDeviceProcAddr, &N.memp, bc_log };
+    g_bcgpu = bc_gpu_init(&bi) ? 1 : 0;
+    if (*mk) remove(mk);
+    NLOG("BC layer: %s", g_bcgpu ? "BC textures converted on the GPU where its check passed" : "not usable here: BC textures converted on the CPU");
 }
 
 // ---------- Game memory pools ----------

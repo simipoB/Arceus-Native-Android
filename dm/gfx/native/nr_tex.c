@@ -5,6 +5,7 @@
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/bc_decode.h"
 #include "../tex/etc_encode.h"
+#include "../tex/bc_gpu.h"
 #include "nvn_tex.h"
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -267,7 +269,7 @@ void nr_tex_release(tex_t *t) { (void)t; }   // (images stay with their storage:
 
 // The uploads' record for the game layer's long-frame log (hle_nvn.c, through rsel_select.c): first uploads, uploads again (the CPU rewrote it), bytes, time
 // on the render thread (deswizzling included)
-static uint64_t g_up_n, g_up_re, g_up_bytes, g_up_ns;   // (__atomic_* builtins)
+static uint64_t g_up_n, g_up_re, g_up_bytes, g_up_ns, g_bcgpu_levels;   // (__atomic_* builtins)
 void nr_pkg_stats(uint64_t *u, uint64_t *r) { if (u) *u = __atomic_load_n(&g_up_n, __ATOMIC_RELAXED); if (r) *r = __atomic_load_n(&g_up_re, __ATOMIC_RELAXED); }
 uint64_t nr_upload_bytes(void) { return __atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED); }
 uint64_t nr_upload_ns_take(void) { return __atomic_exchange_n(&g_up_ns, 0, __ATOMIC_RELAXED); }
@@ -314,6 +316,25 @@ static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb
         // the staging's layout: as the texture's (rows of blocks), or what the conversion makes (rows of output blocks, or of texels)
         int oblk = bck && etk && bc_transcode_blocks(bck); size_t ob = !bck ? (size_t)bpb : etk ? (size_t)bc_transcode_bytes(bck) : (size_t)bc_texel_bytes(bck);
         uint32_t ocols = !bck || oblk ? bx : w, orows = !bck || oblk ? by : h; size_t opitch = (size_t)ocols * ob, osize = opitch * orows * z;
+        // BC blocks on a GPU without BC: converted on the GPU by the BC layer (nr_bc_gpu_on, gfx/tex/bc_gpu.c) from the raw blocks in staging, as the older engine does;
+        //   a level it does not take (too big, its kind failed the start-up check) on the CPU below
+        if (bck && nr_bc_gpu_on() && bc_gpu_can(bck, etk ? 1 : 0) && lsize <= (16u << 20) && osize <= (32u << 20) && pitch % 4 == 0) {
+            VkBuffer rb; VkDeviceSize ro; size_t lpad = (lsize + 15) & ~(size_t)15;
+            uint8_t *raw = stage ? stage(lpad * nlay, 16, &rb, &ro, su) : nr_arena(lpad * nlay, 16, &rb, &ro);
+            int ok = raw != NULL;
+            for (uint32_t ly = 0; ok && ly < nlay; ly++) {
+                uint8_t *lin = raw + ly * lpad;
+                if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
+                              for (uint32_t r = 0; r < by * z; r++) memcpy(lin + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); }
+                else if (nvn_deswizzle(&t->d, l, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); return; }
+            }
+            for (uint32_t ly = 0; ok && ly < nlay; ly++) {
+                VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, l, x->is3d ? 0 : ly, 1 };
+                ok = bc_gpu_buffer_to_image(cb, bck, etk ? 1 : 0, rb, ro + ly * lpad, (uint32_t)pitch, (uint32_t)(pitch * by), w, h, z, x->img, sub, (VkOffset3D){ 0, 0, 0 }, x->is3d);
+            }
+            if (ok) { __atomic_add_fetch(&g_up_bytes, (uint64_t)(lsize * nlay), __ATOMIC_RELAXED); if (__atomic_add_fetch(&g_bcgpu_levels, 1, __ATOMIC_RELAXED) == 1) NLOG("BC layer: first texture level converted on the GPU (format %#x, %ux%u, kind %d, %s)", t->d.format, w, h, bck, etk ? "transcoded" : "decoded"); continue; }
+            // (a layer not taken: the whole level again on the CPU below; layers the GPU converted are written over with the same content)
+        }
         VkBuffer b; VkDeviceSize o, al = (VkDeviceSize)(ob < 4 ? 4 : ob) * 4;
         uint8_t *dst = stage ? stage(osize * nlay, al, &b, &o, su) : nr_arena(osize * nlay, al, &b, &o); if (!dst) return;
         uint8_t *blk = bck ? malloc(lsize) : NULL; if (bck && !blk) return;
@@ -372,6 +393,16 @@ static void pre_stage_trim(pre_stage *s) {   // (after a batch: the first buffer
     for (int i = 1; i < s->n; i++) { nrv.vkDestroyBuffer(N.dev, s->c[i].b, NULL); nrv.vkFreeMemory(N.dev, s->c[i].m, NULL); }
     if (s->n > 1) s->n = 1; if (s->n) s->c[0].used = 0;
 }
+// every page of [p, p + n) mapped (mincore fails with ENOMEM on a hole): the worker reads a texture some time after the game handed it over
+static int range_mapped(const void *p, size_t n) {
+    if (!n) return 1;
+    long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 4096;
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)(pg - 1), e = ((uintptr_t)p + n + (uintptr_t)pg - 1) & ~(uintptr_t)(pg - 1);
+    unsigned char v[256];
+    for (uintptr_t c = a; c < e; ) { size_t len = (size_t)(e - c); if (len > sizeof v * (size_t)pg) len = sizeof v * (size_t)pg;
+        if (mincore((void *)c, len, v)) return 0; c += len; }
+    return 1;
+}
 static void *pre_main(void *a) {
     (void)a;
 #ifdef __ANDROID__
@@ -397,6 +428,7 @@ static void *pre_main(void *a) {
         for (int i = 0; i < ng; i++) {
             tex_t *t = &got[i];
             if (__atomic_load_n(&g_pre_unused, __ATOMIC_RELAXED) + t->L.size > pre_budget()) { __atomic_add_fetch(&g_pre_full, 1, __ATOMIC_RELAXED); continue; }   // (over the budget: its first draw uploads it)
+            if (!range_mapped(t->mem, t->L.size)) { __atomic_add_fetch(&g_pre_gone, 1, __ATOMIC_RELAXED); continue; }   // (its memory unmapped since: a virtual pool released)
             if (!g_pre_test) { VkBuffer pb; VkDeviceSize po, pl; if (!nr_pool_buf((uint64_t)(uintptr_t)t->mem, &pb, &po, &pl) || pl < t->L.size) { __atomic_add_fetch(&g_pre_gone, 1, __ATOMIC_RELAXED); continue; } }   // (its pool gone since: nothing to read)
             VkFormat f = nr_vkfmt(t->d.format, NULL); uint32_t h = img_hash(t->mem); nr_img *x;
             pthread_mutex_lock(&g_tmu);
