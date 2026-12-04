@@ -44,6 +44,7 @@ __attribute__((weak)) void gr_vk_secondary_free(gr_vk_cb *cb);        // the nat
 __attribute__((weak)) int  gr_vk_draw(gr_vk_cb *cb, const gr_draw_state *st, const gr_bindings *b, const p_draw *dw, const p_draw_idx *di);
 // Work outside passes (the open pass, if any, is ended first by gr_exec)
 __attribute__((weak)) void gr_vk_tf_draw(gr_draw_state *st, const gr_bindings *b, const p_draw *dw);   // a capture (rasterizer discard while capturing): moves st->tf_off on
+__attribute__((weak)) int  gr_vk_sgsr(const p_set_rt *rt, const gr_draw_state *st, const gr_bindings *b, int dry);   // DM_NR_SGSR: scaled images a draw into full-size targets samples, upscaled outside the pass (dry: counted)
 __attribute__((weak)) void gr_vk_dispatch(const gr_draw_state *st, const gr_bindings *b, const p_dispatch *d);
 __attribute__((weak)) void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t size);
 __attribute__((weak)) void gr_vk_copy_t2t(const p_copy_t2t *c);

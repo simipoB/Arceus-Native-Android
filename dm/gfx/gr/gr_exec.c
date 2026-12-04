@@ -222,6 +222,7 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
         if (into) { static int once; if (!once++) LOG("[RED] DM_GR=2: a transform feedback capture inside a kept secondary: left out"); return; }
         pass_end(); if (gr_vk_tf_draw) gr_vk_tf_draw(&S, &B, dw); g_draws++; return; }
     if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
+    if (gr_vk_sgsr && gr_vk_sgsr(&P.rt, &S, &B, 1)) { pass_end(); gr_vk_sgsr(&P.rt, &S, &B, 0); }   // (DM_NR_SGSR: the scaled images this draw samples upscaled first, outside the pass)
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;

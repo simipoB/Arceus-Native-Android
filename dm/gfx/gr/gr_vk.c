@@ -282,12 +282,21 @@ void gr_crash_note(void) {
             (unsigned long long)(uintptr_t)e->ib, (unsigned long long)e->io, (unsigned long long)e->ibuf, e->nsets);
         if (m > 0 && write(2, b, (size_t)(m < (int)sizeof b ? m : (int)sizeof b - 1)) < 0) {} }
 }   // (DM_NR_LOGDRAW: the same lines as nr_exec.c logs, to compare a draw between the two)
+// A draw's / dispatch's writes, all stages together (WG), then written into its set or, for a program whose set 0 is pushed (pr->push, VK_KHR_push_descriptor:
+//   native-renderer's few-descriptor programs, whose layouts cannot have sets allocated), pushed into the command buffer at once (wg_commit)
+enum { WGMAX = 320 };
+static struct { VkWriteDescriptorSet w[WGMAX]; VkDescriptorBufferInfo bi[WGMAX]; VkDescriptorImageInfo ii[WGMAX]; VkBufferView bv[WGMAX]; uint32_t n; } WG;
+static void wg_commit(VkCommandBuffer cb, VkPipelineBindPoint bp, nr_prog *pr, VkDescriptorSet set) {
+    if (pr->push) { if (WG.n) nrv.vkCmdPushDescriptorSetKHR(cb, bp, pr->pl, 0, WG.n, WG.w); }
+    else { if (WG.n) nrv.vkUpdateDescriptorSets(N.dev, WG.n, WG.w, 0, NULL); nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, 0, NULL); }
+    WG.n = 0;
+}
 static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
-    VkWriteDescriptorSet w[64]; VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64]; VkBufferView bv[64]; uint32_t nw = 0;
+    VkWriteDescriptorSet *w = WG.w; VkDescriptorBufferInfo *bi = WG.bi; VkDescriptorImageInfo *ii = WG.ii; VkBufferView *bv = WG.bv; uint32_t nw = WG.n;
     static const VkDescriptorType DT[9] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
-    for (int i = 0; i < s->nres && nw < 64; i++) {
+    for (int i = 0; i < s->nres && nw < WGMAX; i++) {
         const spv_res *r = &s->res[i]; const nr_how *h = &s->how[i];
         w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = r->binding + s->shift, .descriptorCount = 1, .descriptorType = DT[r->kind < 9 ? r->kind : 1] };
         switch (r->kind) {
@@ -356,7 +365,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
         }
         }
     }
-    if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
+    WG.n = nw;
 }
 
 // ---------- Resolution scale: each draw's / dispatch's support buffer with its render scales (nr_exec.c sup_prepare on gr's bindings: RenderScale[0] the pass's,
@@ -384,6 +393,30 @@ static void gr_sup(gr_vk_cb *c, const gr_bindings *B, nr_prog *pr, int compute) 
     memset(m, 0, 192 + 73 * 16); int32_t fc = nfrag; memcpy(m + 176, &fc, 4);
     for (int i = 0; i < 73; i++) memcpy(m + 192 + 16 * i, &rs[i], 4);
     c->volatile_ = 1;
+}
+
+// ---------- DM_NR_SGSR on the game renderer (nr_sgsr.c; nr_exec.c sgsr_prepare's rule): before a draw into full-size targets, each scaled image its fragment
+// stage samples (one level, colour, one sample) is upscaled into its twin once per content (sgsr_ok, cleared when it is drawn into or overwritten), outside
+// any pass, and the draw reads the twin at scale 1 (g_nr_sgsr_bind around its bindings: nr_tex_view, gr_sup). dry: only count those still to upscale (the
+// caller ends the pass first when there are any). Kept secondaries (DM_GR_CACHE) are left as before ----------
+static int sgsr_pass_full(const p_set_rt *rt) {
+    if (!nr_sgsr_on || !nr_sgsr_up || !nr_sgsr_on() || !nr_res_on() || !rt) return 0;
+    nr_img *t0 = NULL; for (int i = 0; i < rt->n && i < 8 && !t0; i++) if (rt->color[i]) t0 = nr_img_for(rt->color[i]);
+    return t0 && !t0->scaled;
+}
+int gr_vk_sgsr(const p_set_rt *rt, const gr_draw_state *S, const gr_bindings *B, int dry) {
+    if (!sgsr_pass_full(rt)) return 0;
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
+    nr_prog *pr = nr_prog_get(g); nr_shader *fs = pr ? pr->sh[1] : NULL; if (!fs) return 0;
+    static gr_vk_cb scratch; int n = 0;
+    for (int i = 0; i < fs->nres; i++) { const spv_res *r = &fs->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG) continue;
+        int tid = res_tid_gr(&scratch, B, 1, r, &fs->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
+        if (!x || !x->scaled || x->sgsr_ok || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        if (dry) { n++; continue; }
+        if (!PRI() || P.open) return n;
+        nr_img *tw = nr_sgsr_up(PRI(), x); if (!tw) continue;
+        x->twin_img = tw; x->sgsr_ok = 1; n++; }
+    return n;
 }
 
 // ---------- Draws (nr_exec.c's draw, into the secondary) ----------
@@ -469,10 +502,11 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
           .nsets = (uint32_t)c->nsets, .ibuf = di ? di->ibuf : 0, .stage = 1 }; }
     VkCommandBuffer cb = c->cb;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    VkDescriptorSet set = cb_set(c, pr->dsl);
-    if (!set) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); return 0; }
+    VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : cb_set(c, pr->dsl);
+    if (!set && !pr->push) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); return 0; }
+    g_nr_sgsr_bind = !P.scaled && nr_sgsr_on && nr_sgsr_on() && nr_res_on();   // (DM_NR_SGSR: scaled images read through their upscaled twins, gr_vk_sgsr)
     gr_sup(c, B, pr, 0);
-    for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); g_gsup_b = VK_NULL_HANDLE; nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+    WG.n = 0; for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); g_gsup_b = VK_NULL_HANDLE; g_nr_sgsr_bind = 0; wg_commit(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr, set);
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; } }
     float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
@@ -550,11 +584,11 @@ void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispat
     VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
     g_dispatch_dim[0] = (uint32_t)d->x; g_dispatch_dim[1] = (uint32_t)d->y; g_dispatch_dim[2] = (uint32_t)d->z;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    VkDescriptorSet set = nr_desc_alloc(pr->dsl); if (!set) return;   // (the primary's own sets: per submission, as the native renderer's)
+    VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : nr_desc_alloc(pr->dsl); if (!set && !pr->push) return;   // (the primary's own sets: per submission, as the native renderer's)
     gr_vk_cb *tmp = calloc(1, sizeof *tmp); if (!tmp) return;
-    gr_sup(tmp, B, pr, 1); stage_writes(tmp, B, pr->sh[5], 5, set); g_gsup_b = VK_NULL_HANDLE;
+    WG.n = 0; gr_sup(tmp, B, pr, 1); stage_writes(tmp, B, pr->sh[5], 5, set); g_gsup_b = VK_NULL_HANDLE;
     gr_vk_secondary_free(tmp);   // (its scratch memory goes once this submission is done)
-    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pl, 0, 1, &set, 0, NULL);
+    wg_commit(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr, set);
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     nr_barrier_all(cb);
@@ -598,15 +632,14 @@ void gr_vk_tf_draw(gr_draw_state *S, const gr_bindings *B, const p_draw *dw) {
     else if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(213, "DM_GR=2: a capture's render pass could not begin: left out"); return; }
     else if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    VkDescriptorSet set = nr_desc_alloc(pr->dsl);
-    if (set) {
+    VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : nr_desc_alloc(pr->dsl);
+    if (set || pr->push) {
+        WG.n = 0;
         gr_vk_cb *tmp = calloc(1, sizeof *tmp);
         if (tmp) { stage_writes(tmp, B, vs, 0, set); gr_vk_secondary_free(tmp); }   // (its scratch memory goes once this submission is done)
-        VkWriteDescriptorSet w[4]; VkDescriptorBufferInfo bi[4]; uint32_t nw = 0;
-        for (int b = 0; b < 4; b++) if (tb[b]) { bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
-            w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nw] }; nw++; }
-        if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
-        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
+        for (int b = 0; b < 4; b++) if (tb[b] && WG.n < WGMAX) { uint32_t nw = WG.n++; WG.bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
+            WG.w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &WG.bi[nw] }; }
+        wg_commit(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr, set);
     }
     nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
     if (!tn) { VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc); }   // (points: nr_tfp_begin set them)
