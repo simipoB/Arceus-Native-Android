@@ -108,6 +108,8 @@ def main():
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
 {''.join(f'    <queries><package android:name="{p}" /></queries>' + chr(10) for p in sorted({f.get('setup_from_app', '') for f in fam} - {''}))}    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
@@ -129,6 +131,7 @@ def main():
             <meta-data android:name="android.app.lib_name" android:value="nxnative" />
         </activity>
         <service android:name="com.nxnative.DriverCheckService" android:process=":drvcheck" android:exported="false" />
+        <service android:name="com.nxnative.GameHold" android:exported="false" android:foregroundServiceType="mediaPlayback" />
     </application>
 </manifest>
 ''')

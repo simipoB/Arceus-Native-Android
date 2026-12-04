@@ -29,6 +29,7 @@
     X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) \
     X(vkGetPhysicalDeviceImageFormatProperties) X(vkEnumerateDeviceExtensionProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) \
+    X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFormatProperties2) \
     X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)
 #define NR_VK_DEVICE(X) \
     X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkQueuePresentKHR) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkDestroyFence) X(vkFreeCommandBuffers) \
@@ -39,6 +40,7 @@
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) \
     X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyPipeline) X(vkDestroyPipelineLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
     X(vkCreateCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
@@ -50,9 +52,9 @@
     X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) \
-    X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
+    X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)
 #define NR_X_DECL(n) PFN_##n n;
-typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; } nr_vkfn;
+typedef struct { NR_VK_GLOBAL(NR_X_DECL) NR_VK_INSTANCE(NR_X_DECL) NR_VK_DEVICE(NR_X_DECL) PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr; PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR; } nr_vkfn;
 extern nr_vkfn nrv;
 
 // ---------- Log ----------
@@ -62,7 +64,7 @@ void nr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // ---------- Device (nr_core.c) ----------
 typedef struct {
-    VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
+    VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf; VkQueue qpres;   /* qpres: presents (a 2nd queue of qf where there is one, else q) */
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties memp;
     int host_import;          // VK_EXT_external_memory_host: game pools imported as buffers
     VkDeviceSize import_align;
@@ -72,6 +74,8 @@ typedef struct {
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
     int divisor;              // VK_EXT_vertex_attribute_divisor
+    uint32_t maxpush;         // VK_KHR_push_descriptor: a program with at most this many descriptors has them pushed into the command buffer, no set (0: none; DM_NR_PUSH=0)
+    int dynren;               // dynamic rendering (Vulkan 1.3 or VK_KHR_dynamic_rendering, feature on); without it (Vulkan 1.0-1.2 GPUs) every pass is a render pass (nr_rp.c)
     int vstores;              // vertexPipelineStoresAndAtomics (transform feedback captures store from the vertex shader; else as points, nr_tfp.c)
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
@@ -111,6 +115,7 @@ typedef struct {
     nr_cpu_write *cw; int ncw, capcw;   // event writes done by the CPU once the GPU has passed this submission (add mode, memory outside pools)
 } nr_sub;
 extern nr_sub *g_nr_sub;      // the submission being recorded (NULL outside mtl_sub_begin .. mtl_sub_commit)
+extern uint32_t g_nr_cbgen, g_nr_subgen;   // bumped at each command buffer begun for g_nr_sub and at each submission begun: what nr_exec.c bound or wrote before is gone
 void *nr_arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *off);
 VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l);
 VkCommandBuffer nr_pre_cb(void);     // the current submission's set-up command buffer (begun on first use)
@@ -142,7 +147,9 @@ typedef struct nr_img {
     const uint8_t *mem; nvn_texdesc d; VkFormat fmt; VkImageAspectFlags aspect;
     uint32_t w, h, depth, layers, levels, samples; int is3d, cube_ok;
     VkImage img; VkDeviceMemory dmem; VkBuffer tbuf; VkBufferView bview;   // (buffer textures: a texel buffer over the pool instead)
-    int gpu, uploaded;
+    int gpu, uploaded; uint32_t nup;   // (nup: times uploaded, for the long-frame log: nr_upload_stats)
+    int pre; uint64_t pre_bytes;   // (pre 1: the upload-ahead worker is making or uploading it, not usable until it is done; pre_bytes: uploaded ahead, not drawn yet: nr_tex.c)
+    uint64_t stamp, seen; const void *span;   // (CPU-filled: the dirty-page generation of the uploaded content, the last check, its tracked range: nr_img_ready)
     VkImageUsageFlags usage; VkImageCreateFlags cflags; uint8_t fixed; VkFormat twin;   // (cflags: as made, for imageless framebuffers, nr_rp.c)
       // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
@@ -151,23 +158,14 @@ typedef struct nr_img {
 } nr_img;
 void nr_img_read(nr_img *x);        // nr_exec.c: x's content is used (sampled, copied, loaded, shown): the pass that drew it must keep its store
 void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, storage): as a read (it may be partial), and no pass is its writer now
+void nr_tex_pre_test_flush(void);   // (DM_NR_PREUPLOAD_TEST: nr_tex.c)
 nr_img *nr_img_for(const tex_t *t);            // the image of a texture object (made on first use; NULL: the format or shape has no Vulkan image)
 void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image
 void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: content from the game's memory where it comes from there
 VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt);   // a view's usages in format fmt (nr_view_get: a reinterpreting view has only its own format's)
+#define NR_VT_SLICES 0x10000   // (nr_view_get: a 3D image's slices as 2D / 2D array: attachments)
 VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect);
 VkFormat nr_vkfmt(int nvn_format, uint8_t swz[4]);
-// BC textures on a GPU without them (nr_tex.c): the kind a format converts as (0: none), its blocks converted into staging, the totals so far
-int nr_bc_kind(int nvn_format);
-void *nr_bc_stage(int nvn_format, const uint8_t *src, size_t pitch, size_t slice, uint32_t w, uint32_t h, uint32_t z, VkBuffer *b, VkDeviceSize *o, uint32_t *rowlen, uint32_t *imgh);
-void nr_bc_stats(uint64_t *levels, uint64_t *ns);
-// the BC layer (nr_tex.c, dm/gfx/tex/bc_gpu.c): set up after the device; conversions on the GPU (path 1 uploads, 2 buffer copies; i2i: raw blocks from a texture), 0 = not done
-void nr_bc_gpu_setup(void);
-int nr_bc_gpu_b2i(VkCommandBuffer cb, int path, int nvn_format, VkBuffer src, VkDeviceSize off, uint32_t pitch, uint32_t slice, uint32_t w, uint32_t h, uint32_t nz,
-                  VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d);
-int nr_bc_gpu_i2i(VkCommandBuffer cb, int nvn_format, VkImage srci, VkImageSubresourceLayers ssub, VkOffset3D soff, uint32_t bw, uint32_t bh, uint32_t nz,
-                  uint32_t w, uint32_t h, VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d);
-uint64_t nr_bc_gpu_count(void);
 int nr_fmt_is_int(VkFormat f);                  // 0 float / normalized, 1 uint, 2 sint
 int nr_fmt_depth(VkFormat f), nr_fmt_stencil(VkFormat f);
 // ---------- Render passes in place of dynamic rendering (nr_rp.c; DM_NR_RENDERPASS, Adreno by default, only with imageless framebuffers) ----------
@@ -184,7 +182,8 @@ void nr_reg_tex(int id, const tex_t *t, const view_t *v);
 void nr_reg_samp(int id, const samp_par *p);
 int nr_treg(int id, tex_t *t, view_t *v, int *has_v);
 VkSampler nr_samp(int id, int nearest);
-VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, int sid);   // a shader binding's view of registered texture tid (NULL: the dummy)
+VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, int sid);
+nr_img *nr_tex_img(int tid);   // registered texture tid's image, no bookkeeping (NULL: none yet)   // a shader binding's view of registered texture tid (NULL: the dummy)
 VkImageView nr_dummy_view(const spv_res *r, int storage);
 VkBufferView nr_tex_bview(int tid, int sclass);
 VkSampler nr_dummy_samp(void);
@@ -207,16 +206,21 @@ typedef struct nr_shader {
     uint8_t color_mask, color_known;           // fragment shaders: the colour outputs they write (reflection "colors")
     int tf[4][2]; uint16_t tf_stride[4];        // vertex shaders: transform feedback captures (reflection "tf"): per buffer { output location, components }, bytes a vertex
     VkShaderModule tfmod;                       // their capture variant (spv_tf_variant): the outputs stored into storage buffers NR_TF_BIND + b
+    spv_input glin[32]; int nglin;              // (the GL-depth variant's own inputs: their types decide the vertex formats when it is used, pso_make)
+    uint32_t *vcode, *glcode; size_t vnw, glnw;   // vertex shaders: their code (and the GL-depth variant's), kept for the integer-read variants below
+    struct { uint32_t um, sm; int gl; VkShaderModule m; } vraw[8]; int nvraw;   // (8 / 16-bit integer formats under float inputs: read as integers and bitcast, spv_vin_raw; Arm GPUs)
+    VkShaderModule glmod;                       // vertex shaders on a GPU without VK_EXT_depth_clip_control (Mali): the translator's GL-depth variant (<key>.gl.spv, z remapped from [-w, w]), used for GL-depth draws
     VkShaderModule ptsmod;                      // and as points (spv_tf_points_variant, nr_tfp.c), where vertex shaders cannot store
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute, tf;   // tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    nr_shader *sh[6]; int compute, tf, push;   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;
 } nr_prog;
 nr_prog *nr_prog_get(const prog_t *const bst[6]);   // the programs bound per stage (NULL where none)
+nr_prog *nr_prog_of_vs(nr_shader *vs);              // a transform feedback capture's program: the vertex stage alone
 // A graphics pipeline's whole state (zeroed, then filled: it is hashed as bytes)
 typedef struct {
     nr_prog *prog;
@@ -240,6 +244,10 @@ void nr_tfp_key(nr_pkey *k, int n);
 int nr_tfp_begin(VkCommandBuffer cb, int n, int count, uint32_t *rows_out);
 void nr_tfp_end(VkCommandBuffer cb, int n, int count, const nr_shader *vs, const VkBuffer *tb, const VkDeviceSize *to, const VkDeviceSize *tr, const uint32_t *base);
 void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode);
+// nr_fg.c: frame generation (DM_FRAMEGEN=lsfg), used by nr_present
+int nr_fg_on(void); int nr_fg_pictures(uint64_t refresh_ns, uint64_t frame_ns); int nr_fg_ready(VkFormat fmt, uint32_t cw, uint32_t ch);
+int nr_fg_record(VkCommandBuffer cb, const nr_img *x, int32_t cx, int32_t cy, int npic); const nr_img *nr_fg_picture(int k); void nr_fg_counts(uint64_t *gen, uint64_t *plain); int nr_fg_history(void);
+void nr_cache_save(void);   // the pipeline cache to disk if it grew (nr_shader.c: the app going to the background)
 
 // ---------- Command records (nr_exec.c) ----------
 void nr_exec(const uint8_t *handle);
@@ -256,3 +264,5 @@ int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
 extern pthread_mutex_t g_nr_qmu;   // the queue: submissions and presents from different threads
+VkResult nr_queue_present(const VkPresentInfoKHR *pi);   // nr_core.c: on N.qpres under its own lock (a present blocked in the window system never holds up submits)
+void nr_queue_idle_all(void);

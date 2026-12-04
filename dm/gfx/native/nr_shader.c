@@ -7,6 +7,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -52,6 +54,20 @@ static void *file_read(const char *p, size_t *n) {
     void *b = malloc(l > 0 ? (size_t)l : 1); if (l > 0 && fread(b, 1, (size_t)l, f) != (size_t)l) { free(b); fclose(f); return NULL; }
     fclose(f); *n = (size_t)(l > 0 ? l : 0); return b;
 }
+// a vertex shader's GL-depth variant (the translator's <key>.gl.spv): packs of version 3 and 4 hold it after the reflection ({gl_off, gl_len} at bytes 32-43 of the entry)
+static uint32_t *spv_get_gl(const uint8_t key[8], const char *hex, size_t *n) {
+    pthread_once(&g_pak_once, pak_open); *n = 0;
+    if (g_pak) { if (g_pak_ver < 3) return NULL;
+        uint32_t lo = 0, hi = g_pak_count;
+        while (lo < hi) { uint32_t m = (lo + hi) / 2; const uint8_t *e = g_pak + 28 + 44 * (size_t)m; int c = memcmp(e, key, 8);
+            if (!c) { uint64_t go; uint32_t gl; memcpy(&go, e + 32, 8); memcpy(&gl, e + 40, 4);
+                      if (!gl || go > g_pak_n || gl > g_pak_n - go) return NULL;
+                      return blob(g_pak + go, gl, n); }
+            if (c < 0) lo = m + 1; else hi = m; }
+        return NULL; }
+    const char *d = getenv("DM_SPV_DIR"); char p[1200];
+    snprintf(p, sizeof p, "%s/b-%s/%s.gl.spv", d ? d : ".", DMSH_CHAIN, hex); return file_read(p, n);
+}
 static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
     if (pak_get(key, spv, ns, vkr, nr)) return 1;
     const char *d = getenv("DM_SPV_DIR"); char p[1200];
@@ -76,6 +92,28 @@ static void c1_store(nr_shader *s, const uint8_t *c1, uint32_t n) {   // the tra
 }
 static void patch(uint32_t **code, size_t *ns, uint32_t *(*f)(const uint32_t *, size_t, size_t *)) {
     size_t nw; uint32_t *c2 = f(*code, *ns / 4, &nw); if (c2) { free(*code); *code = c2; *ns = nw * 4; }
+}
+// The storage buffers a shader writes, from its SPIR-V: an OpStore or atomic whose pointer comes (through access chains / copies) from the buffer's variable. The
+// reflection's rw flag (.vkr "b" lines) said read-only for buffers Arceus's compute shader bc6e3004cd3db956 writes (its vertex data for the next draw), and a
+// read-only buffer at a misaligned offset is bound as a snapshot, so the writes were lost on GPUs wanting 64 / 256-byte alignment (stock Adreno, Mali)
+static void spv_written(const uint32_t *code, size_t words, uint8_t wb[256]) {
+    memset(wb, 0, 256); if (words < 5 || code[0] != 0x07230203) return;
+    uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return;
+    uint32_t *root = calloc(bound, 4), *bind = calloc(bound, 4); uint8_t *isvar = calloc(bound, 1); if (!root || !bind || !isvar) { free(root); free(bind); free(isvar); return; }
+    for (size_t i = 5; i < words; ) { uint32_t op = code[i] & 0xffff, n = code[i] >> 16; if (!n || i + n > words) break;
+        if (op == 71 && n >= 4 && code[i + 2] == 33 && code[i + 1] < bound) bind[code[i + 1]] = code[i + 3] + 1;   // OpDecorate Binding
+        else if (op == 59 && n >= 4 && code[i + 2] < bound) isvar[code[i + 2]] = 1;   // OpVariable
+        else if ((op == 65 || op == 66 || op == 67 || op == 70) && n >= 4 && code[i + 2] < bound && code[i + 3] < bound) { uint32_t b = code[i + 3]; root[code[i + 2]] = isvar[b] ? b : root[b]; }   // access chains
+        else if (op == 83 && n >= 4 && code[i + 2] < bound && code[i + 3] < bound) { uint32_t b = code[i + 3]; root[code[i + 2]] = isvar[b] ? b : root[b]; }   // OpCopyObject
+        i += n; }
+    for (size_t i = 5; i < words; ) { uint32_t op = code[i] & 0xffff, n = code[i] >> 16; if (!n || i + n > words) break;
+        uint32_t ptr = 0;
+        if (op == 62 && n >= 3) ptr = code[i + 1];   // OpStore
+        else if (op == 228 && n >= 5) ptr = code[i + 1];   // OpAtomicStore
+        else if (((op >= 229 && op <= 242) || op == 6035 || op == 5614 || op == 5615) && n >= 4) ptr = code[i + 3];   // read-modify-write atomics (float add / min / max too)
+        if (ptr && ptr < bound) { uint32_t v = isvar[ptr] ? ptr : root[ptr]; if (v && v < bound && bind[v] && bind[v] <= 256) wb[bind[v] - 1] = 1; }
+        i += n; }
+    free(root); free(bind); free(isvar);
 }
 static nr_shader *shader_load(const uint8_t key[8]) {
     char hex[17]; for (int i = 0; i < 8; i++) sprintf(hex + 2 * i, "%02x", key[i]);
@@ -121,6 +159,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
         }
         else NRED_ONCE(41, "shader %s: binding kind %s not handled (%s)", hex, k, r->name);
     }
+    { uint8_t wb[256]; spv_written(code, ns / 4, wb); for (int i = 0; i < s->nres; i++) if (s->res[i].kind == SPV_RES_SSBO && s->res[i].binding < 256 && wb[s->res[i].binding] && !s->how[i].rw) { s->how[i].rw = 1; NLOG("shader %s: storage buffer %s is written (its reflection said read-only)", hex, s->res[i].name); } }
     c1_store(s, c1 ? c1 : (const uint8_t *)"", c1n); free(c1); free(meta);
     // the patches every driver needs (nvn_spv.c): bindings moved to this stage's range, unused capabilities and clip / cull arrays dropped, image capabilities,
     // vertex outputs starting at (0, 0, 0, 1) as on the hardware
@@ -134,6 +173,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     if (st == 1) {   // DM_NR_FS_RELAXED=1 / 2 (a test, off): fragment float math 16 bits would not break marked RelaxedPrecision (Adreno and Mali run it at about twice the rate)
         static int lv = -1; if (lv < 0) { const char *e = getenv("DM_NR_FS_RELAXED"); lv = e ? atoi(e) : 0; if (lv) NLOG("fragment shaders: RelaxedPrecision level %d (DM_NR_FS_RELAXED)", lv); }
         if (lv > 0) { size_t nw; unsigned nr = 0; uint32_t *rc = spv_relaxed(code, ns / 4, lv, &nw, &nr); if (rc) { free(code); code = rc; ns = nw * 4; } } }
+    if (N.props.apiVersion < VK_API_VERSION_1_1) patch(&code, &ns, spv_to_10);   // (a Vulkan 1.0 GPU takes SPIR-V 1.0 only (VUID-VkShaderModuleCreateInfo-pCode-08737): the older engine's converter, nvn_spv.c; its variants are made from this)
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ns, .pCode = code };
     if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &s->mod)) { NLOG("[RED] shader %s: module not made", hex); free(code); free(s); return NULL; }
     if (st == 0 && (s->tf_stride[0] | s->tf_stride[1] | s->tf_stride[2] | s->tf_stride[3])) {   // transform feedback: the capture variant
@@ -146,16 +186,41 @@ static nr_shader *shader_load(const uint8_t key[8]) {
             if (!s->ptsmod) NLOG("[RED] shader %s: transform feedback point variant not made", hex);
         }
     }
-    if (st == 1) { s->code = code; s->nw = ns / 4; } else free(code);
+    // No VK_EXT_depth_clip_control (Mali: the older engine keeps it off there even where listed): NVN's GL depth (z in [-w, w]) comes from the translator's variant
+    // of each vertex shader, z remapped in the shader, with the same patches as the shader itself; GL-depth draws use it (pso_make). Missing: logged once
+    if (st == 0 && !N.clip_control) { size_t ng = 0; uint32_t *gc = spv_get_gl(key, hex, &ng);
+        if (gc && ng >= 20) {
+            { spv_res gr[64]; int ngr = 0, gst; uint32_t gls[3]; if (spv_reflect(gc, ng / 4, gr, 64, &ngr, s->glin, 32, &s->nglin, &gst, gls)) s->nglin = -1; }   // (-1: unreadable, the shader's own inputs then)
+            ng = spv_strip_unused(gc, ng / 4) * 4; ng = spv_strip_clipcull(gc, ng / 4) * 4;
+            patch(&gc, &ng, spv_image_caps); patch(&gc, &ng, spv_init_outputs);
+            if (N.props.apiVersion < VK_API_VERSION_1_1) patch(&gc, &ng, spv_to_10);   // (a Vulkan 1.0 GPU: SPIR-V 1.0, as the shader itself)
+            VkShaderModuleCreateInfo gci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ng, .pCode = gc };
+            if (nrv.vkCreateShaderModule(N.dev, &gci, NULL, &s->glmod)) { s->glmod = VK_NULL_HANDLE; NRED_ONCE(145, "shader %s: GL depth variant module not made", hex); }
+            else { s->glcode = gc; s->glnw = ng / 4; gc = NULL; } }   // (kept: its integer-read variants, vraw_module)
+        else NRED_ONCE(146, "vertex shader %s has no GL depth variant (.gl.spv): GL-depth draws keep Vulkan's depth range on this GPU", hex);
+        free(gc); }
+    if (st == 1) { s->code = code; s->nw = ns / 4; }
+    else if (st == 0) { s->vcode = code; s->vnw = ns / 4; }   // (kept: its integer-read variants, vraw_module)
+    else free(code);
     return s;
 }
+// Loads run under a lock of their own (g_shload: they share the constant bank, c1_store), not under g_shmu, so a draw finding its program or pipeline never
+// waits for a shader read from disk by the pre-build thread (nr_prewarm below)
+static pthread_mutex_t g_shload = PTHREAD_MUTEX_INITIALIZER;
+static nr_shader *shader_find(uint32_t h, const uint8_t key[8], int *found) {
+    pthread_mutex_lock(&g_shmu); nr_shader *s = NULL; *found = 0;
+    for (shent *e = g_sh[h]; e; e = e->next) if (!memcmp(e->key, key, 8)) { s = e->s; *found = 1; break; }
+    pthread_mutex_unlock(&g_shmu); return s;
+}
 static nr_shader *shader_get(const uint8_t key[8]) {
-    uint32_t h = (key[0] | key[1] << 8) & 1023;
-    pthread_mutex_lock(&g_shmu);
-    for (shent *e = g_sh[h]; e; e = e->next) if (!memcmp(e->key, key, 8)) { pthread_mutex_unlock(&g_shmu); return e->s; }
-    nr_shader *s = shader_load(key);
-    shent *e = calloc(1, sizeof *e); memcpy(e->key, key, 8); e->s = s; e->next = g_sh[h]; g_sh[h] = e;   // (a missing one is remembered too)
-    pthread_mutex_unlock(&g_shmu);
+    uint32_t h = (key[0] | key[1] << 8) & 1023; int found;
+    nr_shader *s = shader_find(h, key, &found); if (found) return s;
+    pthread_mutex_lock(&g_shload);
+    s = shader_find(h, key, &found);   // (loaded meanwhile by the other thread)
+    if (!found) { s = shader_load(key);
+        shent *e = calloc(1, sizeof *e); memcpy(e->key, key, 8); e->s = s;
+        pthread_mutex_lock(&g_shmu); e->next = g_sh[h]; g_sh[h] = e; pthread_mutex_unlock(&g_shmu); }   // (a missing one is remembered too)
+    pthread_mutex_unlock(&g_shload);
     return s;
 }
 void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode) { (void)key; (void)control; (void)code; (void)ncode; }
@@ -170,133 +235,113 @@ static VkDescriptorType desc_type(int kind) {
 }
 static nr_prog *g_progs[1024];
 // the program a draw runs: the shaders of the programs bound per stage (NVN binds programs to some stages only: a draw may combine several), made once per combination
-static nr_prog *prog_from(nr_shader *const sh[6]);
+static nr_prog *prog_make(const prog_t *const bst[6]);
+static nr_prog *prog_for(nr_shader *const shin[6]);
+// In front of it, per thread: the bound programs' serials (each nvnProgramSetShaders gives a new one, never reused: hle_nvn.c) → the result. Without it every
+// program change asked prog_key for each stage (a lock and a table lookup apiece on the phone) and shader_get (another lock): about 35 000 instructions a draw.
+// (A combination with no program, a shader missing, is remembered too: shader_get remembers a missing shader, so the answer cannot change.)
+// 8192 entries, two places each (a field frame binds a few hundred combinations: 512 single places evicted 211 of them every frame), on the heap per thread.
+typedef struct { uint64_t s[6]; nr_prog *p; int set; } prog_memo;
+enum { PM_N = 8192 };
+static __thread prog_memo *t_pm;
 nr_prog *nr_prog_get(const prog_t *const bst[6]) {
+    uint64_t s[6], h = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < 6; i++) { s[i] = bst[i] ? bst[i]->serial : 0; h = (h ^ s[i]) * 0x100000001b3ull; h ^= h >> 31; }
+    if (!t_pm && !(t_pm = calloc(PM_N, sizeof *t_pm))) return prog_make(bst);
+    prog_memo *a = &t_pm[h & (PM_N - 1)], *b = &t_pm[(h & (PM_N - 1)) ^ 1];
+    if (a->set && !memcmp(a->s, s, sizeof s)) return a->p;
+    if (b->set && !memcmp(b->s, s, sizeof s)) return b->p;
+    nr_prog *p = prog_make(bst);
+    prog_memo *m = !a->set ? a : !b->set ? b : (h >> 40 & 1) ? b : a;
+    memcpy(m->s, s, sizeof s); m->p = p; m->set = 1;
+    return p;
+}
+static nr_prog *prog_make(const prog_t *const bst[6]) {
     nr_shader *sh[6] = {0}; int any = 0;
     for (int st = 0; st < 6; st++) { if (!bst[st]) continue;   // (a program's shaders are numbered in the order the game gave them: each one's stage is its SPIR-V's)
         for (unsigned i = 0; i < 6; i++) { uint8_t key[8]; if (!prog_key(bst[st], i, key)) break; nr_shader *s = shader_get(key); if (s && s->stage == st) { sh[st] = s; any = 1; break; } } }
     if (!any) return NULL;
-    return prog_from(sh);
+    return prog_for(sh);
 }
-static nr_prog *prog_from(nr_shader *const sh[6]) {   // (one program per combination of shaders, made once)
+// the program of these per-stage shaders, made once (the render thread and the pre-build thread may ask at once: the second to finish keeps the first's, so a
+// pipeline pre-built for a program is the one the draws find)
+static nr_prog *prog_for(nr_shader *const shin[6]) {
+    nr_shader *sh[6]; memcpy(sh, shin, sizeof sh);
     uint32_t h = key_hash_p(sh) & 1023;
     pthread_mutex_lock(&g_shmu);
-    for (nr_prog *o = g_progs[h]; o; o = o->next) if (!memcmp(o->sh, sh, 6 * sizeof *sh)) { pthread_mutex_unlock(&g_shmu); return o; }
+    for (nr_prog *o = g_progs[h]; o; o = o->next) if (!memcmp(o->sh, sh, sizeof sh)) { pthread_mutex_unlock(&g_shmu); return o; }
     pthread_mutex_unlock(&g_shmu);
-    nr_prog *o = calloc(1, sizeof *o); memcpy(o->sh, sh, 6 * sizeof *sh);
+    nr_prog *o = calloc(1, sizeof *o); memcpy(o->sh, sh, sizeof sh);
     o->compute = o->sh[5] != NULL;
     VkDescriptorSetLayoutBinding b[384]; uint32_t n = 0;
     for (int st = 0; st < 6; st++) { nr_shader *s = o->sh[st]; if (!s) continue;
         for (int i = 0; i < s->nres && n < 384; i++) b[n++] = (VkDescriptorSetLayoutBinding){ s->res[i].binding + s->shift, desc_type(s->res[i].kind), s->res[i].count ? s->res[i].count : 1, s->vkstage, NULL }; }
     o->tf = o->sh[0] && (o->sh[0]->tfmod || o->sh[0]->ptsmod);
     if (o->tf) for (int k = 0; k < 4 && n < 384; k++) if (o->sh[0]->tf_stride[k]) b[n++] = (VkDescriptorSetLayoutBinding){ NR_TF_BIND + (uint32_t)k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
-    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b };
+    uint32_t nd = 0; for (uint32_t i = 0; i < n; i++) nd += b[i].descriptorCount;
+    o->push = N.maxpush && nd <= N.maxpush;   // (its descriptors pushed into the command buffer, no set: nr_exec.c desc_bind)
+    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = o->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = n, .pBindings = b };
     nrv.vkCreateDescriptorSetLayout(N.dev, &dci, NULL, &o->dsl);
     VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 20 };   // (a capture: the first vertex and each buffer's starting word)
     VkPipelineLayoutCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &o->dsl, .pushConstantRangeCount = o->tf ? 1u : 0u, .pPushConstantRanges = &pcr };
     nrv.vkCreatePipelineLayout(N.dev, &pci, NULL, &o->pl);
-    pthread_mutex_lock(&g_shmu); o->next = g_progs[h]; g_progs[h] = o; pthread_mutex_unlock(&g_shmu);
+    pthread_mutex_lock(&g_shmu);
+    for (nr_prog *e = g_progs[h]; e; e = e->next) if (!memcmp(e->sh, sh, sizeof sh)) {   // (made meanwhile by another thread: that one, ours dropped)
+        pthread_mutex_unlock(&g_shmu); nrv.vkDestroyPipelineLayout(N.dev, o->pl, NULL); nrv.vkDestroyDescriptorSetLayout(N.dev, o->dsl, NULL); free(o); return e; }
+    o->next = g_progs[h]; g_progs[h] = o; pthread_mutex_unlock(&g_shmu);
     return o;
 }
 
 // ---------- Pipelines ----------
-static VkPipelineCache g_pcache;
-// The pipeline cache on disk (the old engine's DM_VK_PCACHE path + ".nr": this renderer's pipelines, the driver's own blob): read when the first pipeline is made,
-//   written on a thread of its own after every 32 new pipelines (at most once each 15 s) and when the app goes to the background (nr_pcache_save). A pipeline the
-//   driver made before then comes from the cache in a fraction of the time: the hitches when new things first come into view are paid once, not each run.
-//   DM_NR_PCACHE=0 leaves it out. Counters: pipelines made and the time spent, for the hitch reports (nr_pso_stats)
-#include <pthread.h>
-#include <stdatomic.h>
-#include <time.h>
-static _Atomic uint64_t g_pso_made, g_pso_ns, g_pso_unsaved; static _Atomic int g_pc_saving; static uint64_t g_pc_last_ns; static size_t g_pc_disk;
-static void prewarm_start(void); static void j_save(void);
-static uint64_t pc_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-static const char *pc_path(char *b, size_t n) {
-    const char *e = getenv("DM_NR_PCACHE"); if (e && !strcmp(e, "0")) return NULL;
-    const char *p = getenv("DM_VK_PCACHE"); if (!p) return NULL; snprintf(b, n, "%s.nr", p); return b;
+// The driver's pipeline cache, kept on disk between runs: nr_pipeline_cache.bin beside the older engine's cache (DM_VK_PCACHE; DM_NR_PCACHE names it, "0": none).
+// Read at the first pipeline made, written when the app goes to the background (nr_cache_save) if it grew. A file whose header is not this GPU's and driver's
+// (vendor, device, pipelineCacheUUID) is left out: the driver starts empty and the next save replaces it.
+static VkPipelineCache g_pcache; static pthread_once_t g_pc_once = PTHREAD_ONCE_INIT; static size_t g_pc_disk; static pthread_mutex_t g_pc_mu = PTHREAD_MUTEX_INITIALIZER;
+static void prewarm_start(void);
+static int pcache_path(char *out, size_t n) {
+    const char *e = getenv("DM_NR_PCACHE"); if (e) { if (!*e || !strcmp(e, "0")) return 0; snprintf(out, n, "%s", e); return 1; }
+    const char *v = getenv("DM_VK_PCACHE"); if (!v) return 0;
+    snprintf(out, n, "%s", v); char *sl = strrchr(out, '/'); size_t at = sl ? (size_t)(sl + 1 - out) : 0;
+    snprintf(out + at, n - at, "nr_pipeline_cache.bin"); return 1;
 }
-static void pc_open(void) {
-    char pb[1100]; const char *path = pc_path(pb, sizeof pb); size_t n = 0; void *d = NULL; uint64_t t0 = pc_now();
-    if (path) { FILE *f = fopen(path, "rb"); if (f) { fseek(f, 0, SEEK_END); long l = ftell(f); rewind(f); if (l > 0 && (d = malloc((size_t)l))) n = fread(d, 1, (size_t)l, f); fclose(f); } }
+static void pcache_open(void) {
+    char path[1100]; void *d = NULL; size_t n = 0;
+    if (pcache_path(path, sizeof path)) { FILE *f = fopen(path, "rb");
+        if (f) { fseek(f, 0, SEEK_END); long l = ftell(f); rewind(f); if (l > 32) { d = malloc((size_t)l); if (d) n = fread(d, 1, (size_t)l, f); } fclose(f); }
+        if (d && n > 32) { const uint8_t *h = d; uint32_t hs, ver, ven, dev; memcpy(&hs, h, 4); memcpy(&ver, h + 4, 4); memcpy(&ven, h + 8, 4); memcpy(&dev, h + 12, 4);
+            if (hs < 32 || hs > n || ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || ven != N.props.vendorID || dev != N.props.deviceID || memcmp(h + 16, N.props.pipelineCacheUUID, 16)) {
+                NLOG("pipeline cache %s is another GPU's or driver's: not used", path); free(d); d = NULL; n = 0; } }
+        else { free(d); d = NULL; n = 0; } }
     VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = d };
-    if (nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache)) { ci.initialDataSize = 0; ci.pInitialData = NULL; nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache); n = 0; }   // (another driver's: start empty)
-    free(d); g_pc_disk = n; g_pc_last_ns = pc_now();
-    if (path) NLOG("pipeline cache: %.1f MB from %s (%.0f ms)", n / 1048576.0, path, (pc_now() - t0) / 1e6);
+    if (nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache)) { ci.initialDataSize = 0; ci.pInitialData = NULL; n = 0; nrv.vkCreatePipelineCache(N.dev, &ci, NULL, &g_pcache); }
+    free(d);
+    size_t have = 0; if (g_pcache) nrv.vkGetPipelineCacheData(N.dev, g_pcache, &have, NULL);
+    g_pc_disk = n ? have : 0;
+    if (n) NLOG("pipeline cache read: %.1f MB", n / 1048576.0);
     prewarm_start();
 }
-static void *pc_save_main(void *a) {
-    (void)a; char pb[1100]; const char *path = pc_path(pb, sizeof pb); uint64_t t0 = pc_now(); size_t n = 0;
-    if (path && g_pcache && !nrv.vkGetPipelineCacheData(N.dev, g_pcache, &n, NULL) && n && n != g_pc_disk) {
-        void *d = malloc(n);
-        if (d && !nrv.vkGetPipelineCacheData(N.dev, g_pcache, &n, d)) {
-            char tmp[1110]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
-            if (f) { int ok = fwrite(d, 1, n, f) == n; ok &= !fclose(f); if (ok && !rename(tmp, path)) { g_pc_disk = n; NLOG("pipeline cache saved: %.1f MB in %.0f ms (on its own thread)", n / 1048576.0, (pc_now() - t0) / 1e6); } } }
-        free(d); }
-    j_save();
-    atomic_store(&g_pc_saving, 0); return NULL;
+void nr_cache_save(void) {   // (the app going to the background: rsel_select.c's nvn_vk_cache_save)
+    char path[1100]; if (!g_pcache || !N.dev || !pcache_path(path, sizeof path)) return;
+    pthread_mutex_lock(&g_pc_mu);
+    size_t n = 0; void *d = NULL;
+    if (!nrv.vkGetPipelineCacheData(N.dev, g_pcache, &n, NULL) && n && n != g_pc_disk && (d = malloc(n)) && !nrv.vkGetPipelineCacheData(N.dev, g_pcache, &n, d)) {
+        char tmp[1110]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
+        if (f) { int ok = fwrite(d, 1, n, f) == n; ok &= !fclose(f); if (ok && !rename(tmp, path)) { g_pc_disk = n; NLOG("pipeline cache saved: %.1f MB", n / 1048576.0); } else remove(tmp); } }
+    free(d); pthread_mutex_unlock(&g_pc_mu);
 }
-static void pc_save_async(void) {
-    if (atomic_exchange(&g_pc_saving, 1)) return;
-    atomic_store(&g_pso_unsaved, 0); g_pc_last_ns = pc_now();
-    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &at, pc_save_main, NULL)) atomic_store(&g_pc_saving, 0);
-    pthread_attr_destroy(&at);
+// Saved during play too, on a helper thread: after each 32 new pipelines, at most once every 15 s. A run that ends without going to the background
+// (killed, crashed, force-stopped as the tests do) kept nothing before, so the next run compiled the same pipelines again on the render thread.
+// (The cache needs no lock of ours against pipelines being made: Vulkan pipeline caches are synchronized inside the driver.)
+static void *pcache_save_main(void *a) { (void)a; nr_cache_save(); return NULL; }   // (nr_cache_save takes g_pc_mu: two saves never overlap)
+static void pcache_note_new(void) {   // (pipelines are made on several threads: the count and the time are swapped atomically, so one thread starts each save)
+    static int news; static int64_t last;
+    if (__atomic_add_fetch(&news, 1, __ATOMIC_RELAXED) < 32) return;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t now = ts.tv_sec, was = __atomic_load_n(&last, __ATOMIC_RELAXED);
+    if (was && now - was < 15) return;
+    if (!__atomic_compare_exchange_n(&last, &was, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&news, 0, __ATOMIC_RELAXED);
+    pthread_t t; if (!pthread_create(&t, NULL, pcache_save_main, NULL)) pthread_detach(t);
 }
-// The pipeline list (the cache path's ".list"): each pipeline this renderer made, its key with the program as its shaders' keys. Saved with the cache; at the next start
-//   a thread of its own makes them all again (through the cache: milliseconds each), from the first pipeline on, so an area's pipelines are there before the game
-//   first draws it (the first sight of an area then costs no hitch either, after the first run). DM_NR_PREWARM=0 leaves the prewarm out
-typedef struct { char magic[4]; uint32_t ver, size, pad; } jhdr;
-typedef struct { uint8_t key[6][8]; uint8_t has, pad[7]; nr_pkey k; } jrec;
-static jrec *g_j; static size_t g_nj, g_cj; static pthread_mutex_t g_jmu = PTHREAD_MUTEX_INITIALIZER; static __thread int t_prewarm;
-static void j_add(const nr_pkey *k) {   // (a new pipeline: into the list, unless the prewarm made it from the list)
-    if (t_prewarm || !k->prog) return;
-    jrec r; memset(&r, 0, sizeof r); r.k = *k; r.k.prog = NULL;
-    for (int i = 0; i < 6; i++) if (k->prog->sh[i]) { memcpy(r.key[i], k->prog->sh[i]->key, 8); r.has |= (uint8_t)(1u << i); }
-    pthread_mutex_lock(&g_jmu);
-    if (g_nj == g_cj) { size_t c = g_cj ? g_cj * 2 : 1024; jrec *n = realloc(g_j, c * sizeof *n); if (!n) { pthread_mutex_unlock(&g_jmu); return; } g_j = n; g_cj = c; }
-    g_j[g_nj++] = r; pthread_mutex_unlock(&g_jmu);
-}
-static void j_path(char *b, size_t n) { char pb[1100]; const char *p = pc_path(pb, sizeof pb); if (p) snprintf(b, n, "%s.list", p); else b[0] = 0; }
-static void j_save(void) {
-    char path[1200]; j_path(path, sizeof path); if (!path[0]) return;
-    pthread_mutex_lock(&g_jmu); size_t n = g_nj; jrec *c = n ? malloc(n * sizeof *c) : NULL; if (c) memcpy(c, g_j, n * sizeof *c); pthread_mutex_unlock(&g_jmu);
-    if (!c) return;
-    char tmp[1210]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb");
-    if (f) { jhdr h = { { 'N', 'R', 'P', 'L' }, 1, (uint32_t)sizeof(jrec), 0 }; int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(c, sizeof *c, n, f) == n; ok &= !fclose(f); if (ok) rename(tmp, path); }
-    free(c);
-}
-static VkPipeline nr_pso_find(const nr_pkey *k);
-static void *prewarm_main(void *a) {
-    (void)a; t_prewarm = 1;
-    char path[1200]; j_path(path, sizeof path); FILE *f = path[0] ? fopen(path, "rb") : NULL; if (!f) return NULL;
-    jhdr h; if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "NRPL", 4) || h.ver != 1 || h.size != sizeof(jrec)) { fclose(f); NLOG("pipeline list %s: another version's: not used", path); return NULL; }
-    uint64_t t0 = pc_now(); size_t made = 0, skipped = 0; jrec r;
-    while (fread(&r, sizeof r, 1, f) == 1) {
-        pthread_mutex_lock(&g_jmu);   // (kept in the list: the next save writes it again)
-        if (g_nj == g_cj) { size_t c = g_cj ? g_cj * 2 : 1024; jrec *n = realloc(g_j, c * sizeof *n); if (n) { g_j = n; g_cj = c; } }
-        if (g_nj < g_cj) g_j[g_nj++] = r;
-        pthread_mutex_unlock(&g_jmu);
-        nr_shader *sh[6] = { 0 }; int ok = 1;
-        for (int i = 0; i < 6 && ok; i++) if (r.has >> i & 1) { sh[i] = shader_get(r.key[i]); ok = sh[i] != NULL; }
-        nr_prog *pr = ok ? prog_from(sh) : NULL; if (!pr) { skipped++; continue; }
-        r.k.prog = pr; if (nr_pso_find(&r.k)) made++; else skipped++;
-    }
-    fclose(f);
-    NLOG("pipeline prewarm: %zu pipelines made again in %.0f ms on its own thread (%zu skipped: a shader no longer there)", made, (pc_now() - t0) / 1e6, skipped);
-    return NULL;
-}
-static void prewarm_start(void) {
-    const char *e = getenv("DM_NR_PREWARM"); if (e && !strcmp(e, "0")) return;
-    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &at, prewarm_main, NULL); pthread_attr_destroy(&at);
-}
-void nr_pcache_save(void);
-void nr_pcache_save(void) { if (g_pcache && !atomic_exchange(&g_pc_saving, 1)) pc_save_main(NULL); }   // (the app going to the background: written now)
-// once a frame (nr_exec_frame_end): pipelines made since the last save are written once 15 s have passed, even when no new one comes after them (an area's burst
-//   came within 15 s of the last save and nothing followed: it was never saved, and the next start made all 257 of Route 4's again, 3 s at the load's end)
-void nr_pcache_tick(void) { if (g_pcache && atomic_load(&g_pso_unsaved) && pc_now() - g_pc_last_ns > 15000000000ull) pc_save_async(); }
-void nr_pso_stats(uint64_t *made, uint64_t *ns);
-void nr_pso_stats(uint64_t *made, uint64_t *ns) { *made = atomic_load(&g_pso_made); *ns = atomic_load(&g_pso_ns); }
 static VkBlendFactor bfac(int f) {
     switch (f) { case 1: return VK_BLEND_FACTOR_ZERO; case 2: return VK_BLEND_FACTOR_ONE; case 3: return VK_BLEND_FACTOR_SRC_COLOR; case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
         case 5: return VK_BLEND_FACTOR_SRC_ALPHA; case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; case 7: return VK_BLEND_FACTOR_DST_ALPHA; case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
@@ -318,12 +363,7 @@ static VkBlendOp bop(int e) { switch (e) { case 2: return VK_BLEND_OP_SUBTRACT; 
 // IDs and packed normals). A variant per shader, dropped inputs and integer targets, kept
 typedef struct fvar { nr_shader *fs; uint64_t drop; uint32_t um, sm; VkShaderModule m; struct fvar *next; } fvar;
 static fvar *g_fvars;
-static VkShaderModule frag_module_locked(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]);
-static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {   // (the variant list is shared with the prewarm's thread)
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
-    VkShaderModule m = frag_module_locked(fs, written, cfmt); pthread_mutex_unlock(&mu); return m;
-}
-static VkShaderModule frag_module_locked(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {
+static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {
     uint64_t drop = fs->in_mask & ~written; uint32_t um = 0, sm = 0;
     for (int i = 0; i < 8; i++) { int c = cfmt[i] ? nr_fmt_is_int((VkFormat)cfmt[i]) : 0; if (c && fs->out_cls[i] == 0) { if (c == 1) um |= 1u << i; else sm |= 1u << i; } }
     if ((!drop && !um && !sm) || !fs->code) return fs->mod;
@@ -337,13 +377,50 @@ static VkShaderModule frag_module_locked(nr_shader *fs, uint64_t written, const 
     fvar *v = calloc(1, sizeof *v); v->fs = fs; v->drop = drop; v->um = um; v->sm = sm; v->m = m; v->next = g_fvars; g_fvars = v;
     return m;
 }
+// a vertex format of the same size and components in the numeric type an input wants (0 float, 1 unsigned, 2 signed); as it is when there is none
+static VkFormat vfmt_class(VkFormat f, int cls) {
+    if (f >= VK_FORMAT_R32_UINT && f <= VK_FORMAT_R32G32B32A32_SFLOAT) { int fi = (int)(f - VK_FORMAT_R32_UINT), base = fi / 3 * 3, want = cls == 0 ? 2 : cls == 1 ? 0 : 1; return (VkFormat)(VK_FORMAT_R32_UINT + base + want); }
+    static const VkFormat U[] = { VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16A16_UINT };
+    static const VkFormat I[] = { VK_FORMAT_R8_SINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8B8_SINT, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_R16_SINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R16G16B16A16_SINT };
+    for (int i = 0; i < 8; i++) if (U[i] == f || I[i] == f) return cls == 1 ? U[i] : cls == 2 ? I[i] : f;
+    return f;
+}
+static int vfmt_int(VkFormat f) {   // 1 an 8 / 16-bit UINT vertex format, 2 SINT, 0 other
+    switch (f) { case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT:
+                 case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT: return 1;
+                 case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT:
+                 case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT: return 2; default: return 0; }
+}
+// 8 / 16-bit integer vertex formats under float shader inputs (no format hands a float input the same bits): read as integers and bitcast in the vertex shader
+// (nvn_spv.c spv_vin_raw), as the older engine does on Arm's GPUs (nvn_vk.c intbits: the Mali white picture); DM_VK_VFMT_INTBITS=1 / 0 on any GPU / off
+static int intbits_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_VFMT_INTBITS"); v = e && *e ? *e != '0' : N.props.vendorID == 0x13B5;
+    NLOG("vertex attributes: 8 / 16-bit integer formats under float inputs %s", v ? "read as integers and bitcast in the vertex shader" : "left as they are (Arm's GPUs only; DM_VK_VFMT_INTBITS=1 on any)"); } return v; }
+static VkShaderModule vraw_module(nr_shader *vs, int gl, uint32_t um, uint32_t sm) {   // (under g_vrmu: pipelines are made on several threads)
+    static pthread_mutex_t g_vrmu = PTHREAD_MUTEX_INITIALIZER; VkShaderModule m = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_vrmu);
+    for (int i = 0; i < vs->nvraw; i++) if (vs->vraw[i].um == um && vs->vraw[i].sm == sm && vs->vraw[i].gl == gl) { m = vs->vraw[i].m; pthread_mutex_unlock(&g_vrmu); return m; }
+    const uint32_t *c = gl ? vs->glcode : vs->vcode; size_t cw = gl ? vs->glnw : vs->vnw, nw = 0; uint32_t *rc = c ? spv_vin_raw(c, cw, 0, um, sm, &nw) : NULL;
+    if (rc) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = rc }; if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = VK_NULL_HANDLE; free(rc); }
+    if (!m) NRED_ONCE(147, "vertex shader %s: integer-read variant not made: the integer formats read as they are", vs->hex);
+    if (vs->nvraw < 8) { vs->vraw[vs->nvraw].um = um; vs->vraw[vs->nvraw].sm = sm; vs->vraw[vs->nvraw].gl = gl; vs->vraw[vs->nvraw++].m = m; }
+    pthread_mutex_unlock(&g_vrmu);
+    return m;
+}
 static VkPipeline pso_make(const nr_pkey *k) {
     nr_prog *pr = k->prog; nr_shader *vs = pr->sh[0], *fs = k->tfcap ? NULL : pr->sh[1];   // (a capture never runs the game's fragment shader)
     if (!vs) return VK_NULL_HANDLE;
+    int glv = !k->tfcap && !N.clip_control && !k->depth_zero && vs->glmod && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];   // (the vertex stage's GL-depth variant, chosen below)
+    const spv_input *vin = glv && vs->nglin > 0 ? vs->glin : vs->in; int nvin = glv && vs->nglin > 0 ? vs->nglin : vs->nin;   // (the inputs of the vertex code used)
+    uint32_t raw_u = 0, raw_s = 0;   // (locations whose integer format goes under a float input: the integer-read variant)
     VkVertexInputBindingDescription vb[17]; VkVertexInputAttributeDescription va[32]; VkVertexInputBindingDivisorDescriptionEXT vd[16]; uint32_t nvb = 0, nva = 0, nvd = 0, have = 0;
     for (uint32_t loc = 0; loc < 32; loc++) { if (!k->attr[loc].used) continue;
         uint32_t b = k->attr[loc].bind;
-        va[nva++] = (VkVertexInputAttributeDescription){ loc, b, (VkFormat)k->attr[loc].fmt, b == 16 ? 0 : k->attr[loc].off };
+        VkFormat af = (VkFormat)k->attr[loc].fmt;
+        for (int i = 0; i < nvin; i++) if (vin[i].location == loc) {
+            if (glv) af = vfmt_class(af, vin[i].sclass);   // (the variant's own input types)
+            int ik = vfmt_int(af); if (vin[i].sclass == 0 && ik && !k->tfcap && intbits_on()) { if (ik == 1) raw_u |= 1u << loc; else raw_s |= 1u << loc; }
+            break; }
+        va[nva++] = (VkVertexInputAttributeDescription){ loc, b, af, b == 16 ? 0 : k->attr[loc].off };
         if (have >> b & 1) continue; have |= 1u << b;
         vb[nvb++] = (VkVertexInputBindingDescription){ b, b == 16 ? 0 : k->stride[b], b != 16 && k->attr[loc].inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
         if (b != 16 && k->attr[loc].inst && k->attr[loc].div > 1) { if (N.divisor) vd[nvd++] = (VkVertexInputBindingDivisorDescriptionEXT){ b, k->attr[loc].div }; else NRED_ONCE(43, "instance divisor without VK_EXT_vertex_attribute_divisor"); } }
@@ -391,7 +468,10 @@ static VkPipeline pso_make(const nr_pkey *k) {
     } else
     for (int i = 0; i < 5; i++) { nr_shader *s = pr->sh[i]; if (!s || (i == 1 && k->discard)) continue;
         if ((i == 2 && !N.geom) || ((i == 3 || i == 4) && !N.tess)) { NRED_ONCE(44, "a program with a geometry / tessellation stage this device lacks: not drawn"); return VK_NULL_HANDLE; }
-        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = i == 1 ? frag_module(s, written, k->cfmt) : s->mod, .pName = "main" }; }
+        VkShaderModule m = i == 1 ? frag_module(s, written, k->cfmt) : s->mod;
+        if (i == 0 && glv) m = s->glmod;   // (GL depth on a GPU without clip control: the vertex stage's variant)
+        if (i == 0 && (raw_u | raw_s)) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s); if (rm) m = rm; }   // (its integer-read variant)
+        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main" }; }
     VkPipelineTessellationStateCreateInfo ts = { .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = 3 };
     VkFormat dsf = (VkFormat)k->dfmt;
     VkPipelineRenderingCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ncb, .pColorAttachmentFormats = cf,
@@ -402,15 +482,12 @@ static VkPipeline pso_make(const nr_pkey *k) {
         uint32_t kc[8] = { 0 }; for (uint32_t i = 0; i < ncb; i++) kc[i] = (uint32_t)cf[i];
         gi.pNext = NULL; gi.subpass = 0; gi.renderPass = nr_rp_compat(kc, ncb, (uint32_t)dsf, (uint32_t)ms.rasterizationSamples);
         if (!gi.renderPass) return VK_NULL_HANDLE; }
-    if (!g_pcache) pc_open();
-    uint64_t pt0 = pc_now();
+    pthread_once(&g_pc_once, pcache_open);
     VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, g_pcache, 1, &gi, NULL, &p);
-    atomic_fetch_add(&g_pso_made, 1); atomic_fetch_add(&g_pso_ns, pc_now() - pt0);
-    if (atomic_fetch_add(&g_pso_unsaved, 1) + 1 >= 32 && pc_now() - g_pc_last_ns > 15000000000ull) pc_save_async();
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
     return p;
 }
-typedef struct pent { nr_pkey k; VkPipeline p; struct pent *next; } pent;
+typedef struct pent { nr_pkey k; VkPipeline p; int pending; struct pent *next; } pent;   // (pending: a worker is making it, async_push)
 enum { PHASH = 8192 };
 static pent *g_ps[PHASH];
 _Static_assert(sizeof(nr_pkey) % 8 == 0, "nr_pkey is hashed 8 bytes at a time");
@@ -420,28 +497,215 @@ static uint32_t key_hash(const nr_pkey *k) {   // (8 bytes a step: the key is ~7
     return (uint32_t)(h ^ h >> 32);
 }
 static uint64_t g_npso;
+// Pipelines made and the time spent making them, for the game layer's long-frame log (hle_nvn.c "new pipelines N, X ms": rsel_select.c's mtl_create_stats /
+// mtl_create_ns). Before these the native renderer left the log's numbers unset (garbage). No shader libraries here: lib is always 0.
+static uint64_t g_pso_made, g_pso_ns;
+static uint64_t pso_clock(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static __thread int t_prewarm;          // (the pre-build thread: its pipelines are not the frame's, and they are in the list already)
+static void pso_count(uint64_t t0) { if (t_prewarm) return; __atomic_add_fetch(&g_pso_ns, pso_clock() - t0, __ATOMIC_RELAXED); __atomic_add_fetch(&g_pso_made, 1, __ATOMIC_RELAXED); }
+void nr_create_stats(uint64_t *lib, uint64_t *pso) { if (lib) *lib = 0; if (pso) *pso = __atomic_load_n(&g_pso_made, __ATOMIC_RELAXED); }
+void nr_create_ns(uint64_t *lib, uint64_t *pso) { if (lib) *lib = 0; if (pso) *pso = __atomic_load_n(&g_pso_ns, __ATOMIC_RELAXED); }
+void nr_pso_stats(uint64_t *made, uint64_t *ns);   // (gr_exec.c: how much of a long submission was new pipelines)
+void nr_pso_stats(uint64_t *made, uint64_t *ns) { *made = __atomic_load_n(&g_pso_made, __ATOMIC_RELAXED); *ns = __atomic_load_n(&g_pso_ns, __ATOMIC_RELAXED); }
 static VkPipeline nr_pso_find(const nr_pkey *k);
 static __thread nr_pkey t_lastk; static __thread VkPipeline t_lastp; static __thread int t_last_ok;   // (the last pipeline this thread got: most draws repeat the state before them)
 VkPipeline nr_pso_get(const nr_pkey *k) {
     if (t_last_ok && !memcmp(&t_lastk, k, sizeof *k)) return t_lastp;
-    VkPipeline r = nr_pso_find(k); t_lastk = *k; t_lastp = r; t_last_ok = 1; return r;
+    VkPipeline r = nr_pso_find(k);
+    if (r) { t_lastk = *k; t_lastp = r; t_last_ok = 1; }   // (a pipeline still being made is not remembered: asked again next time)
+    return r;
+}
+// ---------- The pipeline list and the pre-build (nr_pipelines.bin beside the pipeline cache; DM_NR_PLIST=<path>, "0": off) ----------
+// Why: entering the field on the S25+ built 258 pipelines and loaded their shaders inside one 288 ms frame (fix22, 12-01; the older engine's frame there was
+// 73 ms: it builds its list at boot). Each pipeline made in play is written here as its shaders' keys and its state (no game code: hashes and Vulkan state);
+// at the next start a thread of low priority loads those shaders and makes those pipelines while the game boots, so the draws find them made. The record holds
+// sizeof(nr_pkey) as its version: a build with another key layout reads nothing and starts a new list.
+typedef struct { uint32_t magic, ver; uint8_t sk[6][8]; uint8_t has, pad_[7]; nr_pkey k; } plist_rec;
+enum { PLIST_MAGIC = 0x4c50524eu };   // "NRPL"
+
+static FILE *g_plf; static pthread_mutex_t g_plmu = PTHREAD_MUTEX_INITIALIZER; static int g_pl_off;
+static int plist_path(char *out, size_t n) {
+    const char *e = getenv("DM_NR_PLIST"); if (e) { if (!*e || !strcmp(e, "0")) return 0; snprintf(out, n, "%s", e); return 1; }
+    char pc[1100]; if (!pcache_path(pc, sizeof pc)) return 0;
+    char *sl = strrchr(pc, '/'); size_t at = sl ? (size_t)(sl + 1 - pc) : 0; snprintf(out, n, "%.*snr_pipelines.bin", (int)at, pc); return 1;
+}
+// The list in memory (read whole at the start, before anything is added) and a set of its records' hashes: a pipeline already listed is not written again,
+// even when the draws make it before the pre-build gets to it (a run then added a third of the list again on the PC)
+static plist_rec *g_pl; static size_t g_npl;
+static uint64_t *g_plset; static size_t g_plcap, g_plused;
+static uint64_t rec_hash(const plist_rec *r) { const uint8_t *b = (const uint8_t *)r; uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < sizeof *r; i++) { h ^= b[i]; h *= 0x100000001b3ull; } return h ? h : 1; }
+static int plset_add(uint64_t h) {   // 1: added; 0: there already (under g_plmu)
+    if (g_plused * 2 >= g_plcap) { size_t nc = g_plcap ? g_plcap * 2 : 8192; uint64_t *ns = calloc(nc, 8); if (!ns) return 1;
+        for (size_t i = 0; i < g_plcap; i++) if (g_plset[i]) { size_t j = g_plset[i] & (nc - 1); while (ns[j]) j = (j + 1) & (nc - 1); ns[j] = g_plset[i]; }
+        free(g_plset); g_plset = ns; g_plcap = nc; }
+    size_t j = h & (g_plcap - 1); while (g_plset[j]) { if (g_plset[j] == h) return 0; j = (j + 1) & (g_plcap - 1); }
+    g_plset[j] = h; g_plused++; return 1;
+}
+static void rec_of(plist_rec *r, const nr_pkey *k) {
+    memset(r, 0, sizeof *r); r->magic = PLIST_MAGIC; r->ver = (uint32_t)sizeof(nr_pkey);
+    for (int st = 0; st < 6; st++) if (k->prog->sh[st]) { memcpy(r->sk[st], k->prog->sh[st]->key, 8); r->has |= (uint8_t)(1u << st); }
+    r->k = *k; r->k.prog = NULL;
+}
+static void plist_add(const nr_pkey *k) {
+    if (t_prewarm || g_pl_off || !k->prog) return;
+    plist_rec r; rec_of(&r, k); uint64_t h = rec_hash(&r);
+    pthread_mutex_lock(&g_plmu);
+    if (plset_add(h)) {
+        if (!g_plf) { char p[1200]; if (!plist_path(p, sizeof p) || !(g_plf = fopen(p, "ab"))) g_pl_off = 1; }
+        if (g_plf) { fwrite(&r, sizeof r, 1, g_plf); fflush(g_plf); } }
+    pthread_mutex_unlock(&g_plmu);
+}
+static VkPipeline nr_pso_find(const nr_pkey *k);
+static int g_prewarm_live;   // (pre-build threads still running)
+static void *prewarm_main(void *a) {
+    (void)a; t_prewarm = 1;
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);   // (below the game's and the render thread's)
+#endif
+    static uint64_t t0; static size_t next; static unsigned made, live; if (!t0) __atomic_store_n(&t0, pso_clock(), __ATOMIC_RELAXED);
+    for (;;) { size_t i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED); if (i >= g_npl) break;   // (the list shared by the pre-build threads)
+        plist_rec r = g_pl[i]; nr_shader *sh[6] = {0}; int ok = 1;
+        for (int st = 0; st < 6; st++) if (r.has >> st & 1) { sh[st] = shader_get(r.sk[st]); if (!sh[st] || sh[st]->stage != st) ok = 0; }
+        if (!ok) continue;
+        if (N.props.limits.maxVertexInputBindings <= 16) {   // (a list made where constant attributes sit at binding 16: here, the first free stream, as the draw picks it, nr_exec.c const_bind)
+            uint32_t used = 0; int cst = 0; for (int l = 0; l < 32; l++) if (r.k.attr[l].used) { if (r.k.attr[l].bind == 16) cst = 1; else used |= 1u << r.k.attr[l].bind; }
+            uint32_t b = 0; while (b < N.props.limits.maxVertexInputBindings && (used >> b & 1)) b++;
+            if (cst && b < N.props.limits.maxVertexInputBindings) for (int l = 0; l < 32; l++) if (r.k.attr[l].used && r.k.attr[l].bind == 16) r.k.attr[l].bind = (uint8_t)b; }
+        r.k.prog = prog_for(sh);
+        uint64_t before = __atomic_load_n(&g_npso, __ATOMIC_RELAXED);
+        nr_pso_find(&r.k);
+        if (__atomic_load_n(&g_npso, __ATOMIC_RELAXED) != before) __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
+    }
+    if (__atomic_sub_fetch(&g_prewarm_live, 1, __ATOMIC_ACQ_REL) == 0) {   // (the last thread out: the record, the list freed)
+        NLOG("pipelines pre-built: %u made of %zu listed (the rest the draws made first), %.0f ms", made, g_npl, (pso_clock() - t0) / 1e6);
+        free(g_pl); g_pl = NULL; g_npl = 0; }
+    (void)live;
+    return NULL;
+}
+// a list file's records into g_pl (new ones only: the set, plset_add). -1: another build's records, else how many taken
+static long plist_load(const char *p, size_t *n, size_t *cap, size_t *dup) {
+    FILE *f = fopen(p, "rb"); if (!f) return 0; plist_rec r; long got = 0;
+    while (fread(&r, sizeof r, 1, f) == 1) {
+        if (r.magic != PLIST_MAGIC || r.ver != sizeof(nr_pkey)) { fclose(f); return -1; }
+        pthread_mutex_lock(&g_plmu); int fresh = plset_add(rec_hash(&r)); pthread_mutex_unlock(&g_plmu);
+        if (!fresh) { (*dup)++; continue; }
+        if (*n == *cap) { *cap = *cap ? *cap * 2 : 1024; plist_rec *nl = realloc(g_pl, *cap * sizeof *nl); if (!nl) break; g_pl = nl; }
+        g_pl[(*n)++] = r; got++; }
+    fclose(f); return got;
+}
+// The shipped list (Galaxy-Android's shader manifest; here the cooked one, made offline from the game's own materials and passes): nr_pipelines_seed.bin beside
+// the shader pack (DM_SPV_PAK), or DM_NR_PLIST_SEED=<path> ("0": none). Read-only; pre-built with this device's own list, and its pipelines are never written
+// to that list again (they are in the set). A seed of another key layout is left out (logged)
+static int seed_path(char *out, size_t n) {
+    const char *e = getenv("DM_NR_PLIST_SEED"); if (e) { if (!*e || !strcmp(e, "0")) return 0; snprintf(out, n, "%s", e); return 1; }
+    const char *pk = getenv("DM_SPV_PAK"); if (!pk) return 0;
+    snprintf(out, n, "%s", pk); char *sl = strrchr(out, '/'); size_t at = sl ? (size_t)(sl + 1 - out) : 0; snprintf(out + at, n - at, "nr_pipelines_seed.bin"); return 1;
+}
+static void prewarm_start(void) {   // (from pcache_open: the cache is read first, so the pre-build finds what it holds)
+    char p[1200]; if (!plist_path(p, sizeof p)) { g_pl_off = 1; return; }
+    size_t n = 0, cap = 0, dup = 0; long own = plist_load(p, &n, &cap, &dup), seed = 0;
+    if (own < 0) { NLOG("pipeline list %s is another build's: started again", p); pthread_mutex_lock(&g_plmu); g_plf = fopen(p, "wb"); if (!g_plf) g_pl_off = 1; pthread_mutex_unlock(&g_plmu); }
+    char sp[1200]; if (seed_path(sp, sizeof sp)) { seed = plist_load(sp, &n, &cap, &dup);
+        if (seed < 0) NLOG("[RED] shipped pipeline list %s is another build's (key layout): not used", sp); else if (seed) NLOG("shipped pipeline list %s: %ld pipelines", sp, seed); }
+    g_npl = n;
+    if (n) NLOG("pipeline list: %zu pipelines to pre-build (%ld this device's, %ld shipped)%s", n, own > 0 ? own : 0L, seed > 0 ? seed : 0L, dup ? " (repeats left out)" : "");
+    if (!n) return;
+    if (getenv("DM_NR_PREWARM") && !strcmp(getenv("DM_NR_PREWARM"), "0")) { NLOG("pipelines: no pre-build (DM_NR_PREWARM=0)"); return; }
+    // (DM_NR_PREWARM_THREADS, default 2: Galaxy-Android compiles on 4 at boot; ours run below the game's priority, so two keep the game's cores free)
+    int nt = 2; { const char *e = getenv("DM_NR_PREWARM_THREADS"); if (e && atoi(e) > 0 && atoi(e) <= 8) nt = atoi(e); }
+    __atomic_store_n(&g_prewarm_live, nt, __ATOMIC_RELEASE);
+    for (int i = 0; i < nt; i++) { pthread_t t; if (!pthread_create(&t, NULL, prewarm_main, NULL)) pthread_detach(t); else __atomic_sub_fetch(&g_prewarm_live, 1, __ATOMIC_ACQ_REL); }
+}
+// ---------- Pipelines made off the render thread (as Galaxy-Android does: a miss never stalls a frame) ----------
+// A pipeline the draws need and nobody made yet is queued for a worker of low priority; the draw is left out meanwhile (the "placeholder": a generic pipeline
+// would draw the game's real shaders' work wrong, so nothing for the frame or two it takes), and the entry says "being made" so the same key is not queued
+// twice. The worker makes it, puts it in place and writes it into the list for the next start (nr_pipelines.bin, pre-built at boot). Captures (their results are
+// read back) and the pre-build thread make theirs at once. Every 10 s: made in the background, draws left out. DM_NR_ASYNC_PSO=1 / 0 (default: on Android)
+static int async_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ASYNC_PSO");
+#ifdef __ANDROID__
+    v = !(e && !strcmp(e, "0"));
+#else
+    v = e && atoi(e) > 0;   // (PC golden checks: every draw drawn, pictures comparable)
+#endif
+    NLOG("pipelines: %s (DM_NR_ASYNC_PSO)", v ? "a missing one made by a worker, its draws left out until it is there" : "made when first needed, on the drawing thread"); } return v; }
+static pthread_mutex_t g_aq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_aq_cv = PTHREAD_COND_INITIALIZER;
+static nr_pkey *g_aq; static unsigned g_aq_head, g_aq_tail; enum { AQN = 1024 };
+static uint64_t g_async_made, g_async_skipped;
+static void pso_publish(uint32_t h, const nr_pkey *k, VkPipeline p);
+static void *async_main(void *a) {
+    (void)a; t_prewarm = 2;   // (2: not the pre-build, but its pipelines are not the frame's either: pso_count leaves them out)
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+#endif
+    for (;;) {
+        pthread_mutex_lock(&g_aq_mu); while (g_aq_head == g_aq_tail) pthread_cond_wait(&g_aq_cv, &g_aq_mu);
+        nr_pkey k = g_aq[g_aq_head % AQN]; g_aq_head++; pthread_mutex_unlock(&g_aq_mu);
+        VkPipeline p = pso_make(&k);
+        pso_publish(key_hash(&k) % PHASH, &k, p);
+        __atomic_add_fetch(&g_async_made, 1, __ATOMIC_RELAXED);
+        if (p) { pcache_note_new(); t_prewarm = 0; plist_add(&k); t_prewarm = 2; }
+    }
+    return NULL;
+}
+static int async_push(const nr_pkey *k) {   // 1: queued (0: the queue is full or no worker: made here)
+    static int started; static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&smu);
+    if (!started) { started = 1; g_aq = calloc(AQN, sizeof *g_aq); pthread_t t; if (!g_aq || pthread_create(&t, NULL, async_main, NULL)) { free(g_aq); g_aq = NULL; } else pthread_detach(t); }
+    pthread_mutex_unlock(&smu);
+    if (!g_aq) return 0;
+    pthread_mutex_lock(&g_aq_mu); int ok = g_aq_tail - g_aq_head < AQN; if (ok) { g_aq[g_aq_tail % AQN] = *k; g_aq_tail++; pthread_cond_signal(&g_aq_cv); } pthread_mutex_unlock(&g_aq_mu);
+    return ok;
+}
+static void async_report(void) {
+    static uint64_t last; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec;
+    if (!last) { last = now; return; } if (now - last < 10) return; last = now;
+    uint64_t m = __atomic_exchange_n(&g_async_made, 0, __ATOMIC_RELAXED), s = __atomic_exchange_n(&g_async_skipped, 0, __ATOMIC_RELAXED);
+    if (m || s) NLOG("pipelines made in the background in 10 s: %llu, draws left out waiting for one: %llu", (unsigned long long)m, (unsigned long long)s);
+}
+// the made pipeline (or none) into its entry: the one the draws found "being made", else a new entry (the synchronous route)
+static void pso_publish(uint32_t h, const nr_pkey *k, VkPipeline p) {
+    pthread_mutex_lock(&g_shmu);
+    for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) {
+        if (__atomic_load_n(&e->pending, __ATOMIC_ACQUIRE)) { __atomic_store_n(&e->p, p, __ATOMIC_RELEASE); __atomic_store_n(&e->pending, 0, __ATOMIC_RELEASE); }
+        else if (p) nrv.vkDestroyPipeline(N.dev, p, NULL);   // (made meanwhile on another route: that one)
+        pthread_mutex_unlock(&g_shmu); return; }
+    pent *e = calloc(1, sizeof *e); e->k = *k; e->p = p; e->next = g_ps[h]; g_ps[h] = e; g_npso++;
+    pthread_mutex_unlock(&g_shmu);
 }
 static VkPipeline nr_pso_find(const nr_pkey *k) {
     uint32_t h = key_hash(k) % PHASH;
     pthread_mutex_lock(&g_shmu);
-    for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) { pthread_mutex_unlock(&g_shmu); return e->p; }
+    for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) {
+        int pend = __atomic_load_n(&e->pending, __ATOMIC_ACQUIRE); VkPipeline p = __atomic_load_n(&e->p, __ATOMIC_ACQUIRE); pthread_mutex_unlock(&g_shmu);
+        if (pend && !t_prewarm) { __atomic_add_fetch(&g_async_skipped, 1, __ATOMIC_RELAXED); async_report(); }
+        return pend ? VK_NULL_HANDLE : p; }
+    if (!t_prewarm && !k->tfcap && async_on()) {   // a miss on a drawing thread: the worker makes it, this draw is left out
+        pent *e = calloc(1, sizeof *e); e->k = *k; e->pending = 1; e->next = g_ps[h]; g_ps[h] = e; g_npso++;
+        pthread_mutex_unlock(&g_shmu);
+        if (async_push(k)) { __atomic_add_fetch(&g_async_skipped, 1, __ATOMIC_RELAXED); async_report(); return VK_NULL_HANDLE; }
+        VkPipeline p = pso_make(k); pso_publish(h, k, p); if (p) { pcache_note_new(); plist_add(k); } return p;   // (queue full: made here)
+    }
     pthread_mutex_unlock(&g_shmu);
+    uint64_t t0 = pso_clock();
     VkPipeline p = pso_make(k);
-    if (p) j_add(k);
     pent *e = calloc(1, sizeof *e); e->k = *k; e->p = p;
-    pthread_mutex_lock(&g_shmu); e->next = g_ps[h]; g_ps[h] = e; g_npso++; pthread_mutex_unlock(&g_shmu);
+    pthread_mutex_lock(&g_shmu);
+    for (pent *o = g_ps[h]; o; o = o->next) if (!memcmp(&o->k, k, sizeof *k)) {   // (made meanwhile by the other thread: that one)
+        pthread_mutex_unlock(&g_shmu); if (p) nrv.vkDestroyPipeline(N.dev, p, NULL); free(e); return o->p; }
+    e->next = g_ps[h]; g_ps[h] = e; g_npso++; pthread_mutex_unlock(&g_shmu);
+    pso_count(t0);
+    if (p) { pcache_note_new(); plist_add(k); }
     return p;
 }
 VkPipeline nr_cpso_get(nr_prog *pr) {
     if (pr->cpipe || !pr->sh[5]) return pr->cpipe;
     VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pr->pl,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = pr->sh[5]->mod, .pName = "main" } };
-    if (!g_pcache) pc_open();
+    pthread_once(&g_pc_once, pcache_open);
+    uint64_t t0 = pso_clock();
     if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &pr->cpipe)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); pr->cpipe = VK_NULL_HANDLE; }
+    pso_count(t0);
     return pr->cpipe;
 }
+// a capture's program: its vertex shader alone (the capture runs only that stage; the fragment shader the game left bound made one capture many pipeline keys)
+nr_prog *nr_prog_of_vs(nr_shader *vs) { nr_shader *sh[6] = { vs, NULL, NULL, NULL, NULL, NULL }; return vs ? prog_for(sh) : NULL; }

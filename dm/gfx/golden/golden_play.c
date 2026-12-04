@@ -127,6 +127,35 @@ static void subm_replay(const uint8_t *d) {   // one recorded submission through
     for (uint32_t k = 0; k < s.n; k++) { mtl_exec_rest(h + k + 1, (int)(s.n - k - 1)); mtl_exec((const uint8_t *)(uintptr_t)h[k]); }
     mtl_exec_rest(NULL, 0); mtl_sub_commit(); mtl_finish();
 }
+// ---------- Simulated GPUs (dm/gfx/tests/simdev: lavapipe behind the Khronos profiles layer pretending to be a phone's GPU) ----------
+// The layer says a feature is there when the phone has it, but the device made is lavapipe's: a feature only the phone has fails vkCreateDevice. DM_SIMGAP=1:
+// the native renderer's device features (nr_core.c calls this just before vkCreateDevice) are checked against lavapipe opened directly, and the ones it lacks
+// are left off, each named once ("SIMGAP"), as simdev's t_vkdev does. Test only: the app has no such function.
+#include <dlfcn.h>
+#include <vulkan/vulkan.h>
+void nr_test_device_info(VkDeviceCreateInfo *ci) {
+    if (!getenv("DM_SIMGAP")) return;
+    const char *icd = getenv("VK_ICD_FILENAMES"); char lib[512] = "libvulkan_lvp.so";
+    if (icd) { FILE *f = fopen(icd, "r"); char j[4096] = ""; if (f) { size_t n = fread(j, 1, sizeof j - 1, f); j[n] = 0; fclose(f); }
+        char *p = strstr(j, "\"library_path\""); if (p && (p = strchr(p + 14, '"'))) { char *e = strchr(p + 1, '"'); if (e && e - p - 1 < (long)sizeof lib) { memcpy(lib, p + 1, (size_t)(e - p - 1)); lib[e - p - 1] = 0; } } }
+    void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL); if (!h) { printf("SIMGAP lavapipe %s not opened: no filter\n", lib); return; }
+    PFN_vkGetInstanceProcAddr gi = (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr"); if (!gi) return;
+    VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai }; VkInstance in;
+    if (((PFN_vkCreateInstance)gi(NULL, "vkCreateInstance"))(&ici, NULL, &in)) return;
+    uint32_t n = 1; VkPhysicalDevice pd; ((PFN_vkEnumeratePhysicalDevices)gi(in, "vkEnumeratePhysicalDevices"))(in, &n, &pd); if (!n) return;
+    PFN_vkGetPhysicalDeviceFeatures2 f2fn = (PFN_vkGetPhysicalDeviceFeatures2)gi(in, "vkGetPhysicalDeviceFeatures2");
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)ci->pNext; s; s = s->pNext) {   // each feature structure: lavapipe's own copy, and ours ANDed with it
+        static unsigned char q[2048]; memset(q, 0, sizeof q); VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        VkBool32 *have, *b; size_t nb;
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) { f2fn(pd, &f2); have = (VkBool32 *)&f2.features; b = (VkBool32 *)&((VkPhysicalDeviceFeatures2 *)s)->features; nb = sizeof(VkPhysicalDeviceFeatures) / 4; }
+        else { ((VkBaseOutStructure *)q)->sType = s->sType; f2.pNext = q; f2fn(pd, &f2); have = (VkBool32 *)((VkBaseOutStructure *)q + 1); b = (VkBool32 *)(s + 1);
+            nb = s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES ? (sizeof(VkPhysicalDeviceVulkan11Features) - sizeof(VkBaseOutStructure)) / 4
+               : s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES ? (sizeof(VkPhysicalDeviceVulkan12Features) - sizeof(VkBaseOutStructure)) / 4
+               : s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ? (sizeof(VkPhysicalDeviceVulkan13Features) - sizeof(VkBaseOutStructure)) / 4 : 1; }
+        for (size_t i = 0; i < nb; i++) if (b[i] && !have[i]) { b[i] = VK_FALSE; printf("SIMGAP feature structure %d member %zu: the profile has it, lavapipe has not (not enabled)\n", (int)s->sType, i); }
+    }
+}
 int main(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *keep = NULL; int info = 0;
     for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--info")) info = 1; else if (!strcmp(argv[i], "--quiet")) g_quiet = 1; else if (!strcmp(argv[i], "--keep") && i + 1 < argc) keep = argv[++i]; else if (!in) in = argv[i]; else if (!out) out = argv[i]; }
@@ -200,6 +229,7 @@ int main(int argc, char **argv) {
         }
         free(d);
     }
+    { extern void nvn_vk_cache_save(void) __attribute__((weak)), nr_cache_save(void) __attribute__((weak)); if (getenv("DM_GOLDEN_PCACHE_SAVE")) { if (nr_cache_save) nr_cache_save(); else if (nvn_vk_cache_save) nvn_vk_cache_save(); } }   // (tests the pipeline cache kept on disk)
     if (!keep) { char cmd[1200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir); if (system(cmd)) {} }
     fflush(stderr);
     _exit(rc);   // (the replay's threads and driver are not torn down: nothing to keep)

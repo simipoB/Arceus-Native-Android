@@ -245,6 +245,8 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo(); getSystemService(android.app.ActivityManager.class).getMemoryInfo(mi);
         return !mi.lowMemory && mi.availMem - mi.threshold > (700L << 20);   // (room for a translator above Android's own low-memory line)
     }
+    @Override protected void onStart() { super.onStart(); GameHold.hold(this, "game", true); }   // (the fast cores while on screen: GameHold)
+    @Override protected void onStop() { GameHold.hold(this, "game", false); super.onStop(); }
     @Override protected void onDestroy() { liveOn = false; alive = false; if (im != null) im.unregisterInputDeviceListener(this); super.onDestroy(); }
     @Override public void onInputDeviceAdded(int id) { check(); }
     @Override public void onInputDeviceRemoved(int id) { check(); }

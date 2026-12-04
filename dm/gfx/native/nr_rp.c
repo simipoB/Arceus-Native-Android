@@ -26,9 +26,8 @@ int nr_rp_on(void) {
     if (v < 0) {
         const char *e = getenv("DM_NR_RENDERPASS");
         int want = e && *e ? strcmp(e, "0") != 0 : strstr(N.props.deviceName, "Adreno") != NULL;
-        v = want && N.imageless;
-        if (want && !N.imageless) NLOG("[nr] render passes asked for, but the device has no imageless framebuffers: dynamic rendering");
-        NLOG("[nr] passes: %s (DM_NR_RENDERPASS %s)", v ? "render passes and framebuffers" : "dynamic rendering", e && *e ? e : "unset: Adreno only");
+        v = want || !N.dynren;   // (framebuffers hold their views: no Vulkan 1.2 needed; a GPU without dynamic rendering has only these)
+        NLOG("[nr] passes: %s (DM_NR_RENDERPASS %s%s)", v ? "render passes and framebuffers" : "dynamic rendering", e && *e ? e : "unset: Adreno only", N.dynren ? "" : "; no dynamic rendering on this GPU");
     }
     return v;
 }
@@ -117,6 +116,32 @@ static VkFramebuffer fb_get(const fb_key *k) {
     if (n % 500 == 0) NLOG("[nr] %llu framebuffers made", (unsigned long long)n);
     return fb;
 }
+// ---------- Framebuffers holding their views (the default) ----------
+// Adreno's vkCmdBeginRenderPass with an imageless framebuffer allocates and clears a block on every pass (the attachments it is handed each time):
+// nr_rp_begin was 378 of the replay thread's samples in a 10 s field profile (12-01 simpleperf, S25+) against 81 for the older engine's passes, whose
+// framebuffers hold their views. Views here are never destroyed (nr_tex.c keeps every image and view for the run), so a framebuffer keyed by its views'
+// handles cannot go stale. DM_NR_FB_IMAGELESS=1: imageless as before.
+typedef struct { VkRenderPass rp; uint32_t w, h, layers, na; VkImageView v[9]; } fbv_key;
+typedef struct fbv_ent { fbv_key k; VkFramebuffer fb; struct fbv_ent *next; } fbv_ent;
+enum { FBVH = 2048 };
+static fbv_ent *g_fbv[FBVH];
+static int imageless_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_FB_IMAGELESS"); on = e && atoi(e) > 0 && N.imageless; if (on) NLOG("[nr] imageless framebuffers (DM_NR_FB_IMAGELESS)"); } return on; }
+static VkFramebuffer fbv_get(const fbv_key *k) {
+    uint32_t h = hash_bytes(k, sizeof *k) % FBVH;
+    pthread_mutex_lock(&g_rpmu);
+    for (fbv_ent *e = g_fbv[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) { VkFramebuffer fb = e->fb; pthread_mutex_unlock(&g_rpmu); return fb; }
+    VkFramebufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = k->rp, .attachmentCount = k->na, .pAttachments = k->na ? k->v : NULL,
+        .width = k->w, .height = k->h, .layers = k->layers };
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkResult r = nrv.vkCreateFramebuffer(N.dev, &ci, NULL, &fb);
+    if (r) { pthread_mutex_unlock(&g_rpmu); NRED_ONCE(143, "framebuffer %ux%u x%u (%u views) not made (%d)", k->w, k->h, k->layers, k->na, r); return VK_NULL_HANDLE; }
+    fbv_ent *e = calloc(1, sizeof *e);
+    if (e) { e->k = *k; e->fb = fb; e->next = g_fbv[h]; g_fbv[h] = e; }
+    uint64_t n = ++g_nfb;
+    pthread_mutex_unlock(&g_rpmu);
+    if (n % 500 == 0) NLOG("[nr] %llu framebuffers made", (unsigned long long)n);
+    return fb;
+}
 static void att_desc(fb_att *a, const nr_img *x, uint32_t fmt, uint32_t w, uint32_t h, uint32_t layers) {
     memset(a, 0, sizeof *a);
     a->flags = x->cflags; a->w = w; a->h = h; a->layers = layers; a->fmt = fmt;
@@ -154,9 +179,12 @@ int nr_rp_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *c
         if (ri->pStencilAttachment) cv[na].depthStencil.stencil = ri->pStencilAttachment->clearValue.depthStencil.stencil;
         na++; }
     fk.na = na;
-    VkFramebuffer fb = fb_get(&fk); if (!fb) return 0;
+    int il = imageless_on(); VkFramebuffer fb;
+    if (il) fb = fb_get(&fk);
+    else { fbv_key vk; memset(&vk, 0, sizeof vk); vk.rp = crp; vk.w = fk.w; vk.h = fk.h; vk.layers = fk.layers; vk.na = na; memcpy(vk.v, views, na * sizeof *views); fb = fbv_get(&vk); }
+    if (!fb) return 0;
     VkRenderPassAttachmentBeginInfo ab = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO, .attachmentCount = na, .pAttachments = na ? views : NULL };
-    VkRenderPassBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .pNext = &ab, .renderPass = rp, .framebuffer = fb, .renderArea = ri->renderArea,
+    VkRenderPassBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .pNext = il ? &ab : NULL, .renderPass = rp, .framebuffer = fb, .renderArea = ri->renderArea,
         .clearValueCount = na, .pClearValues = na ? cv : NULL };
     nrv.vkCmdBeginRenderPass(cb, &bi, contents);
     return 1;

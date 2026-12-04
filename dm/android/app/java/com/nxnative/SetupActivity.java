@@ -818,7 +818,7 @@ public final class SetupActivity extends Activity {
     }
     private final Runnable tickRun = new Runnable() { public void run() { if (!running) return; tick(); ticker.postDelayed(this, 1000); } };
     private void runSetup(List<String> args, Consumer<String> done) {
-        running = true; refresh();
+        running = true; refresh(); GameHold.hold(this, "setup", true);   // (a foreground service while it runs: it keeps going with another app in front)
         runStart = android.os.SystemClock.elapsedRealtime(); runText = String.valueOf(status.getText()); ticker.removeCallbacks(tickRun); ticker.post(tickRun);
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         new Thread(() -> {
@@ -855,7 +855,7 @@ public final class SetupActivity extends Activity {
                 if (p.waitFor() != 0 && err == null) err = "setup stopped (" + p.exitValue() + ")";
             } catch (Exception e) { err = e.toString(); if (p != null) p.destroy(); }
             final String e2 = err;
-            runOnUiThread(() -> { getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); running = false; ticker.removeCallbacks(tickRun); done.accept(e2); refresh(); });
+            runOnUiThread(() -> { GameHold.hold(this, "setup", false); getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); running = false; ticker.removeCallbacks(tickRun); done.accept(e2); refresh(); });
         }).start();
     }
     // Setup's parallel workers (the shader scan and translation): one per core, but at most one per 1.5 GB of the phone's memory and 4 on phones whose profile is a

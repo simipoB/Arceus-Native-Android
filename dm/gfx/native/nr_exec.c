@@ -27,7 +27,16 @@ static void state_reset(void) {
     S.st_vmask[0] = S.st_vmask[1] = S.st_wmask[0] = S.st_wmask[1] = 0xff; S.dr[1] = 1;
 }
 
-static uint64_t g_draws, g_skips, g_nsnap, g_nmdi;
+// compute's misaligned storage buffers (stage_writes, st 5): copied to an aligned arena slot before the dispatch, the written ones copied back after it. DM_NR_BOUNCE=0: off
+typedef struct { VkBuffer pb; VkDeviceSize po; VkBuffer ab; VkDeviceSize ao, n; int back; } bounce_t;
+static bounce_t g_bounce[16]; static int g_nbounce; static uint64_t g_nbounced;
+typedef struct { int st, i; VkBuffer pb; VkDeviceSize po; VkBuffer ab; VkDeviceSize ao, n; } gbounce_t;
+static gbounce_t g_gb[8]; static int g_ngb; static uint64_t g_ngbounced;
+static int gb_find(int st, int i, VkBuffer *b, VkDeviceSize *o, VkDeviceSize *n);
+static int bounce_on(void) { static int v = -1; if (v < 0) { const char *x = getenv("DM_NR_BOUNCE"); v = !(x && !strcmp(x, "0")); } return v; }
+static uint64_t g_draws, g_skips, g_nsnap, g_nmdi, g_hazards, g_bd_drawn;
+static VkFormatFeatureFlags fmt_feat_t(VkFormat f) { VkFormatProperties p; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, f, &p); return p.optimalTilingFeatures; }   // (cached by the driver)
+static uint64_t g_dreuse, g_dnew, g_drvreuse, g_drvnew, g_dynskip, g_dpush;   // (DM_NR_STATS: descriptor sets and driver blocks used again or made, state left as it was)
 // ---------- Render pass: the render targets the game set, begun at the first draw or clear ----------
 static struct {
     const p_set_rt *rt; p_set_rt rtc; tex_t ct[8], dt; int open;   // rtc / ct / dt: copies (the record's memory may be reused once its submission is in)
@@ -48,7 +57,11 @@ static void pend_drop(void) { memset(P.pc_on, 0, sizeof P.pc_on); P.pds_asp = 0;
 enum { ST_P = 1024, ST_S = 9 };   // (slots 0-7 colour, 8 depth / stencil)
 static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need; } g_st[ST_P][ST_S];
 static int g_pidx; static uint64_t g_st_skipped, g_st_late;
-static void pass_end(void) {
+static int g_end_line;   // (DM_NR_LOGPASS: the line that ended the pass)
+static void pass_end_(void);
+#define pass_end() (g_end_line = __LINE__, pass_end_())
+static void pass_end_(void) {
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (P.open && lg) NLOG("pass ends (nr_exec.c:%d)", g_end_line); }
     if (!P.open) { if (!pend_any()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: a pass of their own)
     if (P.rp) nr_rp_end(CB()); else nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0)); nr_barrier_all(CB()); P.open = 0;
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
@@ -83,9 +96,8 @@ void nr_img_read(nr_img *x) {
     x->wr_skipped = 0;
 }
 void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; }
-void nr_pcache_tick(void);   // (nr_shader.c)
 void nr_exec_frame_end(void) {
-    nr_pcache_tick();
+    { void nr_gpu_floor_beat(void); nr_gpu_floor_beat(); }   // (DM_NR_GPU_FLOOR=1: nr_gpufloor.c, peanuts-native's clock floor)
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
     g_pidx = 0;
 }
@@ -106,22 +118,23 @@ static int rt_same(const p_set_rt *r) {
         if (r->has_cview[i] && memcmp(&r->cview[i], &o->cview[i], sizeof r->cview[i])) return 0; }
     return 1;
 }   // DM_NR_NOPEND: clears never folded into the pass's load (diagnosis)
-static void outside(void) { pass_end(); }   // (work that may not run inside a pass: copies, updates, compute; the barriers around it are nr_barrier_all)
+static void outside_(int line) { g_end_line = line; pass_end_(); }
+#define outside() outside_(__LINE__)   // (work that may not run inside a pass: copies, updates, compute; the barriers around it are nr_barrier_all)
 
 uint64_t g_nr_draws_total;   // (nr_sub_split's pacing)
 uint64_t nr_sub_splits(void);
-void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi); }
+void nr_exec_flush(void) { pass_end(); if (getenv("DM_NR_STATS")) NLOG("submission: %llu draws, %llu skipped, %llu passes kept open, %llu parts sent early, %llu stores left out, %llu misaligned snapshots, %llu multi-draw records; sets %llu reused %llu made %llu pushed, driver blocks %llu reused %llu made, %llu state calls left out, %llu passes ended for a read of their attachment, %llu copies drawn", (unsigned long long)g_draws, (unsigned long long)g_skips, (unsigned long long)g_merged, (unsigned long long)nr_sub_splits(), (unsigned long long)g_st_skipped, (unsigned long long)g_nsnap, (unsigned long long)g_nmdi, (unsigned long long)g_dreuse, (unsigned long long)g_dnew, (unsigned long long)g_dpush, (unsigned long long)g_drvreuse, (unsigned long long)g_drvnew, (unsigned long long)g_dynskip, (unsigned long long)g_hazards, (unsigned long long)g_bd_drawn); }
 // a render target's attachment view: the texture's format (or the view's), the view's level and layers
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, t); nr_img_gpu_write(x);
     uint32_t lvl = has_v && v->set_levels ? v->base_level : 0, lay = has_v && v->set_layers ? v->min_layer : 0, nl = has_v && v->set_layers && v->nlayers ? v->nlayers : 1;
-    if (x->is3d) { lay = 0; nl = 1; }   // (a 3D target: its first slice; layered 3D rendering is not done yet)
+    if (x->is3d) { uint32_t dz = (x->depth >> lvl) ? x->depth >> lvl : 1; if (!(has_v && v->set_layers)) { lay = 0; nl = dz; } if (lay >= dz) lay = 0; if (lay + nl > dz) nl = dz - lay; }   // (a 3D target: its slices as layers, all of them unless the view picks some: layered drawing reaches each)
     VkFormat f = nr_vkfmt(has_v && v->set_format ? v->format : t->d.format, NULL); if (!f || (x->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) f = x->fmt;
     { static int ri = -1; if (ri < 0) ri = getenv("DM_NR_TEST_REINTERP") != NULL;   // (a test, off: colour targets drawn through their sRGB / linear twin view, so reinterpreting views reach the passes; the picture changes)
       if (ri && x->aspect == VK_IMAGE_ASPECT_COLOR_BIT && x->twin != x->fmt && f == x->fmt) f = x->twin; }
     *w = x->w >> lvl; *h = x->h >> lvl; if (!*w) *w = 1; if (!*h) *h = 1; *layers = nl; *fmt = (uint32_t)f;
-    return nr_view_get(x, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
+    return nr_view_get(x, (VkImageViewType)((nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) | (x->is3d ? NR_VT_SLICES : 0)), f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
 }
 static int pass_begin(void) {
     if (P.open) return 1;
@@ -205,12 +218,48 @@ static uint32_t ubo_word(int st, int reg, int off) {   // a bindless handle the 
 
 // ---------- Descriptors: each of a stage's bindings filled the way the Switch's GPU would read it ----------
 static uint32_t g_draw_binst, g_dispatch_dim[3]; static int g_logdraw;
+// Reuse within a submission (DM_NR_REUSE=0 turns it off): a descriptor set with the same layout and writes as one made earlier in the submission is used again, as is a
+// driver constant block with the same bytes; within a command buffer, state already set to the same value (pipeline, set, viewport, scissor, ...) is not set again
+static int reuse_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_REUSE"); v = !(e && !strcmp(e, "0")); } return v; }
+static uint64_t mix64(uint64_t h, uint64_t x) { h ^= x + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); h *= 0xff51afd7ed558ccdull; return h ^ (h >> 33); }
+#define HV(x) ((uint64_t)(uintptr_t)(x))
+
+static int drv_place(const uint64_t *d, VkBuffer *b, VkDeviceSize *o) {   // a driver constant block (0xA00 bytes) into scratch memory, or the same bytes placed earlier
+    static struct { uint64_t h; uint32_t gen; VkBuffer b; VkDeviceSize o; } c[256];
+    uint64_t h = 0; for (uint32_t i = 0; i < 0xA00 / 8; i++) if (d[i]) h = mix64(h, d[i] ^ (uint64_t)i << 52);
+    unsigned k = (unsigned)(h ^ h >> 29) & 255;
+    if (reuse_on() && c[k].gen == g_nr_subgen && c[k].h == h && c[k].b) { *b = c[k].b; *o = c[k].o; g_drvreuse++; return 1; }
+    uint8_t *m = nr_arena(0xA00, 256, b, o); if (!m) return 0;
+    memcpy(m, d, 0xA00); c[k].h = h; c[k].gen = g_nr_subgen; c[k].b = *b; c[k].o = *o; g_drvnew++; return 1;
+}
+// the writes for a set: gathered stage by stage (stage_writes), then made into a set (desc_commit)
+enum { NWMAX = 320 };
+static struct { VkWriteDescriptorSet w[NWMAX]; VkDescriptorBufferInfo bi[NWMAX]; VkDescriptorImageInfo ii[NWMAX]; VkBufferView bv[NWMAX]; uint32_t n; } WR;
+static uint64_t wr_hash(VkDescriptorSetLayout dsl) {   // the layout and every write WR holds
+    uint64_t h = mix64(0, HV(dsl));
+    for (uint32_t i = 0; i < WR.n; i++) { const VkWriteDescriptorSet *w = &WR.w[i]; h = mix64(h, (uint64_t)w->dstBinding | (uint64_t)w->descriptorType << 32);
+        if (w->pBufferInfo) { h = mix64(h, HV(w->pBufferInfo->buffer)); h = mix64(h, w->pBufferInfo->offset); h = mix64(h, w->pBufferInfo->range); }
+        else if (w->pImageInfo) { h = mix64(h, HV(w->pImageInfo->sampler)); h = mix64(h, HV(w->pImageInfo->imageView)); }
+        else if (w->pTexelBufferView) h = mix64(h, HV(*w->pTexelBufferView)); }
+    return h;
+}
+static VkDescriptorSet desc_commit(VkDescriptorSetLayout dsl) {
+    uint64_t h = wr_hash(dsl);
+    static struct { uint64_t h; uint32_t gen, n; VkDescriptorSetLayout dsl; VkDescriptorSet set; } dc[2048];
+    unsigned k = (unsigned)(h ^ h >> 32) & 2047;
+    if (reuse_on() && dc[k].gen == g_nr_subgen && dc[k].h == h && dc[k].dsl == dsl && dc[k].n == WR.n && dc[k].set) { WR.n = 0; g_dreuse++; return dc[k].set; }
+    VkDescriptorSet set = nr_desc_alloc(dsl);
+    if (set) { for (uint32_t i = 0; i < WR.n; i++) WR.w[i].dstSet = set;
+        if (WR.n) nrv.vkUpdateDescriptorSets(N.dev, WR.n, WR.w, 0, NULL);
+        dc[k].h = h; dc[k].gen = g_nr_subgen; dc[k].n = WR.n; dc[k].dsl = dsl; dc[k].set = set; g_dnew++; }
+    WR.n = 0; return set;
+}
 static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
-    VkWriteDescriptorSet w[64]; VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64]; VkBufferView bv[64]; uint32_t nw = 0;
+    VkWriteDescriptorSet *w = WR.w; VkDescriptorBufferInfo *bi = WR.bi; VkDescriptorImageInfo *ii = WR.ii; VkBufferView *bv = WR.bv; uint32_t nw = WR.n, lim = nw + 64 < NWMAX ? nw + 64 : NWMAX;
     static const VkDescriptorType DT[9] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
-    for (int i = 0; i < s->nres && nw < 64; i++) {
+    for (int i = 0; i < s->nres && nw < lim; i++) {
         const spv_res *r = &s->res[i]; const nr_how *h = &s->how[i];
         w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = r->binding + s->shift, .descriptorCount = 1, .descriptorType = DT[r->kind < 9 ? r->kind : 1] };
         if (r->count > 1) NRED_ONCE(60, "shader %s: array binding %s gets its first element only", s->hex, r->name);
@@ -220,7 +269,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
             if (h->what == NW_SUPPORT) b = N.support_buf;
             else if (h->what == NW_C1) { b = s->c1buf; o = s->c1off; n = s->c1len; }
             else if (h->what == NW_DRV0 || h->what == NW_DRV2) {   // the driver's constant segments: what NVN's driver keeps there, from the current bindings
-                uint8_t *d = nr_arena(0xA00, 256, &b, &o); n = 0xA00; if (!d) { b = N.zero_buf; o = 0; break; }
+                static uint64_t d64[0xA00 / 8]; uint8_t *d = (uint8_t *)d64; n = 0xA00;   // (built here, then placed: drv_place)
                 memset(d, 0, 0xA00);
                 if (h->what == NW_DRV0) {
                     int base = DM_GAME_NVN_SSBO_BASE(st);
@@ -233,6 +282,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                     for (int q = 0; q < DM_GAME_NVN_IMG_SLOTS && q < 32; q++) { uint32_t ih = (uint32_t)S.img[st][q]; memcpy(d + DM_GAME_NVN_IMG_BASE + 8 * q, &ih, 4); }
                     for (int q = 0; q < 128; q++) { uint32_t sh = (uint32_t)S.samp[st][q]; memcpy(d + DM_GAME_NVN_SAMP_BASE + 8 * q, &sh, 4); }
                 }
+                if (!drv_place(d64, &b, &o)) { b = N.zero_buf; o = 0; break; }
             } else {
                 uint64_t addr = 0, size = 0;
                 if ((h->what == NW_CBUF || h->what == NW_UBOP) && h->reg < 16) { addr = S.ubo[st][h->reg].addr; size = S.ubo[st][h->reg].size; }
@@ -244,8 +294,16 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                     VkDeviceSize cap = r->kind == SPV_RES_UBO ? N.props.limits.maxUniformBufferRange : N.props.limits.maxStorageBufferRange, want = left;
                     if (r->kind == SPV_RES_UBO && want > 65536) want = 65536; if (want > cap) want = cap;
                     VkDeviceSize al = r->kind == SPV_RES_UBO ? N.props.limits.minUniformBufferOffsetAlignment : N.props.limits.minStorageBufferOffsetAlignment;
+                    { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && r->kind == SPV_RES_SSBO && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }   // (test: a phone's storage alignment on the PC, 64 Adreno / 256 Mali)
                     static int snap = -1; if (snap < 0) snap = getenv("DM_NR_UBO_SNAP") != NULL;   // (debug: uniform blocks always copied, never bound in the pool)
                     if ((!al || po % al == 0) && !(snap && r->kind == SPV_RES_UBO)) { b = pb; o = po; n = want; }
+                    else if (st < 5 && r->kind == SPV_RES_SSBO && h->rw && g_ngb && gb_find(st, i, &b, &o, &n)) {}   // (gfx_bounce_prepare copied it to an aligned slot before the pass)
+                    else if (st == 5 && r->kind == SPV_RES_SSBO && g_nbounce < 16 && bounce_on()) {   // compute (outside any pass): an aligned slot, copied in on the GPU now, back after the dispatch if written
+                        VkDeviceSize m = size && size < want ? size : (want < (1u << 20) ? want : 1u << 20); if (m > (64u << 20)) m = 64u << 20; m = (m + 3) & ~(VkDeviceSize)3;
+                        if (nr_arena(m, al, &b, &o)) { n = m; VkBufferCopy c = { po, o, m }; nrv.vkCmdCopyBuffer(CB(), pb, b, 1, &c); g_bounce[g_nbounce++] = (bounce_t){ pb, po, b, o, m, h->rw };
+                            NRED_ONCE(153, "a compute storage buffer at a misaligned offset (%llu, the device wants %llu): through an aligned copy%s", (unsigned long long)po, (unsigned long long)al, h->rw ? ", written back" : ""); }
+                        else { b = N.zero_buf; o = 0; n = 65536; }
+                    }
                     else if (r->kind == SPV_RES_UBO || !h->rw) {   // misaligned: a snapshot of the memory now (what the GPU wrote earlier in this submission is not in it)
                         VkDeviceSize m = r->kind == SPV_RES_UBO ? want : (size && size < want ? size : want); if (m > (1u << 20)) m = 1u << 20;
                         uint8_t *dd = nr_arena(m, al, &b, &o); if (dd) { memcpy(dd, (const void *)(uintptr_t)addr, m); n = m; } else { b = N.zero_buf; o = 0; n = 65536; }
@@ -281,7 +339,31 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
         }
         }
     }
-    if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
+    WR.n = nw; (void)set;
+}
+// what the current command buffer has bound and set for draws (each bit of ok: that value is known)
+static struct { uint32_t gen, ok, vbok; VkPipeline pipe; VkPipelineLayout pl; VkDescriptorSet set; VkViewport vp; VkRect2D sc; float bias[3], bc[4]; uint32_t st[6];
+                VkBuffer vb[17], ib; VkDeviceSize vo[17], io; VkIndexType it; uint64_t ph; } D;
+enum { D_VP = 1, D_SC = 2, D_BIAS = 4, D_BC = 8, D_ST = 16, D_IB = 32, D_PH = 64 };   // (D_PH: ph is the hash of the writes last pushed, with layout pl)
+static void dyn_forget(void) { memset(&D, 0, sizeof D); }
+static void dyn_fresh(void) { if (D.gen != g_nr_cbgen || !reuse_on()) { dyn_forget(); D.gen = g_nr_cbgen; } }
+#define DYN_SAME(bit, field, val) ((D.ok & (bit)) && !memcmp(&D.field, &(val), sizeof D.field) ? (g_dynskip++, 1) : (memcpy(&D.field, &(val), sizeof D.field), D.ok |= (bit), 0))
+// WR's writes bound as set 0 of the program's layout: pushed into the command buffer (pr->push: no set made or written; the same writes as the last push of a graphics
+// draw in this command buffer are not pushed again), or as a set (desc_commit)
+
+static int desc_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, nr_prog *pr) {
+    int gfx = bp == VK_PIPELINE_BIND_POINT_GRAPHICS;
+    if (pr->push) {
+        uint64_t h = gfx ? wr_hash(pr->dsl) : 0;
+        if (gfx && (D.ok & D_PH) && D.ph == h && D.pl == pr->pl) { g_dynskip++; WR.n = 0; return 1; }
+        if (WR.n) nrv.vkCmdPushDescriptorSetKHR(cb, bp, pr->pl, 0, WR.n, WR.w);
+        WR.n = 0; g_dpush++;
+        if (gfx) { D.ph = h; D.pl = pr->pl; D.ok |= D_PH; D.set = VK_NULL_HANDLE; }
+        return 1;
+    }
+    VkDescriptorSet set = desc_commit(pr->dsl); if (!set) return 0;
+    if (!gfx || set != D.set || pr->pl != D.pl) { nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, 0, NULL); if (gfx) { D.set = set; D.pl = pr->pl; D.ok &= ~(uint32_t)D_PH; } }
+    return 1;
 }
 
 // ---------- Draws ----------
@@ -306,6 +388,16 @@ static VkFormat vfmt_for(int nvn_fmt, int cls) {
     if (cls) NRED_ONCE(71, "a float vertex format (%#x) under an integer input: read as it is", nvn_fmt);
     return f;
 }
+// The binding constant attributes read (one zero buffer, stride 0): 16, past the game's 16 streams, where the GPU has 17 or more vertex bindings; on GPUs with 16
+// (PowerVR, some Adreno and Mali: maxVertexInputBindings) the first stream this draw does not use instead (VUID-VkVertexInputBindingDescription-binding-00618).
+// Its bit moves in vbm too; the binding loops give it the zero buffer. 16 when every stream is in use (logged)
+static int const_bind(nr_pkey *k, uint32_t *vbm) {
+    if (!(*vbm >> 16 & 1) || N.props.limits.maxVertexInputBindings > 16) return 16;
+    uint32_t lim = N.props.limits.maxVertexInputBindings, b = 0; while (b < lim && (*vbm >> b & 1)) b++;
+    if (b >= lim) { NRED_ONCE(148, "a draw with all %u vertex bindings in use and constant attributes: past the GPU's limit", lim); return 16; }
+    for (int l = 0; l < 32; l++) if (k->attr[l].used && k->attr[l].bind == 16) k->attr[l].bind = (uint8_t)b;
+    *vbm = (*vbm & ~(1u << 16)) | 1u << b; return (int)b;
+}
 static VkCompareOp cmp_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkCompareOp)(nvn - 1) : VK_COMPARE_OP_ALWAYS; }
 static VkStencilOp sop_of(int nvn) { return nvn >= 1 && nvn <= 8 ? (VkStencilOp)(nvn - 1) : VK_STENCIL_OP_KEEP; }
 // a draw's program: the graphics stages only. A compute program the game left bound must not join it: its bindings start at 0 like the vertex stage's, which made
@@ -323,6 +415,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     if (dw->count <= 0) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0] || !pr->tf) { NRED_ONCE(111, "transform feedback with a vertex shader that has no capture variant: not captured"); return; }
     nr_shader *vs = pr->sh[0];
+    pr = nr_prog_of_vs(vs); if (!pr || !pr->tf) return;   // (the vertex stage alone: the bound fragment shader takes no part in a capture)
     int tn = 0; if (nr_tfp_on() && !(tn = nr_tfp_fit(vs, dw->count))) return;   // (as points, nr_tfp.c: into tn targets)
     VkBuffer tb[4] = {0}; VkDeviceSize to[4] = {0}, tr[4] = {0}; uint32_t pc[5] = { (uint32_t)dw->first, 0, 0, 0, 0 };
     VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment ? N.props.limits.minStorageBufferOffsetAlignment : 256;
@@ -341,6 +434,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
                                       k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
+    int cbnd = const_bind(&k, &vbm);
     if (tn) nr_tfp_key(&k, tn);
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
     pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
@@ -351,27 +445,80 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     else if (tfrp && !nr_rp_begin(cb, &ri, ncf, 0, k.samples ? k.samples : 1, nx, nz, nz, nz, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(141, "a capture's render pass could not begin: left out"); return; }
     else if (!tfrp) nrv.vkCmdBeginRendering(cb, &ri);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    VkDescriptorSet set = nr_desc_alloc(pr->dsl);
-    if (set) {
-        stage_writes(vs, 0, set);
-        VkWriteDescriptorSet w[4]; VkDescriptorBufferInfo bi[4]; uint32_t nw = 0;
-        for (int b = 0; b < 4; b++) if (tb[b]) { bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
-            w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[nw] }; nw++; }
-        if (nw) nrv.vkUpdateDescriptorSets(N.dev, nw, w, 0, NULL);
-        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL);
-    }
+    WR.n = 0; stage_writes(vs, 0, VK_NULL_HANDLE);
+    for (int b = 0; b < 4; b++) if (tb[b] && WR.n < NWMAX) { uint32_t nw = WR.n++; WR.bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
+        WR.w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &WR.bi[nw] }; }
+    dyn_fresh(); desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
     nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
     if (!tn) { VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc); }   // (points: nr_tfp_begin set them)
     nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
     // (no stencil values: the capture pipeline has no stencil target, and setting them there is invalid, VUID 08608)
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0;
-        if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
+        if (b < 16 && (int)b != cbnd && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, NULL)) { vb = N.zero_buf; vo = 0; }
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     nrv.vkCmdDraw(cb, (uint32_t)dw->count, 1, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     if (tn) nr_tfp_end(cb, tn, dw->count, vs, tb, to, tr, tbase); else if (tfrp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb);
     nr_barrier_all(cb);
+    dyn_forget();   // (its pipeline, set and state replaced the draws')
     for (int b = 0; b < 4; b++) if (tb[b]) S.tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b];
+}
+// ---------- Reading an attachment of the open pass: a draw sampling (or storing to) an image the open pass draws into. On a tiler the pass's content is still in
+// tile memory, so the read sees stale memory; on any GPU the writes before it in the same pass are not made visible without a barrier. The pass ends first (its writes
+// stored and a barrier), and the draw begins a new pass that loads them. Checked before anything of the draw is bound (pass_end may split the submission).
+// DM_NR_HAZARD=0: not checked, log: counted only. DM_NR_STATS shows the count
+static int hazard_mode(void) { static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; } return m; }
+static int res_tid(int st, const spv_res *r, const nr_how *h) {
+    if (h->what == NW_TEX) return h->reg < NTEX ? (int)(S.tex[st][h->reg] & 0xfffff) : 0;
+    if (h->what == NW_TEXU) return (int)(ubo_word(st, h->reg, h->off) & 0xfffff);
+    if (h->what == NW_IMG) return h->reg < 32 ? (int)(S.img[st][h->reg] & 0xfffff) : 0;
+    (void)r; return 0;
+}
+static int pass_hazard(nr_prog *pr) {
+    if (!P.open || !hazard_mode()) return 0;
+    for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i];
+            if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
+            int tid = res_tid(st, r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL; if (!x) continue;
+            for (int k = 0; k < 9; k++) if (P.sx[k] && (P.sx[k] == x || P.sx[k]->mem == x->mem)) {
+                g_hazards++; NRED_ONCE(151, "a draw reads an image the open pass draws into (slot %d, %s): %s", k, r->name, hazard_mode() == 2 ? "the pass ends first" : "left as it is (DM_NR_HAZARD=log)");
+                return hazard_mode() == 2; } } }
+    return 0;
+}
+// ---------- A draw whose shaders write a storage buffer at an offset the device cannot bind (64 / 256-byte alignment on stock Adreno / Mali): before, bound to zeros
+// (its reads got 0, its writes were lost: Scarlet's vertex shader 1b845b5814a3a1bc writes vp_s0). Now, before the draw touches its pass, each one is copied (outside any
+// pass, on the GPU, in order) to an aligned slot that stage_writes binds; after the draw the pass ends and the slots are copied back. Two pass breaks, for these draws only.
+// DM_NR_BOUNCE=0: zeros, as before
+static int gb_find(int st, int i, VkBuffer *b, VkDeviceSize *o, VkDeviceSize *n) {
+    for (int k = 0; k < g_ngb; k++) if (g_gb[k].st == st && g_gb[k].i == i) { *b = g_gb[k].ab; *o = g_gb[k].ao; *n = g_gb[k].n; return 1; }
+    return 0;
+}
+static int gfx_bounce_prepare(nr_prog *pr) {
+    g_ngb = 0; if (!bounce_on()) return 0;
+    VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment;
+    { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }
+    if (al <= 1) return 0;
+    for (int st = 0; st < 5; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue;
+        for (int i = 0; i < sh->nres && g_ngb < 8; i++) { const spv_res *r = &sh->res[i]; const nr_how *h = &sh->how[i];
+            if (r->kind != SPV_RES_SSBO || !h->rw) continue;
+            uint64_t addr = 0, size = 0;
+            if (h->what == NW_SSBO && h->reg < 16) { addr = S.ssbo[st][h->reg].addr; size = S.ssbo[st][h->reg].size; }
+            else if (h->what == NW_SBUFU) { uint32_t lo = ubo_word(st, h->reg, h->off), hi = ubo_word(st, h->reg, h->off + 4); addr = (uint64_t)hi << 32 | lo; }
+            VkBuffer pb; VkDeviceSize po, left; if (!addr || !nr_pool_buf(addr, &pb, &po, &left) || po % al == 0) continue;
+            VkDeviceSize m = size && size < left ? size : (left < (1u << 20) ? left : 1u << 20); m = (m + 3) & ~(VkDeviceSize)3; if (!m) continue;
+            if (!g_ngb) { outside(); nr_barrier_all(CB()); }
+            VkBuffer ab; VkDeviceSize ao; if (!nr_arena(m, al, &ab, &ao)) continue;
+            VkBufferCopy c = { po, ao, m }; nrv.vkCmdCopyBuffer(CB(), pb, ab, 1, &c);
+            g_gb[g_ngb++] = (gbounce_t){ st, i, pb, po, ab, ao, m };
+            NRED_ONCE(154, "a draw writes a storage buffer at a misaligned offset (%llu, the device wants %llu): through an aligned copy, written back after the draw", (unsigned long long)po, (unsigned long long)al); } }
+    if (g_ngb) nr_barrier_all(CB());
+    return g_ngb;
+}
+static void gfx_bounce_finish(void) {
+    if (!g_ngb) return;
+    pass_end(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
+    for (int k = 0; k < g_ngb; k++) { VkBufferCopy c = { g_gb[k].ao, g_gb[k].po, g_gb[k].n }; nrv.vkCmdCopyBuffer(cb, g_gb[k].ab, g_gb[k].pb, 1, &c); g_ngbounced++; }
+    nr_barrier_all(cb); g_ngb = 0;
 }
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return; }   // (diagnosis: draws after the first N left out)
@@ -388,6 +535,8 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (S.poly.cull == NVN_FACE_FRONT_AND_BACK) return;
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0]) { g_skips++; NRED_ONCE(73, "a draw without a vertex shader"); return; }
     int prim = dw ? dw->prim : di->prim;
+    if (pass_hazard(pr)) pass_end();   // (before pass_begin: the new pass loads what the old one stored)
+    gfx_bounce_prepare(pr);   // (misaligned writable storage: copied to aligned slots outside the pass first)
     if (!pass_begin()) return;
     // the pipeline's state
     nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;
@@ -399,8 +548,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     int ccw = S.poly.front == NVN_FRONT_FACE_CCW; if (N.origin_ll) ccw = !ccw;
     k.front = (uint8_t)(ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     k.clamp = (uint8_t)!!S.depth_clamp; k.depth_zero = (uint8_t)N.depth_zero; k.a2c = S.ms.a2c;
-    k.logic_en = S.color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = (uint8_t)S.color.logic_op; k.blend_en = (uint8_t)S.color.blend_en; k.chmask = S.chmask.mask;
-    for (int i = 0; i < 8; i++) if (k.cfmt[i]) memcpy(&k.blend[i], &S.blend[i], sizeof S.blend[i]);
+    k.logic_en = S.color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = k.logic_en ? (uint8_t)S.color.logic_op : 0; k.chmask = S.chmask.mask;
+    // only what the pipeline uses goes into the key (pso_make reads a target's blend only when it blends): the game leaves old blend values in targets that do
+    // not blend, which made one pipeline many keys (the cooked list, scratchpad cook/, found title and field differing only there)
+    for (int i = 0; i < 8; i++) if (k.cfmt[i] && (S.color.blend_en >> i & 1)) { k.blend_en |= (uint8_t)(1u << i); memcpy(&k.blend[i], &S.blend[i], sizeof S.blend[i]); }
     k.dt = (uint8_t)(P.hd && S.ds.dt); k.dw = (uint8_t)(k.dt && S.ds.dw); k.dcmp = (uint8_t)(k.dt ? cmp_of(S.ds.df) : VK_COMPARE_OP_ALWAYS);
     k.st = (uint8_t)(P.hs && S.ds.st);
     if (k.st) { int f[2][4] = { { S.ds.fail_f, S.ds.zpass_f, S.ds.zfail_f, S.ds.sf_f }, { S.ds.fail_b, S.ds.zpass_b, S.ds.zfail_b, S.ds.sf_b } };
@@ -416,6 +567,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
                                       k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
+    int cbnd = const_bind(&k, &vbm);
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) { g_skips++; return; }
     { static const char *skip = (const char *)1; if (skip == (const char *)1) skip = getenv("DM_NR_SKIPFS");
       if (skip && pr->sh[1] && strstr(skip, pr->sh[1]->hex)) return; }
@@ -423,30 +575,33 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (g_logdraw) for (int l = 0; l < 32; l++) if (k.attr[l].used) NLOG("   attr %d: vk fmt %u bind %u off %u inst %u div %u stride %u", l, k.attr[l].fmt, k.attr[l].bind, k.attr[l].off, k.attr[l].inst, k.attr[l].div, k.attr[l].bind < 16 ? k.stride[k.attr[l].bind] : 0);
     if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_draws, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
         dw ? dw->count : di->count, k.blend_en, k.chmask & 0xfff, k.dt, k.dw, k.dcmp);
-    VkCommandBuffer cb = CB();
-    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    VkDescriptorSet set = nr_desc_alloc(pr->dsl);
-    if (set) { for (int st = 0; st < 5; st++) stage_writes(pr->sh[st], st, set); nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, 0, NULL); }
+    VkCommandBuffer cb = CB(); dyn_fresh();
+    if (D.pipe != pipe) { nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); D.pipe = pipe; } else g_dynskip++;
+    WR.n = 0; for (int st = 0; st < 5; st++) stage_writes(pr->sh[st], st, VK_NULL_HANDLE);
+    desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
     // dynamic state
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S.has_vp) { vx = S.vp[0][0]; vy = S.vp[0][1]; vw = S.vp[0][2]; vh = S.vp[0][3]; }
     VkViewport v = { vx, vy, vw, vh, S.dr[0] < 0 ? 0 : S.dr[0] > 1 ? 1 : S.dr[0], S.dr[1] < 0 ? 0 : S.dr[1] > 1 ? 1 : S.dr[1] };
     { static int nf = -1; if (nf < 0) nf = getenv("DM_NR_NOFLIP") != NULL;   // (debug: the viewport unflipped, to see whether a driver drops flipped draws)
       if (!N.origin_ll && !nf) { v.y = vy + vh; v.height = -vh; } }   // NVN's upper-left origin: NDC +1 on the first row
-    nrv.vkCmdSetViewport(cb, 0, 1, &v);
+    if (!DYN_SAME(D_VP, vp, v)) nrv.vkCmdSetViewport(cb, 0, 1, &v);
     VkRect2D sc = scissor_rect(); if (!sc.extent.width || !sc.extent.height) return;
-    nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    if (!DYN_SAME(D_SC, sc, sc)) nrv.vkCmdSetScissor(cb, 0, 1, &sc);
     int bias_on = S.poly.offset_en & (k.poly == 1 ? 2 : k.poly == 2 ? 1 : 4);
-    nrv.vkCmdSetDepthBias(cb, bias_on ? S.po.units : 0, bias_on ? S.po.clamp : 0, bias_on ? S.po.factor : 0);
-    nrv.vkCmdSetBlendConstants(cb, S.blend_color);
-    if (nr_fmt_stencil((VkFormat)k.dfmt)) {   // (only with a stencil target: without one the pipeline's stencil state is ignored, and setting it is invalid, VUID 08608)
+    float bias[3] = { bias_on ? S.po.units : 0, bias_on ? S.po.clamp : 0, bias_on ? S.po.factor : 0 };
+    if (!DYN_SAME(D_BIAS, bias, bias)) nrv.vkCmdSetDepthBias(cb, bias[0], bias[1], bias[2]);
+    if (!DYN_SAME(D_BC, bc, S.blend_color)) nrv.vkCmdSetBlendConstants(cb, S.blend_color);
+    uint32_t stv[6] = { S.st_vmask[0], S.st_vmask[1], S.st_wmask[0], S.st_wmask[1], S.st_ref[0], S.st_ref[1] };
+    if (nr_fmt_stencil((VkFormat)k.dfmt) && !DYN_SAME(D_ST, st, stv)) {   // (only with a stencil target: without one the pipeline's stencil state is ignored, and setting it is invalid, VUID 08608)
         nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_vmask[1]);
         nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_wmask[1]);
         nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S.st_ref[1]); }
     // vertex buffers
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
-        if (b < 16 && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; NRED_ONCE(74, "a vertex buffer in no memory pool"); }
-        nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
+        if (b < 16 && (int)b != cbnd && S.vbuf[b].address && !nr_pool_buf(S.vbuf[b].address, &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; NRED_ONCE(74, "a vertex buffer in no memory pool"); }
+        if ((D.vbok >> b & 1) && D.vb[b] == vb && D.vo[b] == vo) { g_dynskip++; continue; }
+        nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); D.vb[b] = vb; D.vo[b] = vo; D.vbok |= 1u << b; }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     if (dw) {
         if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL)) return; if (quads) { NRED_ONCE(75, "an indirect quad draw: not drawn"); return; } if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
@@ -454,7 +609,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
             uint32_t nq = (uint32_t)dw->count / 4; if (!nq) return;
             VkBuffer ib; VkDeviceSize io; uint32_t *ix = nr_arena((VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) return;
             for (uint32_t q = 0; q < nq; q++) { uint32_t b0 = q * 4; ix[q * 6] = b0; ix[q * 6 + 1] = b0 + 1; ix[q * 6 + 2] = b0 + 2; ix[q * 6 + 3] = b0; ix[q * 6 + 4] = b0 + 2; ix[q * 6 + 5] = b0 + 3; }
-            nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32);
+            nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32); D.ok &= ~(uint32_t)D_IB;
             nrv.vkCmdDrawIndexed(cb, nq * 6, inst, 0, dw->first, (uint32_t)dw->base_instance);
         } else nrv.vkCmdDraw(cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     } else {
@@ -471,10 +626,11 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
             #undef IDX
             it = VK_INDEX_TYPE_UINT32; count = n;
         }
-        nrv.vkCmdBindIndexBuffer(cb, ib, io, it);
+        if ((D.ok & D_IB) && D.ib == ib && D.io == io && D.it == it) g_dynskip++; else { nrv.vkCmdBindIndexBuffer(cb, ib, io, it); D.ib = ib; D.io = io; D.it = it; D.ok |= D_IB; }
         if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
+    gfx_bounce_finish();
     g_draws++; g_nr_draws_total++;
 }
 static void dispatch(const p_dispatch *d) {
@@ -485,12 +641,15 @@ static void dispatch(const p_dispatch *d) {
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     g_dispatch_dim[0] = (uint32_t)d->x; g_dispatch_dim[1] = (uint32_t)d->y; g_dispatch_dim[2] = (uint32_t)d->z;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    VkDescriptorSet set = nr_desc_alloc(pr->dsl); if (!set) return;
-    stage_writes(pr->sh[5], 5, set);
-    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pl, 0, 1, &set, 0, NULL);
+    g_nbounce = 0;
+    WR.n = 0; stage_writes(pr->sh[5], 5, VK_NULL_HANDLE);
+    if (g_nbounce) nr_barrier_all(cb);   // (the copies in before the dispatch reads them)
+    if (!desc_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr)) return;
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     nr_barrier_all(cb);
+    for (int i = 0; i < g_nbounce; i++) if (g_bounce[i].back) { VkBufferCopy c = { g_bounce[i].ao, g_bounce[i].po, g_bounce[i].n }; nrv.vkCmdCopyBuffer(cb, g_bounce[i].ab, g_bounce[i].pb, 1, &c); g_nbounced++; }
+    if (g_nbounce) { nr_barrier_all(cb); g_nbounce = 0; }
 }
 
 // ---------- Copies and clears outside a pass ----------
@@ -518,23 +677,6 @@ static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
     VkBuffer b; VkDeviceSize o; if (!nr_pool_buf(c->src, &b, &o, NULL)) { NRED_ONCE(92, "a texture copy whose buffer is in no pool"); return; }
     if (row % bpb || img % row) { NRED_ONCE(93, "a texture copy pitch not a whole number of blocks"); return; }
     if (!to_buffer) { nr_img_ready(x, c->tex); nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);
-    if (nr_bc_kind(c->tex->d.format)) {   // BC on a GPU without it: the blocks read from the game's memory and converted (nr_bc_stage), layer by layer; none read back
-        if (to_buffer) { NRED_ONCE(96, "a BC texture copied into a buffer on a GPU without BC: not done"); return; }
-        outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
-        if (row % 4 == 0 && img % 4 == 0 && nr_bc_gpu_b2i(cb, 2, c->tex->d.format, b, o, (uint32_t)row, (uint32_t)img, (uint32_t)c->r.width, (uint32_t)c->r.height, (uint32_t)nz, x->img,
-                (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, level, x->is3d ? 0 : layer0 + (uint32_t)c->r.zoffset, 1 }, (VkOffset3D){ c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, x->is3d)) {
-            nr_barrier_all(cb); return; }   // (the BC layer, from the pool's own blocks)
-        int nl = x->is3d ? 1 : nz; uint32_t zz = x->is3d ? (uint32_t)nz : 1;
-        for (int s = 0; s < nl; s++) {
-            VkBuffer sb; VkDeviceSize so; uint32_t rl, ih;
-            if (!nr_bc_stage(c->tex->d.format, (const uint8_t *)(uintptr_t)c->src + (size_t)s * img, row, img, (uint32_t)c->r.width, (uint32_t)c->r.height, zz, &sb, &so, &rl, &ih)) break;
-            VkBufferImageCopy rg = { .bufferOffset = so, .bufferRowLength = rl, .bufferImageHeight = ih,
-                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, x->is3d ? 0 : layer0 + (uint32_t)c->r.zoffset + (uint32_t)s, 1 },
-                .imageOffset = { c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, .imageExtent = { (uint32_t)c->r.width, (uint32_t)c->r.height, zz } };
-            nrv.vkCmdCopyBufferToImage(cb, sb, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-        }
-        nr_barrier_all(cb); return;
-    }
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageAspectFlags asp = x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = (uint32_t)(row / bpb * bw), .bufferImageHeight = (uint32_t)(img / row * bh),
@@ -542,6 +684,90 @@ static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
         .imageOffset = { c->r.xoffset, c->r.yoffset, x->is3d ? c->r.zoffset : 0 }, .imageExtent = { (uint32_t)c->r.width, (uint32_t)c->r.height, x->is3d ? (uint32_t)nz : 1 } };
     if (to_buffer) nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, b, 1, &rg); else nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     nr_barrier_all(cb);
+}
+// ---------- A scaled / mirrored colour copy drawn, where the destination's format is no blit destination (vkCmdBlitImage into it is invalid, VUID-vkCmdBlitImage-
+// dstImage-02000: B10G11R11_UFLOAT on Adreno 5xx / 615 / 616 / 630 drivers and lavapipe, 345 of the simdev profiles). One triangle into the destination level and
+// layer as a colour attachment, sampling the source level and layer (blit.vert / blit.frag, overlay/blit_spv.h), nearest or linear as the copy asks; mirroring by
+// the source rectangle's order. Render passes too (Vulkan 1.0). 0: not drawn (the caller blits as before). DM_NR_BLITDRAW=0: never drawn
+#include "../nvn/overlay/blit_spv.h"
+static struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkSampler sn, sl; int failed, n; VkFormat fmt[8]; VkPipeline p[8]; } BD;
+static int bd_init(void) {
+    if (BD.pl) return 1; if (BD.failed) return 0;
+    VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b };
+    VkPushConstantRange pr = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
+    VkSamplerCreateInfo sc = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 16 };
+    VkSamplerCreateInfo scl = sc; scl.magFilter = scl.minFilter = VK_FILTER_LINEAR;
+    if (nrv.vkCreateDescriptorSetLayout(N.dev, &dl, NULL, &BD.dsl) || nrv.vkCreateSampler(N.dev, &sc, NULL, &BD.sn) || nrv.vkCreateSampler(N.dev, &scl, NULL, &BD.sl)) { BD.failed = 1; return 0; }
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &BD.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
+    if (nrv.vkCreatePipelineLayout(N.dev, &pli, NULL, &BD.pl)) { BD.pl = VK_NULL_HANDLE; BD.failed = 1; return 0; }
+    return 1;
+}
+static VkPipeline bd_pipe(VkFormat fmt, int rp) {
+    for (int i = 0; i < BD.n; i++) if (BD.fmt[i] == fmt) return BD.p[i];
+    if (BD.n == 8) return VK_NULL_HANDLE;
+    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo mv = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof blit_vert_spv, .pCode = blit_vert_spv }, mf = mv; mf.codeSize = sizeof blit_frag_spv; mf.pCode = blit_frag_spv;
+    nrv.vkCreateShaderModule(N.dev, &mv, NULL, &vm); nrv.vkCreateShaderModule(N.dev, &mf, NULL, &fm);
+    VkPipelineShaderStageCreateInfo st[2] = { { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main" },
+                                              { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main" } };
+    VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1 };
+    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+    VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba };
+    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn };
+    VkPipelineRenderingCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt };
+    uint32_t cf[8] = { (uint32_t)fmt }; VkRenderPass rpass = rp ? nr_rp_compat(cf, 1, 0, 1) : VK_NULL_HANDLE;
+    VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = rp ? NULL : &rci, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = BD.pl, .renderPass = rpass };
+    VkPipeline p = VK_NULL_HANDLE; VkResult r = rp && !rpass ? VK_ERROR_INITIALIZATION_FAILED : nrv.vkCreateGraphicsPipelines(N.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p);
+    nrv.vkDestroyShaderModule(N.dev, vm, NULL); nrv.vkDestroyShaderModule(N.dev, fm, NULL);
+    if (r) { NRED_ONCE(152, "drawn copy: pipeline for format %d not made (%d): blitted", fmt, r); return VK_NULL_HANDLE; }
+    BD.fmt[BD.n] = fmt; BD.p[BD.n++] = p; NLOG("drawn copies into format %d (no blit destination on this GPU)", fmt);
+    return p;
+}
+static int copy_draw(VkCommandBuffer cb, nr_img *s, nr_img *d, uint32_t sl, uint32_t sy, uint32_t dl, uint32_t dy, const p_copy_t2t *c, int linear) {
+    { static int off = -1; if (off < 0) { const char *x = getenv("DM_NR_BLITDRAW"); off = x && !strcmp(x, "0"); } if (off) return 0; }
+    static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGCOPY") != NULL;
+#define BD_NO(why) do { if (lg) NLOG("drawn copy not used: %s", why); return 0; } while (0)
+    if (s->is3d || d->is3d) BD_NO("3D"); if (!(d->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(fmt_feat_t(d->fmt) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) BD_NO("the destination is no colour attachment");
+    if (!(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) BD_NO("the source cannot be sampled");
+    if (linear && !(fmt_feat_t(s->fmt) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) linear = 0;
+    if (nr_fmt_is_int(s->fmt) || nr_fmt_is_int(d->fmt)) BD_NO("integer format");   // (the shader samples and writes float: integer copies keep the blit)
+    int rp = nr_rp_on(); if (!rp && !N.dynren) BD_NO("neither render passes nor dynamic rendering");
+    if (!bd_init()) BD_NO("its layout was not made");
+    VkPipeline p = bd_pipe(d->fmt, rp); if (!p) BD_NO("no pipeline");
+    VkImageView sv = nr_view_get(s, VK_IMAGE_VIEW_TYPE_2D_ARRAY, s->fmt, sl, 1, sy, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView dv = nr_view_get(d, VK_IMAGE_VIEW_TYPE_2D, d->fmt, dl, 1, dy, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkDescriptorSet ds = sv && dv ? nr_desc_alloc(BD.dsl) : VK_NULL_HANDLE; if (!ds) BD_NO(sv && dv ? "no descriptor set" : "no view");
+    VkDescriptorImageInfo ii = { linear ? BD.sl : BD.sn, sv, VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
+    nrv.vkUpdateDescriptorSets(N.dev, 1, &w, 0, NULL);
+    uint32_t sw = s->w >> sl ? s->w >> sl : 1, sh = s->h >> sl ? s->h >> sl : 1, dw = d->w >> dl ? d->w >> dl : 1, dh = d->h >> dl ? d->h >> dl : 1;
+    float pc[8] = { (float)c->sr.xoffset, (float)c->sr.yoffset, (float)(c->sr.xoffset + c->sr.width), (float)(c->sr.yoffset + c->sr.height), 1.0f / sw, 1.0f / sh, 0.0f, 0.0f };
+    if (c->flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { float t = pc[0]; pc[0] = pc[2]; pc[2] = t; }
+    if (c->flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { float t = pc[1]; pc[1] = pc[3]; pc[3] = t; }
+    VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { dw, dh } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
+    if (rp) { uint32_t cf[8] = { (uint32_t)d->fmt }, aw[9] = { dw }, ah[9] = { dh }, al[9] = { 1 }; nr_img *ax[9] = { d };
+        if (!nr_rp_begin(cb, &ri, cf, 0, 1, ax, aw, ah, al, VK_SUBPASS_CONTENTS_INLINE)) BD_NO("the render pass did not begin"); }
+    else nrv.vkCmdBeginRendering(cb, &ri);
+    VkViewport v = { (float)c->dr.xoffset, (float)c->dr.yoffset, (float)c->dr.width, (float)c->dr.height, 0, 1 };
+    int32_t x0 = c->dr.xoffset > 0 ? c->dr.xoffset : 0, y0 = c->dr.yoffset > 0 ? c->dr.yoffset : 0;
+    VkRect2D sc = { { x0, y0 }, { (uint32_t)(c->dr.xoffset + c->dr.width - x0), (uint32_t)(c->dr.yoffset + c->dr.height - y0) } };
+    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, BD.pl, 0, 1, &ds, 0, NULL);
+    nrv.vkCmdPushConstants(cb, BD.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    nrv.vkCmdDraw(cb, 3, 1, 0, 0);
+    if (rp) nr_rp_end(cb); else nrv.vkCmdEndRendering(cb);
+#undef BD_NO
+    g_bd_drawn++; dyn_forget();   // (the game's pipeline, sets and dynamic state are bound again at its next draw)
+    return 1;
 }
 static void copy_t2t(const p_copy_t2t *c) {
     nr_img *s = nr_img_for(c->src), *d = nr_img_for(c->dst); if (!s || !d || !s->img || !d->img) return;
@@ -552,18 +778,8 @@ static void copy_t2t(const p_copy_t2t *c) {
     int snz = c->sr.depth ? c->sr.depth : 1, dnz = c->dr.depth ? c->dr.depth : 1;
     if (getenv("DM_NR_LOGCOPY")) NLOG("copy %ux%u fmt %d lvl %u -> %ux%u fmt %d lvl %u: region %d,%d %dx%d -> %d,%d %dx%d flags %#x", s->w, s->h, s->fmt, sl, d->w, d->h, d->fmt, dl,
         c->sr.xoffset, c->sr.yoffset, c->sr.width, c->sr.height, c->dr.xoffset, c->dr.yoffset, c->dr.width, c->dr.height, c->flags);
-    int bc_mix = (nr_bc_kind(c->src->d.format) || nr_bc_kind(c->dst->d.format)) && s->fmt != d->fmt;   // (blocks into or out of a converted BC texture: the formats no longer match)
     outside(); VkCommandBuffer cb = CB(); nr_barrier_all(cb);
     VkImageSubresourceLayers ss = { sa, sl, s->is3d ? 0 : sy + (uint32_t)c->sr.zoffset, s->is3d ? 1 : (uint32_t)snz }, ds = { da, dl, d->is3d ? 0 : dy + (uint32_t)c->dr.zoffset, d->is3d ? 1 : (uint32_t)dnz };
-    if (bc_mix) {   // raw blocks (a texture of 8- / 16-byte texels the GPU wrote blocks into, a texel each) into a converted BC texture: the BC layer converts them
-        int sbw, sbh, dbw, dbh, sbpb = nvn_fmt_bpb(c->src->d.format, &sbw, &sbh), dbpb = nvn_fmt_bpb(c->dst->d.format, &dbw, &dbh);
-        int raw_in = nr_bc_kind(c->dst->d.format) && sbw == 1 && dbw == 4 && sbpb == dbpb && (sbpb == 8 || sbpb == 16) && s->samples == 1 && d->samples == 1;
-        uint32_t w = (uint32_t)c->dr.width, h = (uint32_t)c->dr.height; if (w > (uint32_t)c->sr.width * 4) w = (uint32_t)c->sr.width * 4; if (h > (uint32_t)c->sr.height * 4) h = (uint32_t)c->sr.height * 4;
-        if (raw_in && nr_bc_gpu_i2i(cb, c->dst->d.format, s->img, ss, (VkOffset3D){ c->sr.xoffset, c->sr.yoffset, s->is3d ? c->sr.zoffset : 0 }, (uint32_t)c->sr.width, (uint32_t)c->sr.height,
-                                    (uint32_t)snz, w, h, d->img, ds, (VkOffset3D){ c->dr.xoffset, c->dr.yoffset, d->is3d ? c->dr.zoffset : 0 }, d->is3d)) { nr_barrier_all(cb); return; }
-        NRED_ONCE(97, "a copy between a BC texture and another format on a GPU without BC (raw blocks %s): not done", raw_in ? "the BC layer cannot take" : "out of a converted texture");
-        nr_barrier_all(cb); return;
-    }
     if (c->flags & DM_COPY_RESOLVE) {
         VkImageResolve r = { ss, { c->sr.xoffset, c->sr.yoffset, 0 }, ds, { c->dr.xoffset, c->dr.yoffset, 0 }, { (uint32_t)c->sr.width, (uint32_t)c->sr.height, 1 } };
         if (s->samples > 1 && d->samples == 1) nrv.vkCmdResolveImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
@@ -578,6 +794,7 @@ static void copy_t2t(const p_copy_t2t *c) {
         int linear = (c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && sa == VK_IMAGE_ASPECT_COLOR_BIT && !nr_fmt_is_int(s->fmt);
         if (s->samples > 1 || d->samples > 1) NRED_ONCE(94, "a scaled copy between multisampled textures: not done");
         else if (sa != da || (sa != VK_IMAGE_ASPECT_COLOR_BIT && s->fmt != d->fmt)) NRED_ONCE(95, "a scaled copy between depth formats that differ: not done");
+        else if (sa == VK_IMAGE_ASPECT_COLOR_BIT && !(fmt_feat_t(d->fmt) & VK_FORMAT_FEATURE_BLIT_DST_BIT) && copy_draw(cb, s, d, sl, sy, dl, dy, c, linear)) {}
         else nrv.vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     nr_barrier_all(cb);

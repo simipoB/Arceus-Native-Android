@@ -1,16 +1,18 @@
 // Native renderer: images, their views, samplers, and the game's texture / sampler registrations (see nr.h)
+#include "../nvn/nvn_dirty.h"
 #include "nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/bc_decode.h"
 #include "../tex/etc_encode.h"
-#include "../tex/tex_cache.h"
-#include "../tex/bc_gpu.h"
-#include <stdio.h>
 #include "nvn_tex.h"
-#include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <stdio.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -40,6 +42,9 @@ static VkImageAspectFlags fmt_aspect(VkFormat f) {
     return VK_IMAGE_ASPECT_COLOR_BIT;
 }
 static VkFormatFeatureFlags fmt_feat(VkFormat f) { VkFormatProperties p; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, f, &p); return p.optimalTilingFeatures; }
+static int fmt_linear(VkFormat f) {   // (the format can be sampled with linear filtering: else nearest, VUID-vkCmdDrawIndexed-magFilter-04553; depth / stencil formats on Xclipse and PowerVR. Cached: asked per binding)
+    static uint8_t c[256]; if ((unsigned)f >= 256) return !!(fmt_feat(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+    if (!c[f]) c[f] = (fmt_feat(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 2 : 1; return c[f] == 2; }
 
 // ---------- Images ----------
 // Keyed by storage address and shape: a texture object is a view of its storage, and the game makes several over one (render target and sampled texture)
@@ -59,7 +64,7 @@ static int fmt_class_same(VkFormat a, VkFormat b) {   // depth / stencil formats
     if (nr_fmt_depth(a) || nr_fmt_depth(b) || nr_fmt_stencil(a) || nr_fmt_stencil(b)) return 0;
     return 1;   // (same bytes per block: same_shape checked it; MUTABLE_FORMAT views reinterpret)
 }
-static nr_img *img_make(const tex_t *t) {
+static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) {   // (wcb: the upload-ahead worker's command buffer for its first layout and clear; NULL: the current submission's)
     const nvn_texdesc *d = &t->d; nr_img *x = calloc(1, sizeof *x);
     x->mem = t->mem; x->d = *d; x->fmt = nr_vkfmt(d->format, NULL); x->aspect = fmt_aspect(x->fmt);
     x->samples = d->samples > 1 ? (uint32_t)d->samples : 1; x->levels = d->levels ? d->levels : 1; x->is3d = d->target == NVN_TEXTURE_TARGET_3D;
@@ -108,6 +113,15 @@ static nr_img *img_make(const tex_t *t) {
     x->usage = use;
     if (x->cube_ok) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (x->is3d) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    // The image as it is about to be made, asked of the driver first: a format's features can list a use its images can not have in this combination (an sRGB format
+    // with storage on Mali, Turnip and the Adreno 740: VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251). Then storage is dropped (a storage view of it is
+    // left out, nr_tex_view, logged), then the format change (no sRGB / linear twin views), until the driver takes it
+    for (int tries = 0; tries < 3; tries++) { VkImageFormatProperties ip;
+        if (nrv.vkGetPhysicalDeviceImageFormatProperties(N.pd, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &ip) != VK_ERROR_FORMAT_NOT_SUPPORTED) break;
+        if (ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) { ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT; use = ci.usage; NRED_ONCE(149, "format %d: no storage images in this combination on this GPU: made without (its storage uses left out)", ci.format); continue; }
+        if (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) { ci.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; ci.pNext = NULL; x->fixed = 1; NRED_ONCE(150, "format %d: not made mutable on this GPU (views keep its format)", ci.format); continue; }
+        break; }
+    x->usage = use;
     x->cflags = ci.flags;
     VkResult r = nrv.vkCreateImage(N.dev, &ci, NULL, &x->img);
     if (r) { NLOG("[RED] image %ux%ux%u (%u layers, %u levels, format %d) not made (%d)", x->w, x->h, x->depth, x->layers, x->levels, x->fmt, r); free(x); return NULL; }
@@ -116,7 +130,7 @@ static nr_img *img_make(const tex_t *t) {
     if (nrv.vkAllocateMemory(N.dev, &ai, NULL, &x->dmem)) { NLOG("[RED] image memory (%llu bytes) not allocated", (unsigned long long)mr.size); nrv.vkDestroyImage(N.dev, x->img, NULL); free(x); return NULL; }
     nrv.vkBindImageMemory(N.dev, x->img, x->dmem, 0);
     // into GENERAL (its layout for good), cleared to 0: storage never written reads 0 here, not garbage
-    VkCommandBuffer cb = g_nr_sub ? nr_pre_cb() : nr_once_begin();
+    VkCommandBuffer cb = wcb ? wcb : g_nr_sub ? nr_pre_cb() : nr_once_begin();
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img, .subresourceRange = { x->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
@@ -125,16 +139,19 @@ static nr_img *img_make(const tex_t *t) {
     if (bw > 1 || bh > 1) ;   // (block-compressed: Vulkan clears no such image; its content comes from memory)
     else if (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue c = {{0}}; nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
     else { VkClearDepthStencilValue c = { 0, 0 }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
-    if (!g_nr_sub) nr_once_end(cb); else nr_barrier_all(cb);
+    if (wcb || g_nr_sub) nr_barrier_all(cb); else nr_once_end(cb);
     return x;
 }
+static pthread_cond_t g_pre_cv = PTHREAD_COND_INITIALIZER;   // (with g_tmu: an image the upload-ahead worker had in hand is done)
+static void pre_wait_locked(nr_img *x) { while (x && x->pre) pthread_cond_wait(&g_pre_cv, &g_tmu); }
 nr_img *nr_img_for(const tex_t *t) {
     if (!t || !t->mem || !N.dev) return NULL;
     pthread_mutex_lock(&g_tmu);
     uint32_t h = img_hash(t->mem); nr_img *x;
     VkFormat f = nr_vkfmt(t->d.format, NULL);
     for (x = g_imgs[h]; x; x = x->next) if (x->mem == t->mem && same_shape(&x->d, &t->d) && fmt_class_same(x->fmt, f)) break;
-    if (!x && (x = img_make(t))) { x->next = g_imgs[h]; g_imgs[h] = x; }
+    if (!x && (x = img_make(t, VK_NULL_HANDLE))) { x->next = g_imgs[h]; g_imgs[h] = x; }
+    pre_wait_locked(x);   // (the upload-ahead worker has it in hand: its batch is on the queue before anything recorded from here)
     pthread_mutex_unlock(&g_tmu);
     return x;
 }
@@ -171,123 +188,185 @@ void nr_tex_init(const tex_t *t) {
 }
 void nr_tex_release(tex_t *t) { (void)t; }   // (images stay with their storage: freed with the pool, not yet)
 
-// ---------- BC textures on a GPU without them (Mali, PowerVR, some Xclipse / older Adreno drivers) ----------
-// nvn_fmt_vk_bc(0) made such formats plain (RGBA8 / R8 / RG8 / RGBA16F), or ETC2 / EAC / ASTC where nvn_fmt_vk_etc is on: the blocks are converted on the CPU into
-// the staging the copy reads (bc_decode.c / etc_encode.c, split over threads; transcodes kept in the texture cache, tex_cache.h, so a texture converts once).
-// nr_bc_kind: the bc_decode.h kind an NVN format is converted as here (0: sampled as it is). nr_bc_stage: z slices of w x h texels whose blocks are at src (rows of
-// pitch bytes, slices slice bytes apart) -> staging; *rowlen / *imgh are the copy's bufferRowLength / bufferImageHeight. NULL when not done
-static uint64_t g_bc_levels, g_bc_ns;
-int nr_bc_kind(int nvn_format) { return N.has_bc ? 0 : nvn_fmt_vk_decode(nvn_format); }
-void *nr_bc_stage(int nvn_format, const uint8_t *src, size_t pitch, size_t slice, uint32_t w, uint32_t h, uint32_t z,
-                  VkBuffer *b, VkDeviceSize *o, uint32_t *rowlen, uint32_t *imgh) {
-    int kind = nr_bc_kind(nvn_format); if (!kind) return NULL;
-    int etk = nvn_fmt_vk_transcode(nvn_format), blocks = etk && bc_transcode_blocks(kind), obpb = etk ? bc_transcode_bytes(kind) : bc_texel_bytes(kind);
-    uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
-    size_t opitch = (size_t)(blocks ? bx : w) * obpb, orows = blocks ? by : h, oslice = opitch * orows;
-    uint8_t *dst = nr_arena(oslice * z, (VkDeviceSize)(obpb < 4 ? 4 : obpb) * 4, b, o); if (!dst) return NULL;
-    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (uint32_t s = 0; s < z; s++) {
-        const uint8_t *in = src + s * slice; uint8_t *out = dst + s * oslice;
-        if (etk) {   // (converted into memory first, then copied: staging may be slow to read back for the cache)
-            uint64_t key = tex_cache_key(in, pitch * by, kind, (int)w, (int)h, 1);
-            if (tex_cache_get(key, out, oslice)) continue;
-            uint8_t *tmp = malloc(oslice); if (!tmp) { bc_transcode_image(kind, in, pitch, (int)w, (int)h, out, opitch); continue; }
-            bc_transcode_image(kind, in, pitch, (int)w, (int)h, tmp, opitch); memcpy(out, tmp, oslice); tex_cache_put(key, tmp, oslice); free(tmp);
-        } else bc_decode_image_mt(kind, in, pitch, (int)w, (int)h, out, opitch);
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1); g_bc_ns += (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec)); g_bc_levels++;
-    *rowlen = blocks ? bx * 4 : w; *imgh = blocks ? by * 4 : h;
-    return dst;
-}
-void nr_bc_stats(uint64_t *levels, uint64_t *ns) { *levels = g_bc_levels; *ns = g_bc_ns; }
-// The BC layer (dm/gfx/tex/bc_gpu.c, the older engine's): the same conversions in a compute shader, so the replay thread neither decodes nor transcodes. Set up once
-// the device exists (one submission on the queue): its shader is checked against the CPU on this GPU, kind by kind; a kind and mode that does not match stays on the
-// CPU. Paths (bits): 1 uploads, 2 buffer-to-texture copies (from the GPU's own copy of the blocks, so blocks the GPU wrote come out right too), 4 raw blocks copied
-// from a texture of 8- / 16-byte texels. Off: below Vulkan 1.1 (SPIR-V 1.3 shader), on PowerVR (its results differ: Arceus #32), and after a start that died setting it
-// up (the marker beside the pipeline cache). DM_VK_BC_GPU=0 off, =1 on anyway; DM_VK_BC_GPU_PATHS=<bits> limits the paths
-static int g_bcg; static uint64_t g_bc_gpu_n;
-void nr_bc_gpu_setup(void) {
-    if (N.has_bc) return;
-    const char *e = getenv("DM_VK_BC_GPU"); int force = e && atoi(e) > 0;
-    if (e && !atoi(e)) { NLOG("BC layer: off (DM_VK_BC_GPU=0): BC textures converted on the CPU"); return; }
-    if (N.props.apiVersion < VK_API_VERSION_1_1) { NLOG("BC layer: off on Vulkan 1.0: BC textures converted on the CPU"); return; }
-    if (N.props.vendorID == 0x1010 && !force) { NLOG("BC layer: off on PowerVR (BC textures converted on the CPU; DM_VK_BC_GPU=1 turns it on)"); return; }
-    char mk[1024] = ""; const char *pc = getenv("DM_VK_PCACHE"); if (pc && *pc) snprintf(mk, sizeof mk, "%s.nr.bcgpu", pc);
-    if (mk[0] && !force) { FILE *f = fopen(mk, "rb"); if (f) { fclose(f); NLOG("[RED] BC layer: the driver crashed setting it up at an earlier start: BC textures converted on the CPU (DM_VK_BC_GPU=1 tries again)"); return; } }
-    if (mk[0]) { FILE *f = fopen(mk, "wb"); if (f) { fputs("setting up the BC layer; if this file is still here the driver crashed doing so, and later starts convert on the CPU\n", f); fclose(f); } }
-    bc_gpu_info bi = { N.dev, N.q, N.qf, nrv.vkGetDeviceProcAddr, &N.memp, nr_log };
-    g_bcg = bc_gpu_init(&bi) ? 7 : 0;
-    if (mk[0]) remove(mk);
-    const char *pp = getenv("DM_VK_BC_GPU_PATHS"); if (g_bcg && pp) { g_bcg = atoi(pp) & 7; NLOG("BC layer: only on paths %d (DM_VK_BC_GPU_PATHS: 1 uploads, 2 buffer copies, 4 raw-block copies)", g_bcg); }
-}
-static int bc_gpu_mode(int nvn_format, int path) {
-    int k = nr_bc_kind(nvn_format); if (!k || !(g_bcg & path)) return -1;
-    int m = nvn_fmt_vk_transcode(nvn_format) ? 1 : 0; return bc_gpu_can(k, m) ? m : -1;
-}
-int nr_bc_gpu_b2i(VkCommandBuffer cb, int path, int nvn_format, VkBuffer src, VkDeviceSize off, uint32_t pitch, uint32_t slice, uint32_t w, uint32_t h, uint32_t nz,
-                  VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d) {
-    int m = bc_gpu_mode(nvn_format, path); if (m < 0) return 0;
-    if (!bc_gpu_buffer_to_image(cb, nr_bc_kind(nvn_format), m, src, off, pitch, slice, w, h, nz, img, sub, ioff, is3d)) return 0;
-    if (!g_bc_gpu_n++) NLOG("BC layer: first conversion on the GPU (%s, kind %d, %s, %ux%u)", path == 1 ? "upload" : "buffer copy", nr_bc_kind(nvn_format), m ? "transcoded" : "decoded", w, h);
-    return 1;
-}
-int nr_bc_gpu_i2i(VkCommandBuffer cb, int nvn_format, VkImage srci, VkImageSubresourceLayers ssub, VkOffset3D soff, uint32_t bw, uint32_t bh, uint32_t nz,
-                  uint32_t w, uint32_t h, VkImage img, VkImageSubresourceLayers sub, VkOffset3D ioff, int is3d) {
-    int m = bc_gpu_mode(nvn_format, 4); if (m < 0) return 0;
-    if (!bc_gpu_image_to_image(cb, nr_bc_kind(nvn_format), m, srci, ssub, soff, bw, bh, nz, w, h, img, sub, ioff, is3d)) return 0;
-    if (!g_bc_gpu_n++) NLOG("BC layer: first conversion on the GPU (raw blocks, kind %d, %s, %ux%u)", nr_bc_kind(nvn_format), m ? "transcoded" : "decoded", w, h);
-    return 1;
-}
-uint64_t nr_bc_gpu_count(void) { return g_bc_gpu_n; }
-
+// The uploads' record for the game layer's long-frame log (hle_nvn.c, through rsel_select.c): first uploads, uploads again (the CPU rewrote it), bytes, time
+// on the render thread (deswizzling included)
+static uint64_t g_up_n, g_up_re, g_up_bytes, g_up_ns;   // (__atomic_* builtins)
+void nr_pkg_stats(uint64_t *u, uint64_t *r) { if (u) *u = __atomic_load_n(&g_up_n, __ATOMIC_RELAXED); if (r) *r = __atomic_load_n(&g_up_re, __ATOMIC_RELAXED); }
+uint64_t nr_upload_bytes(void) { return __atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED); }
+uint64_t nr_upload_ns_take(void) { return __atomic_exchange_n(&g_up_ns, 0, __ATOMIC_RELAXED); }
+uint64_t nr_upload_gpu_ns_take(void) { return 0; }
+typedef void *(*stage_fn)(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *o, void *u);
+static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb, stage_fn stage, void *su);
+static void pre_used(nr_img *x);
+// A CPU-filled texture (packaged layout, linear, or written by the CPU) is uploaded from guest memory, its pages write-protected first; at each later use, pages the
+// game wrote since (a fault gave them a newer generation) make it uploaded again, as the older engine does (nvn_vk.c tex_res). Before, nr uploaded once: Scarlet's
+// font atlas, filled glyph by glyph as text appears, showed only the letters it held at its first use ("e you ea y" for "Are you ready", S25+ 12-02).
+// DM_NR_REUPLOAD=0: once, as before
+static int reup_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_REUPLOAD"); v = !(e && !strcmp(e, "0")) && !nvn_dirty_off(); } return v; }
 void nr_img_ready(nr_img *x, const tex_t *t) {
+    if (x && x->uploaded && x->span && !x->gpu && t && t->mem && reup_on()) {
+        uint64_t now = nvn_dirty_now();
+        if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) x->uploaded = 0; }
+    }
+    if (x && x->pre_bytes) pre_used(x);   // (uploaded ahead: drawn now, off the worker's budget)
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem) return;
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     if (!(t->has_layout || linear || cpu_written(t->serial))) return;   // (render targets and the like: their content is the GPU's)
     if (!g_nr_sub) return;
-    x->uploaded = 1;
+    pthread_mutex_lock(&g_tmu); pre_wait_locked(x); int mine = !x->uploaded; x->uploaded = 1; pthread_mutex_unlock(&g_tmu);   // (claimed against the upload-ahead worker)
+    if (!mine) return;
+    if (reup_on() && t->L.size) { nvn_dirty_protect(t->mem, t->L.size); x->stamp = x->seen = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem, t->L.size); }   // (before the read: a write during it is caught next time)
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    img_upload(x, t, linear, nr_pre_cb(), NULL, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    __atomic_add_fetch(&g_up_ns, (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED);
+    __atomic_add_fetch(x->nup++ ? &g_up_re : &g_up_n, 1, __ATOMIC_RELAXED);
+}
+// staging for an upload: the current submission's arena (stage NULL), or the upload-ahead worker's own buffers
+static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb, stage_fn stage, void *su) {
     if (x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     int bw, bh; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb) return;
-    VkCommandBuffer cb = nr_pre_cb();
-    int bck = nr_bc_kind(t->d.format);
+    // A GPU without BC textures (Mali, Xclipse, PowerVR: about 6 in 10 Android GPUs) has the image in another format (nvn_fmt_vk.c, set up by nr_core.c): the
+    // blocks are laid out linearly first, then transcoded (ETC2 / EAC / ASTC: etc_encode.h) or decoded (RGBA / RG / R: bc_decode.h) into staging, as the older
+    // engine does (nvn_vk.c bc_convert). Before this the BC blocks went into such an image as they were: wrong pictures and copies past the staging's end.
+    int bck = nvn_fmt_vk_decode(t->d.format), etk = bck ? nvn_fmt_vk_transcode(t->d.format) : 0;
     for (uint32_t l = 0; l < x->levels; l++) {
         uint32_t w = x->w >> l, h = x->h >> l, z = x->depth >> l; if (!w) w = 1; if (!h) h = 1; if (!z) z = 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, lsize = pitch * by * z;
         uint32_t nlay = x->is3d ? 1 : x->layers;
-        if (bck) {   // BC on a GPU without it: the blocks laid out linearly first, then converted by the BC layer, else into staging on the CPU (nr_bc_stage), layer by layer
-            uint8_t *blk = malloc(lsize); if (!blk) return;
-            for (uint32_t ly = 0; ly < nlay; ly++) {
-                if (bc_gpu_mode(t->d.format, 1) >= 0) {   // (the blocks straight into staging, the GPU converts them)
-                    VkBuffer gb; VkDeviceSize go; uint8_t *g = nr_arena(lsize, 16, &gb, &go); int ok = 0;
-                    if (g) {
-                        if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
-                            for (uint32_t r = 0; r < by * z; r++) memcpy(g + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); ok = 1; }
-                        else ok = !nvn_deswizzle(&t->d, l, ly, t->mem, g, pitch);
-                        ok = ok && nr_bc_gpu_b2i(cb, 1, t->d.format, gb, go, (uint32_t)pitch, (uint32_t)(pitch * by), w, h, z, x->img,
-                                                 (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, l, x->is3d ? 0 : ly, 1 }, (VkOffset3D){ 0, 0, 0 }, x->is3d);
-                    }
-                    if (ok) continue;
-                }
-                if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
-                    for (uint32_t r = 0; r < by * z; r++) memcpy(blk + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); }
-                else if (nvn_deswizzle(&t->d, l, ly, t->mem, blk, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }
-                VkBuffer b; VkDeviceSize o; uint32_t rl, ih;
-                if (!nr_bc_stage(t->d.format, blk, pitch, pitch * by, w, h, z, &b, &o, &rl, &ih)) { free(blk); return; }
-                VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = rl, .bufferImageHeight = ih, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, ly, 1 }, .imageExtent = { w, h, z } };
-                nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-            }
-            free(blk); continue;
-        }
-        VkBuffer b; VkDeviceSize o; uint8_t *dst = nr_arena(lsize * nlay, (VkDeviceSize)bpb * 4, &b, &o); if (!dst) return;
+        // the staging's layout: as the texture's (rows of blocks), or what the conversion makes (rows of output blocks, or of texels)
+        int oblk = bck && etk && bc_transcode_blocks(bck); size_t ob = !bck ? (size_t)bpb : etk ? (size_t)bc_transcode_bytes(bck) : (size_t)bc_texel_bytes(bck);
+        uint32_t ocols = !bck || oblk ? bx : w, orows = !bck || oblk ? by : h; size_t opitch = (size_t)ocols * ob, osize = opitch * orows * z;
+        VkBuffer b; VkDeviceSize o, al = (VkDeviceSize)(ob < 4 ? 4 : ob) * 4;
+        uint8_t *dst = stage ? stage(osize * nlay, al, &b, &o, su) : nr_arena(osize * nlay, al, &b, &o); if (!dst) return;
+        uint8_t *blk = bck ? malloc(lsize) : NULL; if (bck && !blk) return;
+        __atomic_add_fetch(&g_up_bytes, (uint64_t)(osize * nlay), __ATOMIC_RELAXED);
         for (uint32_t ly = 0; ly < nlay; ly++) {
+            uint8_t *lin = bck ? blk : dst + ly * osize;   // (where the texture's own blocks go: straight into staging, or first into memory for the conversion)
             if (linear) {   // rows at the texture's own stride
                 uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
-                for (uint32_t r = 0; r < by * z; r++) memcpy(dst + ly * lsize + r * pitch, t->mem + lo + (uint64_t)r * st, pitch);
-            } else if (nvn_deswizzle(&t->d, l, ly, t->mem, dst + ly * lsize, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); return; }
+                for (uint32_t r = 0; r < by * z; r++) memcpy(lin + r * pitch, t->mem + lo + (uint64_t)r * st, pitch);
+            } else if (nvn_deswizzle(&t->d, l, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }
+            if (bck) for (uint32_t s = 0; s < z; s++)
+                (etk ? bc_transcode_image : bc_decode_image_mt)(bck, blk + s * pitch * by, pitch, (int)w, (int)h, dst + ly * osize + s * opitch * orows, opitch);
         }
-        VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = bx * bw, .bufferImageHeight = by * bh, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, nlay }, .imageExtent = { w, h, z } };
+        free(blk);
+        VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = oblk || !bck ? ocols * (uint32_t)(bck ? 4 : bw) : ocols, .bufferImageHeight = oblk || !bck ? orows * (uint32_t)(bck ? 4 : bh) : orows,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, nlay }, .imageExtent = { w, h, z } };
         nrv.vkCmdCopyBufferToImage(cb, b, x->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
     }
+}
+
+// ---------- Packaged textures uploaded ahead (DM_NR_PREUPLOAD=0: off), as the older engine does (nvn_vk.c mtl_tex_preupload) ----------
+// nr uploaded a packaged texture at its first draw, on the replay thread: deswizzled, and on GPUs without BC transcoded to ETC2 / ASTC or decoded, on the CPU, inside
+// that frame. The first frame of play after a load drew a whole area's at once (S25+ 12-03 nr37: Scarlet 426 textures 67 MB, Shield 508 / 55 MB, Arceus 171 / 49 MB:
+// frames of 100-170 ms with GPU sync waits up to 135 ms; on Mali and PowerVR the transcode makes it far longer). Now each one is handed, as the game initializes it
+// (hle_nvn.c nvnTextureInitialize, its data in place), to a worker below the game's priority that makes its image and uploads it through command buffers of its own,
+// a batch at a time (up to 64 textures or 24 MB), submitted and waited for; the image is "in flight" (x->pre) until then and a draw reaching it waits for the batch.
+// One already made or drawn is left alone; one the game changes later is caught by the dirty pages as before. Budget of uploaded-ahead-and-not-drawn bytes as the
+// older engine's: 512 MB on phones of 11 GB and up, 256 MB from 7 GB, 96 MB below (DM_NR_PREUPLOAD_MB)
+enum { PRE_N = 8192, PRE_BATCH = 64 };   // (8192: a load initializes thousands at once; the older engine's 2048 overflowed in golden3 route4)
+static tex_t g_preq[PRE_N]; static unsigned g_pre_head, g_pre_tail; static pthread_mutex_t g_pre_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pre_qcv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_pre_unused, g_pre_done, g_pre_skip, g_pre_gone, g_pre_full, g_pre_qfull, g_pre_bytes_all, g_pre_ns;   // (__atomic_* builtins)
+static tex_t g_test[4096]; static int g_ntest;
+static int g_pre_test;   // (DM_NR_PREUPLOAD_TEST=1, golden_play: texture memory there is the recording's, outside every pool)
+static int pre_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PREUPLOAD"); v = !(e && !strcmp(e, "0"));
+    NLOG("packaged textures: %s", v ? "uploaded ahead by a worker as the game makes them" : "uploaded at their first draw (DM_NR_PREUPLOAD=0)"); } return v; }
+static uint64_t pre_budget(void) {
+    static uint64_t b; if (b) return b;
+    const char *e = getenv("DM_NR_PREUPLOAD_MB"); long mb = e ? atol(e) : 0;
+    if (!e || mb <= 0) { long kb = 0; FILE *f = fopen("/proc/meminfo", "r"); char ln[128]; while (f && fgets(ln, sizeof ln, f)) if (sscanf(ln, "MemTotal: %ld kB", &kb) == 1) break; if (f) fclose(f);
+        double gb = kb / 1048576.0; mb = gb >= 11.0 ? 512 : gb >= 7.0 ? 256 : 96; }
+    b = (uint64_t)mb << 20; NLOG("packaged textures: up to %ld MB uploaded ahead and not drawn yet", mb); return b;
+}
+static void pre_used(nr_img *x) { uint64_t n = __atomic_exchange_n(&x->pre_bytes, 0, __ATOMIC_RELAXED); if (n) __atomic_sub_fetch(&g_pre_unused, n, __ATOMIC_RELAXED); }
+// the worker's staging: host-visible buffers of its own, kept for the next batch (a batch is waited for before the next begins)
+typedef struct { struct { VkBuffer b; VkDeviceMemory m; uint8_t *map; VkDeviceSize size, used; } c[16]; int n; } pre_stage;
+static void *pre_stage_get(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *o, void *u) {
+    pre_stage *s = u; if (align < 16) align = 16;
+    for (int i = 0; i < s->n; i++) { VkDeviceSize at = (s->c[i].used + align - 1) & ~(align - 1); if (at + n <= s->c[i].size) { s->c[i].used = at + n; *b = s->c[i].b; *o = at; return s->c[i].map + at; } }
+    if (s->n == 16) return NULL;
+    VkDeviceSize sz = n > (32u << 20) ? n : (32u << 20); void *m = NULL;
+    VkBuffer nb = nr_buf_make(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &s->c[s->n].m);
+    if (!nb || !m) return NULL;
+    s->c[s->n].b = nb; s->c[s->n].map = m; s->c[s->n].size = sz; s->c[s->n].used = n; *b = nb; *o = 0; return s->c[s->n++].map;
+}
+static void pre_stage_trim(pre_stage *s) {   // (after a batch: the first buffer kept, the rest given back; a load's burst does not hold hundreds of MB of staging)
+    for (int i = 1; i < s->n; i++) { nrv.vkDestroyBuffer(N.dev, s->c[i].b, NULL); nrv.vkFreeMemory(N.dev, s->c[i].m, NULL); }
+    if (s->n > 1) s->n = 1; if (s->n) s->c[0].used = 0;
+}
+static void *pre_main(void *a) {
+    (void)a;
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 4);   // (below the game's threads: it only saves them work)
+#endif
+    VkCommandPool pool; VkFence fence; static pre_stage st;
+    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (nrv.vkCreateCommandPool(N.dev, &pci, NULL, &pool) || nrv.vkCreateFence(N.dev, &fci, NULL, &fence)) { NRED_ONCE(160, "upload-ahead worker: no command pool"); return NULL; }
+    VkCommandBuffer cb; VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    nrv.vkAllocateCommandBuffers(N.dev, &cai, &cb);
+    static tex_t got[PRE_BATCH]; nr_img *xs[PRE_BATCH]; uint64_t xs_n[PRE_BATCH];
+    for (;;) {
+        int ng = 0; size_t bytes = 0;
+        pthread_mutex_lock(&g_pre_mu);
+        while (g_pre_tail == g_pre_head) pthread_cond_wait(&g_pre_qcv, &g_pre_mu);
+        while (g_pre_tail != g_pre_head && ng < PRE_BATCH && (ng == 0 || bytes + g_preq[g_pre_tail % PRE_N].L.size <= (24u << 20))) { got[ng] = g_preq[g_pre_tail++ % PRE_N]; bytes += got[ng].L.size; ng++; }
+        pthread_mutex_unlock(&g_pre_mu);
+        struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        nrv.vkResetCommandPool(N.dev, pool, 0); nrv.vkBeginCommandBuffer(cb, &bi); nr_barrier_all(cb);   // (after everything submitted before it: an image drawn earlier and re-initialized is not written under a draw)
+        int nx = 0;
+        for (int i = 0; i < ng; i++) {
+            tex_t *t = &got[i];
+            if (__atomic_load_n(&g_pre_unused, __ATOMIC_RELAXED) + t->L.size > pre_budget()) { __atomic_add_fetch(&g_pre_full, 1, __ATOMIC_RELAXED); continue; }   // (over the budget: its first draw uploads it)
+            if (!g_pre_test) { VkBuffer pb; VkDeviceSize po, pl; if (!nr_pool_buf((uint64_t)(uintptr_t)t->mem, &pb, &po, &pl) || pl < t->L.size) { __atomic_add_fetch(&g_pre_gone, 1, __ATOMIC_RELAXED); continue; } }   // (its pool gone since: nothing to read)
+            VkFormat f = nr_vkfmt(t->d.format, NULL); uint32_t h = img_hash(t->mem); nr_img *x;
+            pthread_mutex_lock(&g_tmu);
+            for (x = g_imgs[h]; x; x = x->next) if (x->mem == t->mem && same_shape(&x->d, &t->d) && fmt_class_same(x->fmt, f)) break;
+            int made = 0;
+            if (!x) { if ((x = img_make(t, cb))) { x->next = g_imgs[h]; g_imgs[h] = x; made = 1; } }   // (made here: its first layout and clear go in this batch)
+            int take = x && x->img && !x->bview && !x->gpu && !x->pre && (made || !x->uploaded);
+            if (take) x->pre = 1;
+            pthread_mutex_unlock(&g_tmu);
+            if (!take) { __atomic_add_fetch(&g_pre_skip, 1, __ATOMIC_RELAXED); continue; }   // (drawn already, or the GPU's: its first use took it)
+            if (reup_on() && t->L.size) { nvn_dirty_protect(t->mem, t->L.size); x->stamp = x->seen = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem, t->L.size); }   // (before the read, as nr_img_ready)
+            img_upload(x, t, 0, cb, pre_stage_get, &st);
+            xs_n[nx] = t->L.size; xs[nx++] = x;
+        }
+        nr_barrier_all(cb); nrv.vkEndCommandBuffer(cb);
+        if (nx) {
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+            nrv.vkResetFences(N.dev, 1, &fence);
+            pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, fence); pthread_mutex_unlock(&g_nr_qmu);
+            if (r) NRED_ONCE(161, "upload-ahead batch not submitted (%d)", r);
+            else nrv.vkWaitForFences(N.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+        }
+        uint64_t up = 0; for (int i = 0; i < nx; i++) up += xs_n[i];
+        __atomic_add_fetch(&g_pre_unused, up, __ATOMIC_RELAXED);   // (counted before a draw can see pre_bytes and take it off: never below 0)
+        pthread_mutex_lock(&g_tmu);
+        for (int i = 0; i < nx; i++) { nr_img *x = xs[i]; x->uploaded = 1; x->nup++; x->pre = 0; x->pre_bytes = xs_n[i]; }
+        pthread_cond_broadcast(&g_pre_cv); pthread_mutex_unlock(&g_tmu);
+        __atomic_add_fetch(&g_pre_done, (uint64_t)nx, __ATOMIC_RELAXED); __atomic_add_fetch(&g_pre_bytes_all, up, __ATOMIC_RELAXED);
+        pre_stage_trim(&st);
+        clock_gettime(CLOCK_MONOTONIC, &t1); __atomic_add_fetch(&g_pre_ns, (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)), __ATOMIC_RELAXED);
+        static uint64_t last; uint64_t now = (uint64_t)t1.tv_sec * 1000000000ull + (uint64_t)t1.tv_nsec;
+        if (now - last >= 10000000000ull) { last = now;
+            NLOG("packaged textures uploaded ahead: %llu (%.1f MB, %.0f ms of the worker), %llu left to their first draw (drawn first or the GPU's), %llu outside every pool, %llu over the budget, %llu with the queue full; %.1f MB not drawn yet",
+                 (unsigned long long)__atomic_load_n(&g_pre_done, __ATOMIC_RELAXED), __atomic_load_n(&g_pre_bytes_all, __ATOMIC_RELAXED) / 1048576.0, __atomic_load_n(&g_pre_ns, __ATOMIC_RELAXED) / 1e6,
+                 (unsigned long long)__atomic_load_n(&g_pre_skip, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pre_gone, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pre_full, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pre_qfull, __ATOMIC_RELAXED), __atomic_load_n(&g_pre_unused, __ATOMIC_RELAXED) / 1048576.0); }
+    }
+    return NULL;
+}
+void nr_tex_preupload(const tex_t *t) {   // hle_nvn.c nvnTextureInitialize (through rsel_select.c): a texture whose content is in place
+    if (!t || !t->mem || !t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || !N.dev || !pre_on()) return;
+    if (t->d.samples > 1) return;
+    static int started;
+    pthread_mutex_lock(&g_pre_mu);
+    if (!started) { started = 1; pre_budget(); pthread_t th; if (pthread_create(&th, NULL, pre_main, NULL)) started = -1; else pthread_detach(th); }
+    if (started < 0 || g_pre_head - g_pre_tail >= PRE_N) { __atomic_add_fetch(&g_pre_qfull, 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_pre_mu); return; }   // (full: its first draw uploads it)
+    g_preq[g_pre_head++ % PRE_N] = *t; pthread_cond_signal(&g_pre_qcv);
+    pthread_mutex_unlock(&g_pre_mu);
 }
 
 // ---------- Views ----------
@@ -307,12 +386,17 @@ VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt) {
 }
 VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t swz[4], VkImageAspectFlags aspect) {
     if (!x || !x->img) return VK_NULL_HANDLE;
+    // NR_VT_SLICES: a 3D image's depth slices of one level as a 2D / 2D array view (attachments: a 3D view cannot be one, VUID-VkRenderingAttachmentInfo-imageView-12470 /
+    // VkFramebufferCreateInfo-flags-04113; the image is made 2D_ARRAY_COMPATIBLE). Scarlet draws into a 3D texture (its colour grading table) that way
+    int slices = (vt & NR_VT_SLICES) && x->is3d; vt = (VkImageViewType)(vt & ~NR_VT_SLICES);
     if (lvl >= x->levels) lvl = x->levels - 1; if (!nlvl || lvl + nlvl > x->levels) nlvl = x->levels - lvl;
-    uint32_t L = x->is3d ? 1 : x->layers; if (lay >= L) lay = 0; if (!nlay || lay + nlay > L) nlay = L - lay;
+    if (slices) nlvl = 1;
+    uint32_t L = slices ? ((x->depth >> lvl) ? x->depth >> lvl : 1) : x->is3d ? 1 : x->layers; if (lay >= L) lay = 0; if (!nlay || lay + nlay > L) nlay = L - lay;
     if ((vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && (!x->cube_ok || nlay < 6)) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (vt == VK_IMAGE_VIEW_TYPE_CUBE) nlay = 6; if (vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) nlay -= nlay % 6;
     if (vt == VK_IMAGE_VIEW_TYPE_2D && nlay > 1) nlay = 1;
-    if (x->is3d && vt != VK_IMAGE_VIEW_TYPE_3D) vt = VK_IMAGE_VIEW_TYPE_3D;
+    if (slices) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    else if (x->is3d && vt != VK_IMAGE_VIEW_TYPE_3D) vt = VK_IMAGE_VIEW_TYPE_3D;
     if (!x->is3d && vt == VK_IMAGE_VIEW_TYPE_3D) vt = nlay > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     if (x->samples > 1 && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) vt = VK_IMAGE_VIEW_TYPE_2D;
     if (!fmt || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) fmt = x->fmt;
@@ -336,7 +420,8 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
 }
 
 // ---------- Registrations ----------
-typedef struct { int ok, has_v; tex_t t; view_t v; } treg_t;
+// x: the registration's image once nr_img_for found it (images are never dropped, so it holds until the ID is registered again; gen tells a store that raced a new registration)
+typedef struct { int ok, has_v; tex_t t; view_t v; nr_img *x; uint32_t gen; } treg_t;
 static treg_t *g_treg; static int g_ntreg;
 typedef struct { int ok; samp_par p; VkSampler s, sn; } sreg_t;
 static sreg_t *g_sreg; static int g_nsreg;
@@ -345,9 +430,29 @@ void nr_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id > (1 << 20)) return;
     pthread_mutex_lock(&g_tmu);
     if (id >= g_ntreg) { int n = id + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v;
+    treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->x = NULL; e->gen++;
     pthread_mutex_unlock(&g_tmu);
+    // test (DM_NR_PREUPLOAD_TEST=1, golden_play: its recordings never initialize textures): each registered packaged texture handed to the upload-ahead worker when
+    //   the next submission begins (nr_tex_pre_test_flush: the recording's memory and fills before it are in place by then, as a game's data is at its texture's
+    //   initialize), which then races the drawing thread for it; the pictures must not change
+    static int test = -1; if (test < 0) { const char *s = getenv("DM_NR_PREUPLOAD_TEST"); test = s && !strcmp(s, "1"); }
+    if (test && t && t->has_layout) { g_pre_test = 1; pthread_mutex_lock(&g_pre_mu); if (g_ntest < 4096) g_test[g_ntest++] = *t; pthread_mutex_unlock(&g_pre_mu); }
 }
+void nr_tex_pre_test_flush(void) {
+    if (!g_pre_test) return;
+    pthread_mutex_lock(&g_pre_mu); int n = g_ntest; tex_t *c = n ? malloc((size_t)n * sizeof *c) : NULL; if (c) memcpy(c, g_test, (size_t)n * sizeof *c); g_ntest = 0; pthread_mutex_unlock(&g_pre_mu);
+    for (int i = 0; i < n && c; i++) nr_tex_preupload(&c[i]);
+    free(c);
+}
+// nr_treg and the registration's image together: one lock in the usual case instead of two and nr_img_for's search
+static int treg_img(int id, tex_t *t, view_t *v, int *has_v, nr_img **xo) {
+    int ok = 0; nr_img *x = NULL; uint32_t gen = 0; pthread_mutex_lock(&g_tmu);
+    if (id >= 0 && id < g_ntreg && g_treg[id].ok && (!N.tex_pool_n || id < N.tex_pool_n)) { treg_t *e = &g_treg[id]; *t = e->t; *v = e->v; *has_v = e->has_v; x = e->x; gen = e->gen; ok = 1; }
+    pthread_mutex_unlock(&g_tmu);
+    if (ok && !x && (x = nr_img_for(t))) { pthread_mutex_lock(&g_tmu); if (id < g_ntreg && g_treg[id].gen == gen) g_treg[id].x = x; pthread_mutex_unlock(&g_tmu); }
+    *xo = x; return ok;
+}
+nr_img *nr_tex_img(int tid) { tex_t t; view_t v; int hv = 0; nr_img *x = NULL; return tid && treg_img(tid, &t, &v, &hv, &x) ? x : NULL; }
 int nr_treg(int id, tex_t *t, view_t *v, int *has_v) {
     int ok = 0; pthread_mutex_lock(&g_tmu);
     if (id >= 0 && id < g_ntreg && g_treg[id].ok && (!N.tex_pool_n || id < N.tex_pool_n)) { *t = g_treg[id].t; *v = g_treg[id].v; *has_v = g_treg[id].has_v; ok = 1; }
@@ -440,8 +545,9 @@ VkImageView nr_dummy_view(const spv_res *r, int storage) {
 VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, int sid) {
     tex_t t; view_t v; int hv = 0;
     if (smp) *smp = VK_NULL_HANDLE;
-    if (!tid || !nr_treg(tid, &t, &v, &hv)) return VK_NULL_HANDLE;
-    nr_img *x = nr_img_for(&t); if (!x || !x->img) return VK_NULL_HANDLE;
+    nr_img *x;
+    if (!tid || !treg_img(tid, &t, &v, &hv, &x)) return VK_NULL_HANDLE;
+    if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, &t);
     if (storage && !(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { NRED_ONCE(134, "a storage image over a texture made without the image flag (format %d): not bound", x->fmt); return VK_NULL_HANDLE; }
     if (storage) { nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);   // (store bookkeeping, nr_exec.c)
@@ -471,7 +577,7 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
             : (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
     if (storage) for (int i = 0; i < 4; i++) sw[i] = (uint8_t)(2 + i);   // (storage views take no swizzle)
     VkImageView view = nr_view_get(x, VT[vkind(r)], f, lvl, nl, lay, nlay, sw, asp);
-    if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT));
+    if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT) || !fmt_linear(f));
     return view;
 }
 VkBufferView nr_tex_bview(int tid, int sclass) {

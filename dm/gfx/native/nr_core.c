@@ -41,6 +41,7 @@ static int segv_hook(void *addr, int wr, void *uc) {
 nr_vkfn nrv;
 nr_dev N;
 nr_sub *g_nr_sub;
+uint32_t g_nr_cbgen, g_nr_subgen;
 
 void nr_log(const char *fmt, ...) {
     char b[2048]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
@@ -93,10 +94,17 @@ static void init_once(void) {
     if (!vk_load()) { NLOG("[RED] Vulkan not loaded: nothing will be drawn"); return; }
     uint32_t api = VK_API_VERSION_1_1; if (nrv.vkEnumerateInstanceVersion) nrv.vkEnumerateInstanceVersion(&api);
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "nxnative", .pEngineName = "native renderer", .apiVersion = api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : api };
-    const char *iext[4]; uint32_t nie = 0;
+    const char *iext[6]; uint32_t nie = 0;
 #ifdef __ANDROID__
     iext[nie++] = "VK_KHR_surface"; iext[nie++] = "VK_KHR_android_surface";
 #endif
+    // Vulkan 1.0 drivers (Adreno 5xx, Mali Midgard / G71-G72 on old firmware): the 1.1 queries (features 2, properties 2, external buffer properties) come from
+    // these instance extensions instead (their KHR names, loaded below once the GPU is known); harmless where the driver is newer
+    { uint32_t n = 0; nrv.vkEnumerateInstanceExtensionProperties(NULL, &n, NULL); VkExtensionProperties *ie = calloc(n ? n : 1, sizeof *ie); nrv.vkEnumerateInstanceExtensionProperties(NULL, &n, ie);
+      for (uint32_t i = 0; i < n; i++) {
+          if (!strcmp(ie[i].extensionName, "VK_KHR_get_physical_device_properties2")) iext[nie++] = "VK_KHR_get_physical_device_properties2";
+          else if (!strcmp(ie[i].extensionName, "VK_KHR_external_memory_capabilities")) iext[nie++] = "VK_KHR_external_memory_capabilities"; }
+      free(ie); }
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = nie, .ppEnabledExtensionNames = iext };
     if (nrv.vkCreateInstance(&ici, NULL, &N.inst)) { NLOG("[RED] vkCreateInstance failed"); return; }
 #define I(n) nrv.n = (PFN_##n)nrv.vkGetInstanceProcAddr(N.inst, #n);
@@ -109,24 +117,33 @@ static void init_once(void) {
     for (uint32_t i = 0; i < npd; i++) { VkPhysicalDeviceProperties p; nrv.vkGetPhysicalDeviceProperties(pds[i], &p);
         if (want && *want && (strstr(p.deviceName, want) || (want[0] >= '0' && want[0] <= '9' && (uint32_t)atoi(want) == i))) { N.pd = pds[i]; break; } }
     nrv.vkGetPhysicalDeviceProperties(N.pd, &N.props); nrv.vkGetPhysicalDeviceMemoryProperties(N.pd, &N.memp);
+    if (N.props.apiVersion < VK_API_VERSION_1_1) {   // (a Vulkan 1.0 GPU: the 1.1 queries by their extension names, or none: core features only below)
+        nrv.vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceFeatures2KHR");
+        nrv.vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceProperties2KHR");
+        nrv.vkGetPhysicalDeviceFormatProperties2 = (PFN_vkGetPhysicalDeviceFormatProperties2)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceFormatProperties2KHR");
+        NLOG("a Vulkan 1.0 GPU: %s", nrv.vkGetPhysicalDeviceFeatures2 ? "the 1.1 queries from VK_KHR_get_physical_device_properties2" : "no VK_KHR_get_physical_device_properties2: core features only");
+    }
     uint32_t nq = 0; nrv.vkGetPhysicalDeviceQueueFamilyProperties(N.pd, &nq, NULL);
     VkQueueFamilyProperties qp[16]; if (nq > 16) nq = 16; nrv.vkGetPhysicalDeviceQueueFamilyProperties(N.pd, &nq, qp);
     for (uint32_t i = 0; i < nq; i++) if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { N.qf = i; break; }
     uint32_t ne = 0; nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, ep);
     const char *dext[24]; uint32_t nde = 0;
-    int dynr13 = N.props.apiVersion >= VK_API_VERSION_1_3;
-    if (!dynr13) { if (has_ext(ep, ne, "VK_KHR_dynamic_rendering")) { dext[nde++] = "VK_KHR_dynamic_rendering"; dext[nde++] = "VK_KHR_depth_stencil_resolve"; dext[nde++] = "VK_KHR_create_renderpass2"; }
-                   else NLOG("[RED] the device has neither Vulkan 1.3 nor VK_KHR_dynamic_rendering: this renderer needs one"); }
+    int dynr13 = N.props.apiVersion >= VK_API_VERSION_1_3, dynr_ext = 0;
+    if (!dynr13) { if ((dynr_ext = has_ext(ep, ne, "VK_KHR_dynamic_rendering") && has_ext(ep, ne, "VK_KHR_depth_stencil_resolve") && has_ext(ep, ne, "VK_KHR_create_renderpass2")))
+                       { dext[nde++] = "VK_KHR_dynamic_rendering"; dext[nde++] = "VK_KHR_depth_stencil_resolve"; dext[nde++] = "VK_KHR_create_renderpass2"; }
+                   else NLOG("no Vulkan 1.3 and no VK_KHR_dynamic_rendering (a Vulkan %u.%u driver): render passes for every pass", VK_API_VERSION_MAJOR(N.props.apiVersion), VK_API_VERSION_MINOR(N.props.apiVersion)); }
 #ifdef __ANDROID__
     dext[nde++] = "VK_KHR_swapchain";
     if ((N.dtiming = has_ext(ep, ne, "VK_GOOGLE_display_timing"))) dext[nde++] = "VK_GOOGLE_display_timing";
 #endif
     if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host") && !getenv("DM_NR_NO_HOST_IMPORT"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
+    int drawp_ext = N.props.apiVersion < VK_API_VERSION_1_1 && has_ext(ep, ne, "VK_KHR_shader_draw_parameters"); if (drawp_ext) dext[nde++] = "VK_KHR_shader_draw_parameters";
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
     if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
     if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
     if ((N.divisor = has_ext(ep, ne, "VK_EXT_vertex_attribute_divisor"))) dext[nde++] = "VK_EXT_vertex_attribute_divisor";
+    { const char *e = getenv("DM_NR_PUSH"); if ((N.maxpush = has_ext(ep, ne, "VK_KHR_push_descriptor") && !(e && !strcmp(e, "0")))) dext[nde++] = "VK_KHR_push_descriptor"; }
     free(ep);
     if (!N.host_import) nr_pool_fd_dev_exts(dext, &nde);   // (phones: GPU memory mapped over the pools, nr_pool_fd.c)
     // features: everything the device has, as queried (the game was made for a GPU that has it all)
@@ -141,52 +158,77 @@ static void init_once(void) {
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     void **tail = &f2.pNext;
     #define CHAIN(s) do { *tail = &(s); tail = &(s).pNext; } while (0)
-    if (N.props.apiVersion >= VK_API_VERSION_1_2) { CHAIN(f11); CHAIN(f12); }
-    if (dynr13) CHAIN(f13); else CHAIN(fdr);
+    // draw parameters (the translated shaders read the base vertex / instance: SPIR-V DrawParameters): 1.2 in the 1.1 features, 1.1 in a structure of its own, 1.0 from
+    // VK_KHR_shader_draw_parameters (no feature to ask: enabling the extension is enough). Without any of them the shaders that declare it are not valid there (logged)
+    VkPhysicalDeviceShaderDrawParametersFeatures fdp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES };
+    if (N.props.apiVersion >= VK_API_VERSION_1_2) { CHAIN(f11); CHAIN(f12); } else if (N.props.apiVersion >= VK_API_VERSION_1_1) CHAIN(fdp);
+    if (dynr13) CHAIN(f13); else if (dynr_ext) CHAIN(fdr);   // (a feature structure only for an extension enabled)
     if (N.u8_index) CHAIN(f8);
     if (N.clip_control) CHAIN(fdc);
     if (N.custom_border) CHAIN(fcb);
     if (N.divisor) CHAIN(fvd);
-    nrv.vkGetPhysicalDeviceFeatures2(N.pd, &f2);
+    int have_f2 = nrv.vkGetPhysicalDeviceFeatures2 != NULL;
+    if (have_f2) nrv.vkGetPhysicalDeviceFeatures2(N.pd, &f2);
+    else {   // (a Vulkan 1.0 driver without VK_KHR_get_physical_device_properties2: core features, and no extension that needs a feature structure)
+        nrv.vkGetPhysicalDeviceFeatures(N.pd, &f2.features); f2.pNext = NULL;
+        static const char *const needs_f2[] = { "VK_EXT_index_type_uint8", "VK_EXT_depth_clip_control", "VK_EXT_custom_border_color", "VK_EXT_vertex_attribute_divisor" };
+        uint32_t k = 0; for (uint32_t i = 0; i < nde; i++) { int drop = 0; for (size_t j = 0; j < sizeof needs_f2 / sizeof *needs_f2; j++) drop |= !strcmp(dext[i], needs_f2[j]); if (!drop) dext[k++] = dext[i]; }
+        nde = k; N.u8_index = N.clip_control = N.custom_border = N.divisor = 0; }
+    // descriptor updates after bind: never used here, and asking for them with robustBufferAccess is invalid where the driver says so (VUID-VkDeviceCreateInfo-
+    // robustBufferAccess-10247, Turnip on the Adreno 740; the older engine leaves them off too, nvn_vk.c)
+    f12.descriptorBindingUniformBufferUpdateAfterBind = f12.descriptorBindingStorageBufferUpdateAfterBind = f12.descriptorBindingUniformTexelBufferUpdateAfterBind =
+        f12.descriptorBindingStorageTexelBufferUpdateAfterBind = f12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
+    N.dynren = dynr13 ? f13.dynamicRendering : dynr_ext && fdr.dynamicRendering;
+    { int dp = N.props.apiVersion >= VK_API_VERSION_1_2 ? f11.shaderDrawParameters : N.props.apiVersion >= VK_API_VERSION_1_1 ? fdp.shaderDrawParameters : drawp_ext;
+      if (!dp) NLOG("[RED] no shader draw parameters on this GPU (VK_KHR_shader_draw_parameters / shaderDrawParameters): the shaders that read the base vertex or instance are not valid here"); }
     N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
     N.imageless = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.imagelessFramebuffer;   // (nr_rp.c: render passes only with it)
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
-    if (getenv("DM_VK_NO_BC") && atoi(getenv("DM_VK_NO_BC"))) f2.features.textureCompressionBC = VK_FALSE;   // (the converted route on any GPU, as the older engine's switch)
     N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
     N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader; N.vstores = f2.features.vertexPipelineStoresAndAtomics;
     N.u8_index = N.u8_index && f8.indexTypeUint8; N.clip_control = N.clip_control && fdc.depthClipControl; N.custom_border = N.custom_border && fcb.customBorderColorWithoutFormat;
-    float prio = 1;
-    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = 1, .pQueuePriorities = &prio };
+    // Two queues of the family where it has them: presents go on the second (nr_queue_present), so vkQueuePresentKHR blocking in the window system (Android's
+    //   queueBuffer with the FIFO full, a vsync or more) no longer holds the lock every vkQueueSubmit takes: in Scarlet the game then waited 47 ms a frame on fences
+    //   for work its GPU did in 18-20 (12-02, phone). DM_NR_PRESENT_QUEUE=0: one queue as before
+    float prio[2] = { 1, 1 };
+    int two_q = qp[N.qf].queueCount >= 2; { const char *e = getenv("DM_NR_PRESENT_QUEUE"); if (e && !strcmp(e, "0")) two_q = 0; }
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = two_q ? 2 : 1, .pQueuePriorities = prio };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = nde, .ppEnabledExtensionNames = dext };
+    if (!have_f2) { dci.pNext = NULL; dci.pEnabledFeatures = &f2.features; }   // (features the 1.0 way)
+    { extern void nr_test_device_info(VkDeviceCreateInfo *ci) __attribute__((weak)); if (nr_test_device_info) nr_test_device_info(&dci); }   // (PC tests only: golden_play.c's SIMGAP filter)
     VkResult r = nrv.vkCreateDevice(N.pd, &dci, NULL, &N.dev);
     if (r) { NLOG("[RED] vkCreateDevice failed (%d)", r); return; }
 #define D(n) nrv.n = (PFN_##n)nrv.vkGetDeviceProcAddr(N.dev, #n);
     NR_VK_DEVICE(D)
 #undef D
     if (!nrv.vkCmdBeginRendering) { nrv.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdBeginRenderingKHR"); nrv.vkCmdEndRendering = (PFN_vkCmdEndRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdEndRenderingKHR"); }
-    nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q);
+    nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q); N.qpres = N.q;
+    if (two_q) nrv.vkGetDeviceQueue(N.dev, N.qf, 1, &N.qpres);
+    NLOG("presents: %s", N.qpres != N.q ? "a queue of their own" : qp[N.qf].queueCount < 2 ? "the one queue (the family has one)" : "the one queue (DM_NR_PRESENT_QUEUE=0)");
+    if (N.maxpush && !nrv.vkGetPhysicalDeviceProperties2) N.maxpush = 0;   // (no properties 2: its limit can not be read, so no push descriptors)
+    if (N.maxpush) { VkPhysicalDevicePushDescriptorPropertiesKHR pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
+        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
+        nrv.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdPushDescriptorSetKHR"); N.maxpush = nrv.vkCmdPushDescriptorSetKHR ? pp.maxPushDescriptors : 0; NLOG("push descriptors: programs with up to %u descriptors", N.maxpush); }
+    if (N.host_import && !nrv.vkGetPhysicalDeviceProperties2) N.host_import = 0;
     if (N.host_import) { VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2); N.import_align = hp.minImportedHostPointerAlignment; }
     NLOG("device %s (Vulkan %u.%u.%u, driver %#x): pools %s, GL depth %s, 8-bit indices %s, BC %s",
          N.props.deviceName, VK_VERSION_MAJOR(N.props.apiVersion), VK_VERSION_MINOR(N.props.apiVersion), VK_VERSION_PATCH(N.props.apiVersion), N.props.driverVersion,
          N.host_import ? "imported where the game put them" : nr_pool_fd_route() == 1 ? "the driver's memory mapped over them" : nr_pool_fd_route() == 2 ? "dma-bufs from Android's heap mapped over them" : "[RED] no route: nothing drawn",
-         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : "converted (below)");
+         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : f2.features.textureCompressionETC2 && !(getenv("DM_VK_BC_TRANSCODE") && !strcmp(getenv("DM_VK_BC_TRANSCODE"), "off")) ? (f2.features.textureCompressionASTC_LDR ? "transcoded to ETC2 / ASTC on upload" : "transcoded to ETC2 on upload") : "decoded on upload");
     {   // the format table (dm/gfx/tex/nvn_fmt_vk.c) told what this device has: 24-bit depth where it renders to it, BC textures
         VkFormatProperties a, b; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_X8_D24_UNORM_PACK32, &a); nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_D24_UNORM_S8_UINT, &b);
         nvn_fmt_vk_depth24(!!(a.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT), !!(b.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
-        // no BC: transcoded into ETC2 / EAC (or ASTC) where the GPU has them, a quarter of the memory of decoded RGBA8 (DM_VK_BC_TRANSCODE=off: decoded), as the older engine does
-        { const char *tc = getenv("DM_VK_BC_TRANSCODE"); int etc = !N.has_bc && f2.features.textureCompressionETC2 && !(tc && !strcmp(tc, "off"));
-          nvn_fmt_vk_etc(etc, f2.features.textureCompressionASTC_LDR);
-          if (!N.has_bc) NLOG("BC textures: %s (on the GPU where the BC layer below is on, else the CPU)", etc ? (f2.features.textureCompressionASTC_LDR ? "transcoded into ETC2 / EAC / ASTC" : "transcoded into ETC2 / EAC") : "decoded"); }
         nvn_fmt_vk_bc(N.has_bc);
+        // no BC (Mali, Xclipse, PowerVR): BC textures transcoded to ETC2 / EAC (ASTC where it has it) on upload, else decoded (nr_tex.c img_upload); DM_VK_BC_TRANSCODE=off: decoded
+        { const char *tc = getenv("DM_VK_BC_TRANSCODE"); nvn_fmt_vk_etc(!N.has_bc && f2.features.textureCompressionETC2 && !(tc && !strcmp(tc, "off")), f2.features.textureCompressionASTC_LDR); }
     }
     void *m;
     N.zero_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
     N.support_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
     for (int i = 0; i < 73; i++) *(float *)((uint8_t *)m + 192 + 16 * i) = 1.0f;   // render scale 1.0 (float4 [73] from byte 192, .x read)
     nr_tex_setup();
-    nr_bc_gpu_setup();
 }
 
 // ---------- Game memory pools ----------
@@ -246,6 +288,15 @@ static nr_sub g_subs[NSUB]; static int g_subi;
 static uint64_t g_fence_next = 1, g_fence_done;
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_nr_qmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_nr_pqmu = PTHREAD_MUTEX_INITIALIZER;   // N.qpres when it is a queue of its own
+VkResult nr_queue_present(const VkPresentInfoKHR *pi) {
+    pthread_mutex_t *m = N.qpres != N.q ? &g_nr_pqmu : &g_nr_qmu;
+    pthread_mutex_lock(m); VkResult r = nrv.vkQueuePresentKHR(N.qpres, pi); pthread_mutex_unlock(m); return r;
+}
+void nr_queue_idle_all(void) {
+    pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueWaitIdle(N.q); pthread_mutex_unlock(&g_nr_qmu);
+    if (N.qpres && N.qpres != N.q) { pthread_mutex_lock(&g_nr_pqmu); nrv.vkQueueWaitIdle(N.qpres); pthread_mutex_unlock(&g_nr_pqmu); }
+}
 static void sub_make(nr_sub *s) {
     VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = N.qf };
     nrv.vkCreateCommandPool(N.dev, &pi, NULL, &s->pool);
@@ -430,6 +481,7 @@ static void reset_take(nr_sub *s) {   // at the slot's next use: wait for the he
 }
 void nr_sub_begin(void) {
     nr_init(); if (!N.dev) return;
+    nr_tex_pre_test_flush();   // (DM_NR_PREUPLOAD_TEST only: nr_tex.c)
 #ifndef __ANDROID__
     { static int hooked; if (!hooked++ && dm_fault_hook_register) dm_fault_hook_register(segv_hook); }
 #endif
@@ -445,7 +497,7 @@ void nr_sub_begin(void) {
     s->frame = nr_cur_frame(); nr_frame_gpu_pending(s->frame, 1);
     if (s->rq) { nrv.vkCmdResetQueryPool(s->cb, s->rq, 0, RQ_PER); s->nrq = s->rq_pend = 0; }
     if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 128); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); s->nq = 0; }
-    g_nr_sub = s;
+    g_nr_sub = s; g_nr_cbgen++; g_nr_subgen++;
 }
 static VkCommandBuffer sub_spare(nr_sub *s) {
     if (s->spi < s->nspare) return s->spare[s->spi++];
@@ -469,7 +521,7 @@ void nr_sub_split(void) {
     if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
     s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    nrv.vkBeginCommandBuffer(s->cb, &bi);
+    nrv.vkBeginCommandBuffer(s->cb, &bi); g_nr_cbgen++;
     if (ts) nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2);
 }
 uint64_t nr_sub_splits(void) { return g_splits; }
