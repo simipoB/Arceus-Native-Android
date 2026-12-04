@@ -84,11 +84,21 @@ static void res_init(void) {
     if (v < 1) NLOG("resolution scale: the game's 3D targets drawn at %d %% (DM_NR_RES_SCALE)", (int)(v * 100 + 0.5f));
 }
 float nr_res_scale(void) { if (g_res_cur < 0) res_init(); return g_res_cur; }
-int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
+// The menu's 3D render scale (and the Graphics level, the heat / frame-rate guard's steps) under the native renderer: the host hands its scale here
+// (hle_resscale.c for Sword / Shield, android_main.c / loader.c for Legends: Arceus) instead of lowering the game's own viewport factor, which only some
+// scenes follow (Sword / Shield: modes 1 and 2; the rest, menus and many scenes, stayed at full size: "the 3D render scale does nothing", #315).
+// Applied at a frame's end in steps of 5 %; with DM_NR_RES_SCALE=auto it is the highest the automatic scale goes
+static _Atomic uint32_t g_res_host_bits;   // (float bits; 0: never set)
+void nr_res_host(float s) {
+    if (!(s > 0) || s > 1) s = 1; if (s < 0.25f) s = 0.25f;
+    uint32_t b; memcpy(&b, &s, 4); uint32_t old = __atomic_exchange_n(&g_res_host_bits, b, __ATOMIC_RELAXED);
+    if (old != b) NLOG("resolution scale: %d %% asked by the game's settings", (int)(s * 100 + 0.5f));
+}
+static float res_host(void) { uint32_t b = __atomic_load_n(&g_res_host_bits, __ATOMIC_RELAXED); float f; memcpy(&f, &b, 4); return b ? f : -1; }
+int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1 || res_host() > 0; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
 static int cpu_written(uint64_t serial);
 static uint64_t g_nscaled;
-static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {
-    if (!nr_res_on()) return 0;
+static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {   // (asked of every image, scale or not: a scale set later remakes the eligible ones)
     const nvn_texdesc *d = &t->d;
     if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_MULTISAMPLE) return 0;
     if (!(use & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) return 0;
@@ -707,7 +717,11 @@ static const float RES_STEPS[] = { 1.0f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3
 double nr_gpu_last_ms(void);
 void nr_res_frame(void) {
     g_res_frames++; grave_tick();
-    if (!g_res_auto || g_nr_sub || !N.dev) return;
+    if (g_nr_sub || !N.dev) return;
+    float hs = res_host();
+    if (hs > 0) { float want = (float)(int)(hs * 20 + 0.5f) / 20; if (want > 0.99f) want = 1; if (want < 0.25f) want = 0.25f;   // (the settings' scale: the ceiling under auto)
+        if (!g_res_auto ? want != g_res_cur : g_res_cur > want + 0.001f) { res_apply(want); return; } }
+    if (!g_res_auto) return;
     static double sum; static int n, up_ok, cool; static double budget = -1;
     if (budget < 0) { const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); budget = b ? atof(b) : 1000.0 / (t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; }
     double g = nr_gpu_last_ms(); if (g > 0 && g < 1000) { sum += g; n++; }
@@ -718,6 +732,7 @@ void nr_res_frame(void) {
     float down = k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) ? RES_STEPS[k + 1] : g_res_cur, up = k > 0 ? RES_STEPS[k - 1] : 1.0f;
     if (avg > 0.9 * budget && down >= g_res_min - 0.001f && down < g_res_cur) { NLOG("resolution scale: GPU %.1f ms of %.1f: lower", avg, budget); res_apply(down); up_ok = 0; cool = 1; return; }
     double r = (double)up * up / ((double)g_res_cur * g_res_cur);   // (the pixels a step up adds; the GPU's time grows less than that, so this errs on staying)
+    if (hs > 0 && up > hs + 0.001f) up = g_res_cur;   // (not above the settings' scale)
     if (avg < 0.6 * budget && avg * r < 0.8 * budget && up > g_res_cur) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: higher", avg, budget); res_apply(up); up_ok = 0; cool = 2; } }
     else up_ok = 0;
 }

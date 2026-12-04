@@ -96,6 +96,12 @@ float dm_scene_scale(void) { float arc = dm_arc_scene_scale ? dm_arc_scene_scale
 
 void dm_res_scale_tick(void) {
     static float game = -1, wrote = -1; static uint64_t n; static int nlog, was_mode = -2, nmode;
+    // Under the native renderer (DM_RENDERER=native) the cap and the guard's factor go to the renderer (nr_res_host: its render targets made smaller, in every
+    // scene and every pass, any game: Scarlet / Violet have no row here) and the game's own factor is left as the game asks: the factor here was followed only
+    // in Sword / Shield's modes 1 and 2 (#315)
+    extern int rsel_native(void) __attribute__((weak)); extern void nr_res_host(float) __attribute__((weak));
+    int nrs = rsel_native && nr_res_host && rsel_native();
+    if (nrs) { float h = cap_now() * factor_now(); if (h < RES_MIN) h = RES_MIN; if (h > 1.0f) h = 1.0f; nr_res_host(h); }
     int k = row(); if (k < 0) return;
     uint64_t obj;
     if (!rd((uint64_t)(uintptr_t)(g_base + k_scales[k].ptr_off), &obj, sizeof obj) || !obj) return;   // not created yet
@@ -106,11 +112,11 @@ void dm_res_scale_tick(void) {
     if (!(game > 0 && game <= 1.0f)) { wrote = cur; return; }   // (an unexpected value: left alone; a later request is still seen as the game's)
     // lowered only in the modes where the game itself draws below full size, its dynamic resolution (1) and its fixed 0.8 (2): every pass then follows the scale.
     // A scene in mode 0 pins full size and gets the game's own request back (the game writes 1.0 itself when the mode changes; this covers a value of ours left over)
-    int mode = dyn_mode(k), lower = mode == 1 || mode == 2;
-    g_applies = lower;
+    int mode = dyn_mode(k), lower = (mode == 1 || mode == 2) && !nrs;
+    g_applies = lower || nrs;
     if (mode != was_mode) {
         if (nmode < 200 && (was_mode != -2 || mode != -1)) { nmode++; LOG("render scale: the game's mode %s → %s%s", dyn_name(was_mode), dyn_name(mode),
-                                                                         lower ? "" : ": drawn at the game's own scale, the factor and the cap wait"); }
+                                                                         lower || nrs ? "" : ": drawn at the game's own scale, the factor and the cap wait"); }
         if (mode == 2 && was_mode == 1) {   // dynamic → fixed 0.8: a battle begins (Sword / Shield). DM_FG_ON_BATTLE=1: the frame recorder takes three short recordings of its transition
             static int on = -1; if (on < 0) { const char *e = getenv("DM_FG_ON_BATTLE"); on = e && atoi(e) > 0; }
             extern void nvn_fgr_arm_series(void) __attribute__((weak)); if (on && nvn_fgr_arm_series) nvn_fgr_arm_series(); }

@@ -374,12 +374,14 @@ public final class GameMenu {
             { "saver", t(a, "Battery saver"), t(a, "Battery saver: a cooler phone and a longer battery: 30 fps on Auto, a lighter picture, and it eases off sooner when the phone warms up") } });
         // a slider (the user, 2026-11-19): the leftmost position Auto, then 35 % (Sword / Shield: budget GPUs such as the Adreno 610 / 613 or Mali-G52; Legends: Arceus
         //   from 50 %, as low as its own setting goes) to 100 % in steps of 5; stored as before ("" Auto, "0.85"), so env.txt and the engine are unchanged
-        if (!GameSettings.paldea(a)) {
-            final int lo = GameSettings.arceus(a) ? 10 : 7, auto = lo - 1;   // (position v = v * 5 %)
+        // Scarlet / Violet: only on the native renderer (its own target scale, nr_res_host; the older engine has no scale for them). Legends: Arceus from 35 % there too
+        final boolean nrs = "native".equals(GameSettings.get(a, "DM_RENDERER"));
+        if (!GameSettings.paldea(a) || nrs) {
+            final int lo = GameSettings.arceus(a) && !nrs ? 10 : 7, auto = lo - 1;   // (position v = v * 5 %)
             slider(a, t(a, "3D render scale"), "DM_RES_CAP", auto, 20, auto, v -> v == auto ? t(a, "Auto") : (v * 5) + " %",
                    v -> v == auto ? "" : String.format(java.util.Locale.ROOT, "%.2f", v * 5 / 100.0),
                    st -> { try { double d = Double.parseDouble(st); return Math.max(lo, Math.min(20, (int) Math.round(d * 20))); } catch (RuntimeException e) { return auto; } });
-            note(a, GameSettings.arceus(a) ? t(a, "Left: Auto, the game's own resolution. Lower: cooler and faster, the 3D softer; text and menus stay sharp.")
+            note(a, GameSettings.arceus(a) || GameSettings.paldea(a) ? t(a, "Left: Auto, the game's own resolution. Lower: cooler and faster, the 3D softer; text and menus stay sharp.")
                                            : t(a, "Left: Auto, what the Graphics setting gives, lowered by itself when the phone is hot. Lower: cooler and faster, the 3D softer; text and menus stay sharp."));
         }
         if (GameSettings.has60(a)) choice(a, "DM_FPS_TARGET", t(a, "Frame rate"), new String[][] { { "", t(a, "Auto"), t(a, "Auto: this phone gets %s fps", GameSettings.arceus(a) ? "30" : p[5]) },

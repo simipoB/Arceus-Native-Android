@@ -321,9 +321,11 @@ JNIEXPORT jboolean JNICALL Java_com_nxnative_GameMenu_nativeSetting(JNIEnv *env,
         } }
 #if DM_PORT_ARCEUS
     else if (!strcmp(k, "DM_RES_CAP")) {   // Legends: Arceus's 3D render scale (loader.c arc_scale): live; Auto = the game's own (1.0)
-        extern void dm_arc_scale_set(float) __attribute__((weak)); float c = v ? (float)atof(v) : 1.0f; if (!(c >= 0.5f && c <= 1.0f)) c = 1.0f;
+        extern void dm_arc_scale_set(float) __attribute__((weak)); extern int rsel_native(void) __attribute__((weak)); extern void nr_res_host(float) __attribute__((weak));
+        float c = v ? (float)atof(v) : 1.0f;
         if (v) setenv("DM_RES_CAP", v, 1); else unsetenv("DM_RES_CAP");
-        if (dm_arc_scale_set) dm_arc_scale_set(c); else now = 0; }
+        if (rsel_native && nr_res_host && rsel_native()) { if (!(c >= 0.35f && c <= 1.0f)) c = 1.0f; nr_res_host(c); fprintf(stderr, "3D render scale: %.0f %% (native renderer), set while playing\n", c * 100); }   // (the renderer's scale: no game resize, so no live-resize crash)
+        else { if (!(c >= 0.5f && c <= 1.0f)) c = 1.0f; if (dm_arc_scale_set) dm_arc_scale_set(c); else now = 0; } }
 #else
     else if (!strcmp(k, "DM_RES_CAP")) { extern void dm_res_cap_set(float) __attribute__((weak)); extern int dm_res_scale_ready(void);
         float c = v ? (float)atof(v) : 0; const char *g = getenv("DM_GRAPHICS");
@@ -333,7 +335,8 @@ JNIEXPORT jboolean JNICALL Java_com_nxnative_GameMenu_nativeSetting(JNIEnv *env,
         atomic_fetch_add(&g_lvl_gen, 1);
         g_user_cap = c; c = display_cap(c);   // (Mode: Performance keeps it at the 720p step at most)
         if (display_cap(1.0f) < 1.0f) { char b[16]; snprintf(b, sizeof b, "%.3f", c); setenv("DM_RES_CAP", b, 1); }   // (held: Auto's guard leaves it alone)
-        if (&dm_res_cap_set && dm_res_scale_ready()) { dm_res_cap_set(c); fprintf(stderr, "3D render scale: %.0f %% (%s), set while playing\n", c * 100, v ? "chosen" : "Auto"); } else now = 0; }
+        extern int rsel_native(void) __attribute__((weak));   // (native renderer: any game, every scene, through hle_resscale.c's tick)
+        if (&dm_res_cap_set && (dm_res_scale_ready() || (rsel_native && rsel_native()))) { dm_res_cap_set(c); fprintf(stderr, "3D render scale: %.0f %% (%s), set while playing\n", c * 100, v ? "chosen" : "Auto"); } else now = 0; }
 #endif
     else if (!strcmp(k, "DM_RSTICK_SENS")) { extern _Atomic int dm_rstick_pct __attribute__((weak)); int p = v ? atoi(v) : 100; if (p < 25 || p > 400) p = 100; if (&dm_rstick_pct) atomic_store(&dm_rstick_pct, p); else now = 0; }   // (the touch click follows it at once; the game's motors are GameActivity's, GameMenu decides)
     else if (!strcmp(k, "DM_LSTICK_SENS")) { extern _Atomic int dm_lstick_pct __attribute__((weak)); int p = v ? atoi(v) : 100; if (p < 50 || p > 300) p = 100; if (&dm_lstick_pct) atomic_store(&dm_lstick_pct, p); else now = 0; }   // (hle_hid.c lsens)
