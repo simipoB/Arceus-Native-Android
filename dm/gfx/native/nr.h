@@ -156,7 +156,8 @@ typedef struct nr_img {
     struct nr_img *next;
     // Resolution scale (DM_NR_RES_SCALE, nr_res_scale): w / h are the image's own size; lw / lh the size the game gave it; scaled: they differ (a 3D render target
     // drawn at fewer pixels). twin_img: the image at the game's size, made at the first copy to or from memory, through which such copies go (blitted)
-    uint32_t lw, lh; uint8_t scaled, elig; struct nr_img *twin_img;   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
+    uint32_t lw, lh; uint8_t scaled, elig; struct nr_img *twin_img;
+    uint32_t att_gen;   // (nr_exec.c narrow barriers: drawn into as an attachment since full barrier number att_gen)   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
 } nr_img;
 float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
 int nr_res_on(void);                          // a scale other than 1 is possible this run
@@ -224,7 +225,7 @@ typedef struct nr_shader {
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute, tf, push;   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    nr_shader *sh[6]; int compute, tf, push, stw;   // (stw: nr_exec.c prog_stw)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;
