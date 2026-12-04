@@ -88,7 +88,7 @@ float nr_res_scale(void) { if (g_res_cur < 0) res_init(); return g_res_cur; }
 // (hle_resscale.c for Sword / Shield, android_main.c / loader.c for Legends: Arceus) instead of lowering the game's own viewport factor, which only some
 // scenes follow (Sword / Shield: modes 1 and 2; the rest, menus and many scenes, stayed at full size: "the 3D render scale does nothing", #315).
 // Applied at a frame's end in steps of 5 %; with DM_NR_RES_SCALE=auto it is the highest the automatic scale goes
-static _Atomic uint32_t g_res_host_bits;   // (float bits; 0: never set)
+static uint32_t g_res_host_bits;   // (float bits, through __atomic_*; 0: never set)
 void nr_res_host(float s) {
     if (!(s > 0) || s > 1) s = 1; if (s < 0.25f) s = 0.25f;
     uint32_t b; memcpy(&b, &s, 4); uint32_t old = __atomic_exchange_n(&g_res_host_bits, b, __ATOMIC_RELAXED);
