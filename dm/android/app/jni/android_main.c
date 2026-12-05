@@ -711,7 +711,9 @@ static void quality_tier(void) {
     struct qt_set q[8]; int n = qt_settings(game, tier, q); char set[320] = "", kept[320] = ""; size_t a = 0, b = 0;
     // the native renderer's automatic resolution, unless the player chose a resolution (the 3D render scale slider: DM_RES_CAP; or DM_NR_RES_SCALE in env.txt)
     const char *rc = getenv("DM_RES_CAP"), *rs = getenv("DM_NR_RES_SCALE"); int res_own = (rc && *rc) || (rs && *rs);
-    if (!res_own) n += qt_res_settings(tier, q + n);
+    // Not on Legends: Arceus (phone 12-05, int14 on the S25+): auto plus SGSR left the 3D picture black (the HUD drew), and auto without SGSR cost the pacing
+    //   (247 frames in 10 s, 106 uneven, against a locked 300 with the tier off). Arceus keeps its fixed scale (heat_boot's nr_res_host 0.67) until both are found
+    if (!res_own && !DM_PORT_ARCEUS) n += qt_res_settings(tier, q + n);
     for (int i = 0; i < n; i++) {
         const char *cur = getenv(q[i].env); int lt = lite && (!strcmp(q[i].env, "DM_SHADOWS") || !strcmp(q[i].env, "DM_DRAW_DIST"));
         if (qt_may_set(cur, lt, tier)) { setenv(q[i].env, q[i].val, 1); if (a < sizeof set) a += (size_t)snprintf(set + a, sizeof set - a, " %s=%s", q[i].env, q[i].val); }
@@ -720,6 +722,7 @@ static void quality_tier(void) {
     fprintf(stderr, "boot: quality tier %s%s (chip profile %s, %.1f GB, graphics %s):%s%s\n", qt_names[tier], f >= 0 ? " (DM_QUALITY_TIER)" : "", p ? p->name : "none", gb,
             getenv("DM_GRAPHICS") ? getenv("DM_GRAPHICS") : "default", a ? " set" : n ? " nothing set" : " nothing changed", set);
     if (b) fprintf(stderr, "boot: quality tier: the player's own kept:%s\n", kept);
+    if (DM_PORT_ARCEUS && !res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out on Legends: Arceus (black picture / uneven pacing under auto)\n");
     if (res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out, the player chose one (%s=%s)\n", rc && *rc ? "DM_RES_CAP" : "DM_NR_RES_SCALE", rc && *rc ? rc : rs);
 }
 // 1 while the native renderer's automatic resolution runs (DM_NR_RES_SCALE=auto under DM_RENDERER=native: nr_tex.c nr_res_frame steps the scale by the GPU's time).
