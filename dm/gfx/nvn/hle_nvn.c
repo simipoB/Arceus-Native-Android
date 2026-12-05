@@ -654,6 +654,8 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     return 1;
 }
 int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
+    extern int gr_prog_key(const prog_t *p, unsigned st, uint8_t key[8]) __attribute__((weak));   // (DM_GR=2: programs the game renderer set keep their keys there, dm/gfx/gr/gr_nvn.c)
+    if (gr_prog_key) { int r = gr_prog_key(p, st, key); if (r >= 0) return r; }
     if (st >= p->nstage) return 0;
     prog_keys_t *k = pk_get(p, 1);
     if (!(k->ok >> st & 1)) { keys_hash(&p->sd[st], 0, k->key[st]); k->ok |= (uint8_t)(1u << st); }
@@ -1250,6 +1252,10 @@ static nvn_replay_work g_rq_work;   // (replay thread only)
 void gr_rq_run(const void *l, const void *nvn, uint64_t serial) __attribute__((weak));
 int nvn_rq_gr(const void *l, const void *nvn, uint64_t serial);
 int nvn_rq_gr(const void *l, const void *nvn, uint64_t serial) { if (!rq_on() || !gr_rq_run) return 0; rq_push((rq_item){ .kind = RQ_GR, .o = (void *)l, .q = (void *)nvn, .tag = serial }); return 1; }
+// The game renderer's own descriptor registrations (dm/gfx/gr/gr_nvn.c, DM_GR=2): into the same queue, in order with its submissions, until the queue is its own too
+void nvn_rq_reg_tex(int id, const tex_t *t, const view_t *v); void nvn_rq_reg_samp(int id, const samp_par *s);
+void nvn_rq_reg_tex(int id, const tex_t *t, const view_t *v) { rq_reg_tex(id, t, v); }
+void nvn_rq_reg_samp(int id, const samp_par *s) { rq_reg_samp(id, s); }
 static void rq_run(const rq_item *it) {   // (nvn_rq.h rq_main: on the replay thread)
     uint64_t w0 = now_ns(), s0 = atomic_load(&g_st_slot_ns);
     if (it->kind == RQ_SUBMIT) { g_rq_at = "submit"; sub_run((NVNqueue *)it->q, it->n, (const NVNcommandHandle *)it->h); free(it->h); }

@@ -36,14 +36,27 @@ PURE = [
     r'|CopyBufferToTexture|CopyTextureToBuffer|ClearTexture(ui)?|CopyTextureToTexture|SetCopy(Row|Image)Stride|SetBlendColor|\w*TransformFeedback\w*'
     r'|SetRenderEnable\w*|SetDepthClamp|SetAlphaRef|SetLineWidth|SetPointSize|SetPrimitiveRestart|SetRasterizerDiscard|SetSampleMask|SetConservativeRasterEnable'
     r'|SetTiledCache\w+|SetColorReduction\w+|Downsample\w*|GetCommandMemoryUsed|GetControlMemoryUsed|SetCommandMemoryCallbackEnabled)',
+    # (batch 4) descriptor pools: each pool's base in one ID space, the registrations (reg_note: what changed, for gr's kept secondaries; then the replay's ID tables, through
+    #   the NVN layer's queue for now: nvn_rq_reg_tex / nvn_rq_reg_samp, in order with the submissions) and every bind that numbers by the pool bound
+    r'nvn(Texture|Sampler)Pool(Initialize|Finalize|RegisterTexture|RegisterImage|RegisterSampler)',
+    r'nvnCommandBuffer(Set(Texture|Sampler)Pool|BindImages?|BindSeparate\w+|BindTexture|BindTexturesDeferred)',
+    # (batch 5) textures and programs: the backend's objects (mtl_tex_init / mtl_tex_release, the program keys and mtl_prog_release). A finalize waits for the
+    #   queue first (the NVN layer's still: rq_drain); the CPU-filled texture tracking (ft_*) is off for every game this builds (gr_nvn.c)
+    r'nvnTexture(Initialize|Finalize|WriteTexels|WriteTexelsStrided|FlushTexels|ReadTexels|ReadTexelsStrided|InvalidateTexels)',
+    r'nvnProgram(Finalize|SetShaders|SetShadersExt|SetSampleShading)',
 ]
 # Not pure though they match: they reach hle_nvn.c's tables or the old engine (left to it until their family moves)
 NOT = {'nvnTextureBuilderSetPackagedTextureData'}
-HELPERS = ['log_layout', 'tex_swz', 'ev_signal', 'rec', 'copy_view', 'tex_snap', 'bind_state', 'rec_downsample']   # static helpers the copies call (copied too); g_devinfo / nvn_api / g_layout_logged come with them below
+HELPERS = ['log_layout', 'tex_swz', 'ev_signal', 'rec', 'copy_view', 'tex_snap', 'bind_state', 'rec_downsample', 'dpool_add', 'dpool_base', 'cb_pool_set', 'reg_note', 'bind_handles',
+           'tex_cpu_written', 'write_region_bl', 'write_texels', 'read_texels', 'pk_get', 'pk_drop', 'keys_hash']   # static helpers the copies call (copied too); g_devinfo / nvn_api / g_layout_logged come with them below
 STATIC_BLOCKS = [r'^static const int g_devinfo\[\] = \{', r'^__attribute__\(\(weak\)\) int dm_sdk_major', r'^static void nvn_api\(int api\[2\]\) \{',
                  r'^static uint64_t g_layout_logged;', r'^typedef struct \{ NVNdevice \*dev; const pool_t \*pool; int64_t off; uint64_t size; \} buf_builder_t;',
                  r'^typedef struct \{ uint32_t magic; const pool_t \*pool; int64_t off; uint64_t size; \} buf_t;',
-                 r'^#define REC\(', r'^#define RECN\(', r'^#define SNAP_OFF\(', r'^#define REC_SNAP\(', r'^enum \{ MDI_MAX = ']
+                 r'^#define REC\(', r'^#define RECN\(', r'^#define SNAP_OFF\(', r'^#define REC_SNAP\(', r'^enum \{ MDI_MAX = ',
+                 r'^enum \{ NDPOOL = ', r'^static struct dpool_base ', r'^static int g_ntpb, ', r'^static pthread_mutex_t g_dpool_mu ', r'^static struct \{ const void \*cmd; ',
+                 r'^static _Atomic uint64_t g_reg_changes;',
+                 r'^typedef struct \{ uint8_t key\[6\]\[8\]; uint8_t ok; \} prog_keys_t;', r'^static pthread_mutex_t g_pk_mu ',
+                 r'^typedef struct \{ NVNbufferAddress data; const void \*control; uint64_t ext; \} shader_data_ext;']
 
 def blocks(src):
     """(name, text) of every NVN(...) / NVN_NOPROTO(...) definition, braces balanced"""
@@ -79,7 +92,8 @@ def static_block(src, pat):
     return src[s:e]
 
 def helper(src, name):
-    m = re.search(r'^static [^\n(]*?\b' + name + r'\(', src, re.M)
+    # (the definition, not a declaration ahead of it: no ';' before its body's '{')
+    m = next((x for x in re.finditer(r'^static [^\n(]*?\b' + name + r'\(', src, re.M) if ';' not in src[x.end():src.index('{', x.end())]), None)
     if not m: sys.exit('gr_nvn_gen: helper not found: ' + name)
     d = 0; j = src.index('{', m.start())
     while True:

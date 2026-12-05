@@ -44,6 +44,32 @@ typedef struct { const char *name; void *fn; } gr_own_fn;
 #define QB(b) ((queue_builder_t *)(b))
 #define WB(b) ((win_builder_t *)(b))
 void mtl_set_origin_lower_left(int on); void mtl_set_depth_zero(int on); void mtl_xv_window_tex(uint64_t serial);   // (the backend: dm/gfx/native/nr_shim.c)
+void mtl_set_tex_pool_n(int n);
+// Descriptor registrations go to the replay's ID tables through the NVN layer's queue, in order with the submissions it carries (hle_nvn.c), until the queue moves here
+void nvn_rq_reg_tex(int id, const tex_t *t, const view_t *v); void nvn_rq_reg_samp(int id, const samp_par *s);
+#define rq_reg_tex nvn_rq_reg_tex
+#define rq_reg_samp nvn_rq_reg_samp
+// Textures and programs: the backend's objects (nvn_mtl.h, the native renderer's shim), serials from the NVN layer's counter (one numbering for both, while the game
+//   itself may still make NVN objects), and a finalize waits for the NVN layer's queue (rq_drain) until the queue moves here
+#include "../nvn/nvn_mtl.h"
+#include "../tex/nvn_deswizzle.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <CommonCrypto/CommonDigest.h>
+uint64_t nvn_new_serial(void); void rq_drain(void); void dm_guest_write_prepare(void *p, uint64_t n);
+__attribute__((weak)) void gr_note_cpu_written(const tex_t *t);
+// The CPU-filled texture tracking (hle_nvn.c ft_*: profiles tex_flush_upload / tex_dirty_upload, Tears of the Kingdom) is off for every game the game renderer runs
+#if DM_GAME_TEX_FLUSH_UPLOAD || DM_GAME_TEX_DIRTY_UPLOAD
+#error "the game renderer has no copy of the NVN layer's CPU-filled texture tracking (hle_nvn.c ft_*): move it before running this game's profile under DM_GR=2"
+#endif
+static void ft_add(const tex_t *t) { (void)t; }
+static void ft_del(uint64_t serial) { (void)serial; }
+static void ft_flush(const uint8_t *a, uint64_t n) { (void)a; (void)n; }
+// Separate texture binds' first slot (as hle_nvn.c: 128 for a game whose profile has nvn_septex_base)
+#ifdef DM_GAME_NVN_SEPTEX_BASE
+#define SEPTEX_SLOT0 128
+#else
+#define SEPTEX_SLOT0 0
+#endif
 
 // ---------- command recording: into the game renderer's list for the command buffer (gr_rec.c), never the game's command memory ----------
 // Every NVN command buffer records into a gr list of its own while gr_nvn_mode() (DM_GR=2; Sword / Shield unless DM_GR_SIGFX=0): gr_rec.c gr_nvn_begin / gr_nvn_end
@@ -85,6 +111,16 @@ GRN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t
 
 #include "gr_nvn_pure.inc"
 
+// A program's stage key for the backend (hle_nvn.c prog_key asks here first): as prog_key, from this file's own key table; -1 when the game renderer did not set it
+int gr_prog_key(const prog_t *p, unsigned st, uint8_t key[8]);
+int gr_prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
+    prog_keys_t *k = pk_get(p, 0); if (!k) return -1;
+    if (st >= p->nstage) return 0;
+    if (!(k->ok >> st & 1)) { keys_hash(&p->sd[st], 0, k->key[st]); k->ok |= (uint8_t)(1u << st); }
+    memcpy(key, k->key[st], 8);
+    return 1;
+}
+
 // (the NVN layer's DM_VK_TRACE_FS block left out: it reads the program table, which has not moved)
 GRN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
     *REC(c, OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){(const prog_t *)p, stages};
@@ -99,6 +135,9 @@ GR_NONE(nvnCommandBufferInsertDebugMarker); GR_NONE(nvnCommandBufferPushDebugGro
 GR_NONE(nvnCommandBufferPopDebugGroupId); GR_NONE(nvnCommandBufferInsertDebugMarkerStatic); GR_NONE(nvnCommandBufferWaitEvent); GR_NONE(nvnWindowFinalize);
 // (no implementation in the NVN layer either: it answers 0. Kept the same until a phone run says the game uses the answer)
 GR_NONE(nvnWindowGetNativeWindow);
+// (none in the NVN layer either. Sword / Shield's ClearShaderResources binds null handles with it (gr_api_sigfx.c sig_clear_textures); NVN would bind
+//   descriptor 0 there, which nothing has done so far: left as it was until a phone run compares the two)
+GR_NONE(nvnCommandBufferBindTextures);
 
 // ---------- by name ----------
 extern const gr_own_fn __start_grnvn[] __attribute__((weak)), __stop_grnvn[] __attribute__((weak));
