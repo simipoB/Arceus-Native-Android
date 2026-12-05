@@ -378,7 +378,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_BIND_VBUF: { const p_bind_vbuf *v = a; for (int i = 0; i < v->n && v->first + i < 16; i++) { B.vbuf[v->first + i] = v->r[i].address; B.vbuf_size[v->first + i] = v->r[i].size; } break; }
     case OP_BIND_UBO: case OP_BIND_SSBO: { const p_bind_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) {
         if (h->op == OP_BIND_UBO) B.ubo[b->stage][b->index] = (gr_buf){ b->addr, b->size }; else B.ssbo[b->stage][b->index] = (gr_buf){ b->addr, b->size }; } break; }
-    case OP_BIND_TEX: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.tex[b->stage], 128, b); break; }
+    case OP_BIND_TEX: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.tex[b->stage], GR_NTEX, b); break; }
     case OP_BIND_SAMP: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.samp[b->stage], 128, b); break; }
     case OP_BIND_IMG: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < 6) handles_in(B.img[b->stage], 32, b); break; }
     case OP_STENCIL: { const p_stencil *s = a; for (int f = 0; f < 2; f++) { if (!(s->face >> f & 1)) continue;   // (face: 1 front, 2 back, 3 both)
@@ -453,7 +453,7 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_VERTEX_BUFFER: { const grc_vbuf *v = a; if (v->slot >= 0 && v->slot < 16) { B.vbuf[v->slot] = v->addr; B.vbuf_size[v->slot] = v->size; } break; }
         case GRC_CONSTANT_BUFFER: { const grc_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->slot >= 0 && b->slot < 16) B.ubo[b->stage][b->slot] = (gr_buf){ b->addr, b->size }; break; }
         case GRC_STORAGE_BUFFER: { const grc_buf *b = a; if (b->stage >= 0 && b->stage < 6 && b->slot >= 0 && b->slot < 16) B.ssbo[b->stage][b->slot] = (gr_buf){ b->addr, b->size }; break; }
-        case GRC_TEXTURE: { const grc_tex *t = a; if (t->stage >= 0 && t->stage < 6 && t->slot >= 0 && t->slot < 128) B.tex[t->stage][t->slot] = t->handle; break; }
+        case GRC_TEXTURE: { const grc_tex *t = a; if (t->stage >= 0 && t->stage < 6 && t->slot >= 0 && t->slot < GR_NTEX) B.tex[t->stage][t->slot] = t->handle; break; }
         case GRC_IMAGE: { const grc_tex *t = a; if (t->stage >= 0 && t->stage < 6 && t->slot >= 0 && t->slot < 32) B.img[t->stage][t->slot] = t->handle; break; }
         case GRC_POOL: { const uint8_t *pl = ((const grc_pool *)a)->pool; const void *np = *(void *const *)(pl + 0x10);   // (+1 kind: 1 texture, 2 sampler)
             if (pl[1] == 1) B.tex_pool = np; else if (pl[1] == 2) B.samp_pool = np; break; }

@@ -19,9 +19,10 @@ typedef struct {
 
 // The resources bound per stage (0-4 graphics, 5 compute), as the shaders read them
 typedef struct { uint64_t addr, size; } gr_buf;
+enum { GR_NTEX = 256 };
 typedef struct {
     gr_buf ubo[6][16], ssbo[6][16];
-    uint64_t tex[6][128], img[6][32], samp[6][128];   // texture handles (texture | sampler << 20), image handles, separate sampler handles
+    uint64_t tex[6][GR_NTEX], img[6][32], samp[6][128];   // (GR_NTEX: 256 texture slots, as nr_exec.c NTEX; 128 before, and slots past it were dropped) texture handles (texture | sampler << 20), image handles, separate sampler handles
     uint64_t vbuf[16], vbuf_size[16];
     const void *tex_pool, *samp_pool;   // NVNtexturePool / NVNsamplerPool (dpool_t) last set
 } gr_bindings;

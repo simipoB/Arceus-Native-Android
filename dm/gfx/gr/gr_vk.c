@@ -362,7 +362,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
                     else { memcpy(d + 0x200, g_dispatch_dim, 12);
                            for (int q = 0; q < 16; q++) { uint64_t a = B->ubo[5][q].addr; uint32_t sz = (uint32_t)B->ubo[5][q].size; memcpy(d + 0x210 + 16 * q, &a, 8); memcpy(d + 0x210 + 16 * q + 8, &sz, 4); } }
                 } else {
-                    for (int q = 0; q < DM_GAME_NVN_TEX_SLOTS && q < 128; q++) { uint32_t th = (uint32_t)B->tex[st][q]; memcpy(d + DM_GAME_NVN_TEX_BASE + 8 * q, &th, 4); }
+                    for (int q = 0; q < DM_GAME_NVN_TEX_SLOTS && q < GR_NTEX; q++) { uint32_t th = (uint32_t)B->tex[st][q]; memcpy(d + DM_GAME_NVN_TEX_BASE + 8 * q, &th, 4); }
                     for (int q = 0; q < DM_GAME_NVN_IMG_SLOTS && q < 32; q++) { uint32_t ih = (uint32_t)B->img[st][q]; memcpy(d + DM_GAME_NVN_IMG_BASE + 8 * q, &ih, 4); }
                     for (int q = 0; q < 128; q++) { uint32_t sh = (uint32_t)B->samp[st][q]; memcpy(d + DM_GAME_NVN_SAMP_BASE + 8 * q, &sh, 4); }
                 }
@@ -397,7 +397,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
         }
         case SPV_RES_TEX: case SPV_RES_SIMG: case SPV_RES_IMG: {
             int storage = r->kind == SPV_RES_IMG; int tid = 0, sid = 0;
-            if (h->what == NW_TEX) { uint64_t th = h->reg < 128 ? B->tex[st][h->reg] : 0; tid = (int)(th & 0xfffff); sid = (int)(th >> 20 & 0xfff); }
+            if (h->what == NW_TEX) { uint64_t th = h->reg < GR_NTEX ? B->tex[st][h->reg] : 0; tid = (int)(th & 0xfffff); sid = (int)(th >> 20 & 0xfff); }
             else if (h->what == NW_TEXU) { uint32_t th = ubo_word(c, B, st, h->reg, h->off); tid = (int)(th & 0xfffff); sid = (int)(th >> 20); }
             else if (h->what == NW_IMG) tid = h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0;
             if (h->skind == NS_SEP) sid = h->sreg < 128 ? (int)(B->samp[st][h->sreg] >> 20) : 0;
@@ -415,7 +415,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
         }
         case SPV_RES_SAMP: ii[nw] = (VkDescriptorImageInfo){ nr_dummy_samp(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
         case SPV_RES_TBUF: case SPV_RES_IBUF: {
-            int tid = r->kind == SPV_RES_IBUF ? (h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0) : (h->reg < 128 ? (int)(B->tex[st][h->reg] & 0xfffff) : 0);
+            int tid = r->kind == SPV_RES_IBUF ? (h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0) : (h->reg < GR_NTEX ? (int)(B->tex[st][h->reg] & 0xfffff) : 0);
             cb_id(c, 0, tid); bv[nw] = nr_tex_bview(tid, r->sclass); w[nw].pTexelBufferView = &bv[nw]; nw++; break;
         }
         }
@@ -429,7 +429,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
 // remakes images). g_gsup_b 0: the shared support buffer, all 1 ----------
 static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *r, const nr_how *h) {   // (the texture id a binding reads: stage_writes's own rule)
     if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) return 0;
-    if (h->what == NW_TEX) return h->reg < 128 ? (int)(B->tex[st][h->reg] & 0xfffff) : 0;
+    if (h->what == NW_TEX) return h->reg < GR_NTEX ? (int)(B->tex[st][h->reg] & 0xfffff) : 0;
     if (h->what == NW_TEXU) return (int)(ubo_word(c, B, st, h->reg, h->off) & 0xfffff);
     if (h->what == NW_IMG) return h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0;
     return 0;
