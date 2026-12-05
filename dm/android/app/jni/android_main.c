@@ -369,6 +369,17 @@ static void *combo_hold_main(void *p) {
     return NULL;
 }
 JNIEXPORT jlong JNICALL Java_com_nxnative_GameActivity_nativeFrames(JNIEnv *env, jclass c) { (void)env; (void)c; return dm_nvn_frame_count ? (jlong)dm_nvn_frame_count() : -1; }   // the performance overlay's fps
+// The performance overlay's line as a premultiplied RGBA picture (GameActivity.java perfBitmap), w x h at x, y in window pixels: the native renderer draws it into the frame
+//   (nr_ovl.c nr_ovl_text_set). Returns 1 while it does (drawn in the last 2 s), and the activity then leaves its popup window out: the popup was a layer the compositor
+//   drew with the GPU every refresh, and under the game renderer half the frames reached the panel a refresh late (S25+, 12-05). 0: the popup stays (other renderers)
+void nr_ovl_text_set(const uint8_t *rgba, int w, int h, int x, int y) __attribute__((weak)); int nr_ovl_text_live(void) __attribute__((weak));
+JNIEXPORT jint JNICALL Java_com_nxnative_GameActivity_nativePerfText(JNIEnv *env, jclass c, jbyteArray px, jint w, jint h, jint x, jint y) {
+    (void)c; if (!nr_ovl_text_set) return 0;
+    if (!px || w <= 0 || h <= 0 || (*env)->GetArrayLength(env, px) < (jsize)w * h * 4) { nr_ovl_text_set(NULL, 0, 0, 0, 0); return 0; }
+    jbyte *b = (*env)->GetPrimitiveArrayCritical(env, px, NULL); if (!b) return 0;
+    nr_ovl_text_set((const uint8_t *)b, w, h, x, y); (*env)->ReleasePrimitiveArrayCritical(env, px, b, JNI_ABORT);
+    return nr_ovl_text_live && nr_ovl_text_live();
+}
 static void *minus_hold_main(void *p) {
     int seq = (int)(intptr_t)p; usleep(3000000);
     if (atomic_load(&g_minus_held) && atomic_load(&g_minus_seq) == seq) front_open_menu(1);

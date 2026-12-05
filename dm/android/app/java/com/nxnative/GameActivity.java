@@ -155,20 +155,43 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         }, 3000);
     }
     // ---------- the performance overlay (☰ → Performance overlay): fps, temperature, GPU, free memory, battery, once a second at the top left ----------
-    private android.widget.PopupWindow perf; private android.os.Handler perfH; private long perfFrames = -1, perfT;
+    // The native renderer draws the line into the game's own frame (android_main.c nativePerfText, nr_ovl.c): a popup window is a second layer that the compositor drew
+    //   with the GPU every refresh, and under the game renderer half the frames then reached the screen a refresh late (S25+, 12-05). The popup is kept for the
+    //   other renderers: shown only when the engine draws and the native renderer has not taken the line for 2 s
+    private android.widget.PopupWindow perf; private android.os.Handler perfH; private long perfFrames = -1, perfT; private boolean perfOn; private int perfMiss;
+    private static native int nativePerfText(byte[] rgba, int w, int h, int x, int y);   // 1: the native renderer draws the line (android_main.c)
     void perfOverlay(boolean on) {
         runOnUiThread(() -> {
-            if (!on) { if (perf != null) perf.dismiss(); perf = null; return; }
-            if (perf != null) return;
+            if (!on) { perfOn = false; if (perf != null) perf.dismiss(); perf = null; try { nativePerfText(null, 0, 0, 0, 0); } catch (UnsatisfiedLinkError e) { } return; }
+            if (perfOn) return;
+            perfOn = true; perfMiss = 0;
             android.widget.TextView t = new android.widget.TextView(this); t.setTextColor(0xFFFFFFFF); t.setTextSize(11); t.setShadowLayer(3, 0, 0, 0xFF000000);
             t.setBackgroundColor(0x66000000); t.setPadding(12, 4, 12, 4);
-            perf = new android.widget.PopupWindow(t, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, false);
-            perf.setTouchable(false);
-            android.view.View root = getWindow().getDecorView();
-            root.post(() -> { if (perf != null) try { perf.showAtLocation(root, android.view.Gravity.TOP | android.view.Gravity.START, 16, 16); } catch (RuntimeException e) { perf = null; } });
             if (perfH == null) perfH = new android.os.Handler(android.os.Looper.getMainLooper());
-            perfH.post(new Runnable() { public void run() { if (perf == null) return; t.setText(perfLine()); perfH.postDelayed(this, 1000); } });
+            perfH.post(new Runnable() { public void run() {
+                if (!perfOn) return;
+                String line = perfLine(); t.setText(line);
+                int drawn = 0;
+                try { android.graphics.Bitmap b = perfBitmap(line); byte[] px = new byte[b.getByteCount()]; b.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(px));
+                      drawn = nativePerfText(px, b.getWidth(), b.getHeight(), 16, 16); b.recycle(); } catch (UnsatisfiedLinkError | RuntimeException e) { }
+                if (drawn == 1) { perfMiss = 0; if (perf != null) { perf.dismiss(); perf = null; } }
+                else if (perfFrames >= 0 && ++perfMiss >= 2 && perf == null) {   // (the engine draws, and not the line: an older renderer)
+                    perf = new android.widget.PopupWindow(t, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, false);
+                    perf.setTouchable(false);
+                    android.view.View root = getWindow().getDecorView();
+                    try { perf.showAtLocation(root, android.view.Gravity.TOP | android.view.Gravity.START, 16, 16); } catch (RuntimeException e) { perf = null; } }
+                perfH.postDelayed(this, 1000); } });
         });
+    }
+    // the line as the popup shows it (11 sp white with a shadow, on 40 % black, 12 x 4 px padding), premultiplied RGBA (ARGB_8888's bytes in memory)
+    private android.graphics.Bitmap perfBitmap(String line) {
+        android.text.TextPaint p = new android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG); p.setColor(0xFFFFFFFF);
+        p.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, 11, getResources().getDisplayMetrics())); p.setShadowLayer(3, 0, 0, 0xFF000000);
+        android.graphics.Paint.FontMetricsInt fm = p.getFontMetricsInt();
+        int w = (int) Math.ceil(p.measureText(line)) + 24, h = fm.descent - fm.ascent + 8;
+        android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(Math.min(w, 2048), Math.min(h, 256), android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(b); c.drawColor(0x66000000); c.drawText(line, 12, 4 - fm.ascent, p);
+        return b;
     }
     private String gpuName;
     private String perfLine() {
