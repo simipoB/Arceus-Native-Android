@@ -9,7 +9,7 @@
 //     Scarlet / Violet   mid: one shadow cascade                                   low: also the game's dynamic resolution down to 0.5 x 0.5
 //   Each only where the setting is unset (the player's own value, from env.txt, wins; the Galar menu's Normal is written as "normal" for that reason), or, on the low
 //   tier, where the fps guard set it (DM_LITE_AUTO=1). DM_QUALITY_TIER=0 turns this off; =top / mid / low forces a tier.
-//   The S25+ (SM8750, 12 GB) is top: nothing changes there.
+//   The S25+ (SM8750, 12 GB) is top: no game-side setting changes there; only the automatic resolution (qt_res_settings), which stays at 100 % while the GPU keeps up.
 // Test: tests/t_quality_tier.c
 #ifndef QUALITY_TIER_H
 #define QUALITY_TIER_H
@@ -54,6 +54,18 @@ static int qt_settings(int game, int tier, struct qt_set *out) {
         if (low) out[n++] = (struct qt_set){ "DM_PAL_DYNRES_MIN", "0.5" };
         break;
     }
+    return n;
+}
+// The native renderer's automatic resolution (nr_tex.c DM_NR_RES_SCALE=auto: down in steps while the GPU is over the frame's budget, back up to 100 % with room),
+//   every tier, with its floor by tier: top 75 %, mid 60 %, low 50 %. SGSR at the scale's boundary (DM_NR_SGSR=1, only does work while the scale is under 1) on
+//   top and mid; low keeps the plain filter (SGSR's extra passes, as the app's own scaler choice: SGSR on a mid or top GPU). Only when the player set no
+//   resolution (DM_RES_CAP, DM_NR_RES_SCALE unset: quality_tier checks), each setting only where unset. A strong phone stays at 100 %
+static int qt_res_settings(int tier, struct qt_set *out) {
+    static const char *const floor_[] = { "0.75", "0.6", "0.5" };
+    int n = 0;
+    out[n++] = (struct qt_set){ "DM_NR_RES_SCALE", "auto" };
+    out[n++] = (struct qt_set){ "DM_NR_RES_MIN", floor_[tier] };
+    if (tier != QT_LOW) out[n++] = (struct qt_set){ "DM_NR_SGSR", "1" };
     return n;
 }
 // Whether the tier may set a setting whose current value is cur (NULL: unset). lite: the fps guard set it (DM_LITE_AUTO=1, Sword / Shield's shadows low and draw

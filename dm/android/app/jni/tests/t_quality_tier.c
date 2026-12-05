@@ -42,6 +42,11 @@ int main(void) {
     CHECK(has(QT_ARCEUS, QT_LOW, "DM_ARC_SSR", "0") && has(QT_ARCEUS, QT_LOW, "DM_ARC_CASCADES", "1") && has(QT_ARCEUS, QT_LOW, "DM_ARC_SHADOW", "512"), "Arceus low: SSR off, 1 cascade, 512");
     CHECK(qt_settings(QT_PALDEA, QT_MID, s) == 1 && has(QT_PALDEA, QT_MID, "DM_PAL_CASCADES", "1"), "Scarlet / Violet mid: one cascade");
     CHECK(has(QT_PALDEA, QT_LOW, "DM_PAL_CASCADES", "1") && has(QT_PALDEA, QT_LOW, "DM_PAL_DYNRES_MIN", "0.5"), "Scarlet / Violet low: one cascade, dynres 0.5");
+    // automatic resolution
+    { struct qt_set r[4]; int k;
+      k = qt_res_settings(QT_TOP, r); CHECK(k == 3 && !strcmp(r[0].val, "auto") && !strcmp(r[1].val, "0.75") && !strcmp(r[2].env, "DM_NR_SGSR"), "top: auto, floor 75 %, SGSR");
+      k = qt_res_settings(QT_MID, r); CHECK(k == 3 && !strcmp(r[1].val, "0.6"), "mid: auto, floor 60 %, SGSR");
+      k = qt_res_settings(QT_LOW, r); CHECK(k == 2 && !strcmp(r[1].val, "0.5"), "low: auto, floor 50 %, no SGSR"); }
     // who wins
     CHECK(qt_may_set(NULL, 0, QT_MID) && qt_may_set("", 0, QT_MID), "unset: the tier sets it");
     CHECK(!qt_may_set("normal", 0, QT_LOW) && !qt_may_set("100", 0, QT_LOW), "the player's own value (Normal, 100 %): kept");

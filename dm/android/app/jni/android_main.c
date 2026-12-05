@@ -708,7 +708,10 @@ static void quality_tier(void) {
     int tier = f >= 0 ? f : qt_tier(p ? p->name : NULL, gb, getenv("DM_GRAPHICS"));
     int game = DM_PORT_ARCEUS ? QT_ARCEUS : DM_PORT_PALDEA ? QT_PALDEA : QT_GALAR;
     const char *la = getenv("DM_LITE_AUTO"); int lite = la && !strcmp(la, "1");
-    struct qt_set q[4]; int n = qt_settings(game, tier, q); char set[256] = "", kept[256] = ""; size_t a = 0, b = 0;
+    struct qt_set q[8]; int n = qt_settings(game, tier, q); char set[320] = "", kept[320] = ""; size_t a = 0, b = 0;
+    // the native renderer's automatic resolution, unless the player chose a resolution (the 3D render scale slider: DM_RES_CAP; or DM_NR_RES_SCALE in env.txt)
+    const char *rc = getenv("DM_RES_CAP"), *rs = getenv("DM_NR_RES_SCALE"); int res_own = (rc && *rc) || (rs && *rs);
+    if (!res_own) n += qt_res_settings(tier, q + n);
     for (int i = 0; i < n; i++) {
         const char *cur = getenv(q[i].env); int lt = lite && (!strcmp(q[i].env, "DM_SHADOWS") || !strcmp(q[i].env, "DM_DRAW_DIST"));
         if (qt_may_set(cur, lt, tier)) { setenv(q[i].env, q[i].val, 1); if (a < sizeof set) a += (size_t)snprintf(set + a, sizeof set - a, " %s=%s", q[i].env, q[i].val); }
@@ -717,6 +720,7 @@ static void quality_tier(void) {
     fprintf(stderr, "boot: quality tier %s%s (chip profile %s, %.1f GB, graphics %s):%s%s\n", qt_names[tier], f >= 0 ? " (DM_QUALITY_TIER)" : "", p ? p->name : "none", gb,
             getenv("DM_GRAPHICS") ? getenv("DM_GRAPHICS") : "default", a ? " set" : n ? " nothing set" : " nothing changed", set);
     if (b) fprintf(stderr, "boot: quality tier: the player's own kept:%s\n", kept);
+    if (res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out, the player chose one (%s=%s)\n", rc && *rc ? "DM_RES_CAP" : "DM_NR_RES_SCALE", rc && *rc ? rc : rs);
 }
 #if DM_GAME_PROGRAM_ID == 0x01001F5010DFA000ull   // (Legends: Arceus only: its RomFS files)
 // "Draw distance" (the settings' DM_ARC_DRAW: near / far / veryfar; Default: none): the player's OWN config files, read from their RomFS, with the distance values
