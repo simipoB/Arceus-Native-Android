@@ -564,6 +564,9 @@ void arc2_pass(uint8_t *obj, uint8_t *out, uint32_t index, const uint8_t *flags)
     U64(PTR(out, 8), 8 * (uint64_t)index) = h;
 }
 
+// nvnDeviceGetTextureHandle / nvnBufferGetSize for GF's table (arc2_device_init): the host NVN layer's own answers (hle_nvn.c), without an NVN call
+static uint64_t arc2_tex_handle(const void *dev, int32_t tex, int32_t samp) { (void)dev; return (uint64_t)(uint32_t)tex | (uint64_t)(uint32_t)samp << 20; }
+static uint64_t arc2_buffer_size(const void *buf) { return GR_HLE(nvnBufferGetSize, uint64_t (*)(const void *))(buf); }
 // ---------- Device and queue ----------
 // main+0x2a8c2a8 (obj, cfg) -> bool: the NVN device. cfg+0x2f: the display first (nn::vi through main's PLT on *(obj+0x6030): main+0x32a4fe0 / +0x32a4ff0,
 //   +0x32a5000, +0x32a5010); the builder (defaults; flags cfg+0x2d << 3 | 0x100 when cfg+0x2e); nvnDeviceInitialize from main+0x42f1090 (false: return false);
@@ -586,6 +589,9 @@ int arc2_device_init(uint8_t *obj, const uint8_t *cfg) {
     GR_FN(0x778570, void (*)(void *, void *))(dev, PTR(g_gr_main, 0x42f1088));
     GR_FN(0x2a8e180, void (*)(void *, void *))(dev, PTR(g_gr_main, 0x42f1088));
     { void *gr_buffer_map(void *); *(void **)(void *)(g_gr_main + 0x42f0470) = (void *)gr_buffer_map; }   // (GF's nvnBufferMap entry: its remaining users map buffers through the game renderer, gr_hooks.c)
+    // GF's nvnDeviceGetTextureHandle (+0x42f0080) and nvnBufferGetSize (+0x42f04a0) entries: the last NVN calls Game Freak's code made every frame under DM_GR=2
+    //   (S25+ 12-05: 113 + 16 a frame), plain queries: answered by the host (arc2_tex_handle, arc2_buffer_size), so the game makes no NVN call
+    if (gr_nvn_mode()) { *(void **)(void *)(g_gr_main + 0x42f0080) = (void *)arc2_tex_handle; *(void **)(void *)(g_gr_main + 0x42f04a0) = (void *)arc2_buffer_size; }
     NVNCALL(0x42f00a8, nvnDeviceSetWindowOriginMode, void (*)(void *, int32_t))(dev, 1);
     NVNCALL(0x42f00b0, nvnDeviceSetDepthMode, void (*)(void *, int32_t))(dev, 1);
     GR_FN(0x776e58, void (*)(void *, void *))(obj + 0x3010, dev);
