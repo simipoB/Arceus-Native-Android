@@ -12,7 +12,7 @@ under 2 % uneven. Legs run interleaved (A B A B ...) so heat and time of day fal
   python fps_bench.py --game violet --legs "auto:" "fixed:DM_NR_RES_SCALE=1" --fps 60
 
 Taps are fractions of the screen (landscape), measured on a Galaxy S25+; --dry-run prints the plan without touching the phone. Output: <out>/<game>-<leg>-<rep>.log
-(the gameplay part of the log), .png (the screen at the end), summary.json, and a table on stdout.
+(the gameplay part of the log), .full.log (all of it), .png (the screen at the end), summary.json, and a table on stdout.
 """
 import argparse, json, os, re, shutil, statistics, subprocess, sys, time
 
@@ -137,13 +137,16 @@ def run_leg(ph, g, d, name, kv, rep, a, out):
     tag = "%s-%s-%d" % (a.game, name, rep)
     if not a.dry_run:
         open(os.path.join(out, tag + ".png"), "wb").write(ph.raw("exec-out", "screencap", "-p"))
-        full = ph.raw("exec-out", "cat", log)[mark:].decode(errors="replace")
+        whole = ph.raw("exec-out", "cat", log)
+        open(os.path.join(out, tag + ".full.log"), "wb").write(whole)   # (boot lines too: the quality tier, the renderer, the patches applied)
+        full = whole[mark:].decode(errors="replace")
         open(os.path.join(out, tag + ".log"), "w", encoding="utf-8").write(full)
+        boot = [ln for ln in whole[:mark].decode(errors="replace").splitlines() if "quality tier" in ln or "[rsel]" in ln]
     else:
-        full = ""
+        full, boot = "", []
     ph.sh("am force-stop %s" % g["pkg"])
     wins = parse(full, a.fps)
-    s = summary(wins); s.update(leg=name, rep=rep, env=kv, thermal_end=ph.thermal(), notes=[ln for ln in full.splitlines() if RE_KEEP.search(ln) and "frame pacing" not in ln][-8:])
+    s = summary(wins); s.update(leg=name, rep=rep, env=kv, thermal_end=ph.thermal(), boot=boot, notes=[ln for ln in full.splitlines() if RE_KEEP.search(ln) and "frame pacing" not in ln][-8:])
     return s
 
 
