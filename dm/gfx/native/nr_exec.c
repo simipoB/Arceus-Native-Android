@@ -633,7 +633,7 @@ static int sgsr_prepare(nr_prog *pr) {
     nr_shader *fs = pr->sh[1]; if (!fs) return 0; int any = 0;
     for (int i = 0; i < fs->nres; i++) { const spv_res *r = &fs->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG) continue;
         int tid = res_tid(1, r, &fs->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
-        if (!x || !x->scaled || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        if (!x || !x->scaled || x->drop || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         if (!x->sgsr_ok) { if (P.open) pass_end(); outside(); nr_img *tw = nr_sgsr_up(CB(), x); dyn_forget(); if (!tw) continue; x->twin_img = tw; x->sgsr_ok = 1; }   // (dyn_forget: its pipeline, set and viewport replaced the game's, as copy_draw)
         any = 1; }
     return any;
@@ -847,7 +847,7 @@ static void update_ub(uint64_t dst, uint64_t n, const uint8_t *data) {   // writ
     bar_full(cb);
 }
 static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
-    nr_img *x = nr_img_for(c->tex); if (!x || !x->img) return;
+    nr_img *x = nr_img_for(c->tex); if (x && x->drop) nr_img_undrop(x); if (!x || !x->img) return;   // (DM_NR_TEX_LOD: a copy makes it whole first)
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh); if (!bpb) return;
     uint32_t level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     size_t row = S.copy_stride ? (size_t)S.copy_stride : (size_t)((c->r.width + bw - 1) / bw) * bpb, rows = (size_t)(c->r.height + bh - 1) / bh, img = S.copy_img_stride ? (size_t)S.copy_img_stride : row * rows;
@@ -956,7 +956,7 @@ static NVNcopyRegion rs_region(NVNcopyRegion r, const nr_img *x) {   // a copy r
     r.xoffset = x0; r.yoffset = y0; r.width = x1 - x0 > 0 ? x1 - x0 : 1; r.height = y1 - y0 > 0 ? y1 - y0 : 1; return r;
 }
 static void copy_t2t(const p_copy_t2t *c0) {
-    nr_img *s = nr_img_for(c0->src), *d = nr_img_for(c0->dst); if (!s || !d || !s->img || !d->img) return;
+    nr_img *s = nr_img_for(c0->src), *d = nr_img_for(c0->dst); if (s && s->drop) nr_img_undrop(s); if (d && d->drop) nr_img_undrop(d); if (!s || !d || !s->img || !d->img) return;
     p_copy_t2t cc_ = *c0; const p_copy_t2t *c = &cc_; cc_.sr = rs_region(c0->sr, s); cc_.dr = rs_region(c0->dr, d);
     if ((s->scaled != d->scaled) && (c0->flags & DM_COPY_RESOLVE || s->samples > 1 || d->samples > 1)) NRED_ONCE(163, "resolution scale: a resolve or multisampled copy between a scaled and an unscaled target: left out");
     nr_img_ready(s, c->src); nr_img_ready(d, c->dst); nr_img_gpu_write(d); nr_img_read(s); nr_img_overwritten(d);
@@ -990,6 +990,7 @@ static void copy_t2t(const p_copy_t2t *c0) {
 static void clear_tex(const p_clear_tex *c) {
     nr_img *x = nr_img_for(c->tex);
     if (getenv("DM_NR_LOGPASS")) NLOG("clear texture %p fmt %#x %ux%u (%s)", c->tex ? (const void *)c->tex->mem : NULL, c->tex ? c->tex->d.format : 0, c->tex ? c->tex->d.width : 0, c->tex ? c->tex->d.height : 0, x && x->img ? "image" : "no image");
+    if (x && x->drop) { nr_img_undrop(x); nr_img_ready(x, c->tex); }   // (DM_NR_TEX_LOD: whole again, its other levels from memory)
     if (!x || !x->img) return;
     nr_img_gpu_write(x); nr_img_overwritten(x);
     uint32_t lvl = c->has_view && c->view.set_levels ? c->view.base_level : 0, lay = c->has_view && c->view.set_layers ? c->view.min_layer : 0;

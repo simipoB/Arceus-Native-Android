@@ -19,3 +19,4 @@ int nvn_fmt_vk_b10_swapped(int nvn_format);
 int nvn_fmt_to_vk(int nvn_format, uint32_t *vk_format, uint8_t swz[4]);
 // NVN vertex attribute format → Vulkan vertex format (0 = none); *ct gets its component class (0 float / normalized / scaled, 1 uint, 2 sint)
 uint32_t nvn_vfmt_to_vk(int nvn_format, int *ct);
+int nvn_fmt_vk_astc(void);

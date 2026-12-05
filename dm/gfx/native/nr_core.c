@@ -187,7 +187,8 @@ static void init_once(void) {
     N.imageless = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.imagelessFramebuffer;   // (nr_rp.c: render passes only with it)
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
     if (getenv("DM_VK_NO_BC") && atoi(getenv("DM_VK_NO_BC"))) f2.features.textureCompressionBC = VK_FALSE;   // (a test: the path of GPUs without BC on any GPU, as the older engine's switch)
-    N.has_bc = f2.features.textureCompressionBC; N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
+    N.has_bc = f2.features.textureCompressionBC && !getenv("DM_NR_NO_BC");   // (DM_NR_NO_BC=1, testing: as a GPU without BC, the conversions taken)
+    N.aniso = f2.features.samplerAnisotropy; N.dual_src = f2.features.dualSrcBlend; N.logic_op = f2.features.logicOp;
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
     N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader; N.vstores = f2.features.vertexPipelineStoresAndAtomics;
     N.u8_index = N.u8_index && f8.indexTypeUint8; N.clip_control = N.clip_control && fdc.depthClipControl; N.custom_border = N.custom_border && fcb.customBorderColorWithoutFormat;

@@ -5,6 +5,7 @@
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/bc_decode.h"
 #include "../tex/etc_encode.h"
+#include "../tex/tex_cache.h"
 #include "../tex/bc_gpu.h"
 #include "nvn_tex.h"
 #include <stdlib.h>
@@ -97,7 +98,8 @@ void nr_res_host(float s) {
     if (old != b) NLOG("resolution scale: %d %% asked by the game's settings", (int)(s * 100 + 0.5f));
 }
 static float res_host(void) { uint32_t b = __atomic_load_n(&g_res_host_bits, __ATOMIC_RELAXED); float f; memcpy(&f, &b, 4); return b ? f : -1; }
-int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1 || res_host() > 0; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
+static uint64_t g_ndrop;   // (textures made a level smaller, DM_NR_TEX_LOD: the shaders' per-draw scales are needed for them too)
+int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1 || res_host() > 0 || g_ndrop; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
 static int cpu_written(uint64_t serial);
 static uint64_t g_nscaled;
 static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {   // (asked of every image, scale or not: a scale set later remakes the eligible ones)
@@ -113,6 +115,27 @@ static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) 
     float a = (float)x->w / (float)x->h; return a >= 1.25f && a <= 2.6f;
 }
 static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb);
+// ---------- Lighter textures (DM_NR_TEX_LOD=1; the quality tier sets it on mid / low phones): the game's packaged block-compressed textures of at least DM_NR_TEX_LOD_MIN
+// (default 1024) on the long side, with mip levels, are loaded from their second level: a quarter of the memory and of the texture reads; drawn as a scaled image
+// (w / lw = 0.5), so the shaders' texture sizes and texel fetches are those of the game's level 0 (the render-scale support). Never render targets, storage or
+// CPU-written textures. A copy or clear that touches one makes it whole again first (nr_img_undrop) ----------
+int nr_tex_nodrop_mem(const uint8_t *mem);
+static int tex_lod_drop(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {
+    static long on = -1, minw; if (on < 0) { const char *e = getenv("DM_NR_TEX_LOD"), *m = getenv("DM_NR_TEX_LOD_MIN"); on = e && atoi(e) > 0; minw = m ? atol(m) : 1024;
+        if (on) NLOG("textures: the game's large textures loaded from their second level (DM_NR_TEX_LOD, at least %ld on the long side)", minw); }
+    if (!on) return 0;
+    { static int dbg = -1; if (dbg < 0) dbg = getenv("DM_NR_TEX_LOD_WHY") != NULL; int bw_ = 1, bh_ = 1; nvn_fmt_bpb(t->d.format, &bw_, &bh_);
+      if (dbg && (x->w >= 512 || x->h >= 512)) NLOG("textures: lod? %ux%u fmt %#x levels %u layout %d target %d use %#x flags %#x block %dx%d cpu %d", x->w, x->h, t->d.format, x->levels, t->has_layout, t->d.target, use, t->d.flags, bw_, bh_, cpu_written(t->serial)); }
+    if (!t->has_layout || x->levels < 2 || x->samples > 1 || x->is3d) return 0;
+    if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) return 0;
+    if (use & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) return 0;
+    if (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_LINEAR)) return 0;   // (the image flag: set on every packaged texture; storage use is left out by the usage above)
+    int bw = 1, bh = 1; nvn_fmt_bpb(t->d.format, &bw, &bh); if (bw < 4 || bh < 4) return 0;   // (block-compressed: the game's material textures)
+    if ((long)(x->w > x->h ? x->w : x->h) < minw) return 0;
+    if (cpu_written(t->serial)) return 0;
+    if (nr_tex_nodrop_mem(t->mem)) return 0;   // (made whole once already: a copy touches it)
+    return 1;
+}
 static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) { return img_make_ex(t, -1, wcb); }
 static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {   // force: -1 as the rules say; else that scale (an eligible image remade, or a twin at 1). wcb: the upload-ahead worker's command buffer for its first layout and clear; NULL: the current submission's
     const nvn_texdesc *d = &t->d; nr_img *x = calloc(1, sizeof *x);
@@ -151,6 +174,8 @@ static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {  
         x->w = (uint32_t)(x->lw * f + 0.5f); x->h = (uint32_t)(x->lh * f + 0.5f); if (!x->w) x->w = 1; if (!x->h) x->h = 1; x->scaled = 1;
         uint32_t m = x->w > x->h ? x->w : x->h, ml = 1; while (m >>= 1) ml++; if (x->levels > ml) x->levels = ml;
         if (g_nscaled++ < 24) NLOG("resolution scale: %ux%u target (format %d, %u levels) made %ux%u", x->lw, x->lh, x->fmt, x->levels, x->w, x->h); }
+    if (force < 0 && !x->scaled && tex_lod_drop(t, x, use)) { x->w = x->lw >> 1; x->h = x->lh >> 1; if (!x->w) x->w = 1; if (!x->h) x->h = 1; x->levels--; x->drop = 1; x->scaled = 1;
+        if (__atomic_add_fetch(&g_ndrop, 1, __ATOMIC_RELAXED) <= 4) NLOG("textures: %ux%u (format %d, %u levels) loaded from its second level, %ux%u (DM_NR_TEX_LOD)", x->lw, x->lh, x->fmt, x->levels + 1, x->w, x->h); }
     x->cube_ok = !x->is3d && x->layers >= 6 && x->w == x->h && x->samples == 1;
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = x->is3d ? VK_IMAGE_TYPE_3D : x->h == 1 && (d->target == NVN_TEXTURE_TARGET_1D || d->target == NVN_TEXTURE_TARGET_1D_ARRAY) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
         .format = x->fmt, .extent = { x->w, x->h, x->depth }, .mipLevels = x->levels, .arrayLayers = x->layers, .samples = (VkSampleCountFlagBits)x->samples,
@@ -288,7 +313,7 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
         if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) x->uploaded = 0; }
     }
     if (x && x->pre_bytes) pre_used(x);   // (uploaded ahead: drawn now, off the worker's budget)
-    if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem || x->scaled) return;   // (a scaled target: never from memory)
+    if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem || (x->scaled && !x->drop)) return;   // (a scaled target: never from memory; a texture loaded from its second level is)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     if (!(t->has_layout || linear || cpu_written(t->serial))) return;   // (render targets and the like: their content is the GPU's)
     if (!g_nr_sub) return;
@@ -302,6 +327,8 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
     __atomic_add_fetch(x->nup++ ? &g_up_re : &g_up_n, 1, __ATOMIC_RELAXED);
 }
 // staging for an upload: the current submission's arena (stage NULL), or the upload-ahead worker's own buffers
+static uint64_t g_tc_hits, g_tc_miss;   // (transcoded levels read back from the disk cache / converted and kept)
+uint64_t nr_tex_cache_stats(uint64_t *miss) { if (miss) *miss = g_tc_miss; return g_tc_hits; }
 static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb, stage_fn stage, void *su) {
     if (x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     int bw, bh; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb) return;
@@ -324,9 +351,9 @@ static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb
             int ok = raw != NULL;
             for (uint32_t ly = 0; ok && ly < nlay; ly++) {
                 uint8_t *lin = raw + ly * lpad;
-                if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
+                if (linear) { uint64_t lo = nvn_tex_level_offset(&t->d, l + x->drop) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
                               for (uint32_t r = 0; r < by * z; r++) memcpy(lin + r * pitch, t->mem + lo + (uint64_t)r * st, pitch); }
-                else if (nvn_deswizzle(&t->d, l, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); return; }
+                else if (nvn_deswizzle(&t->d, l + x->drop, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); return; }
             }
             for (uint32_t ly = 0; ok && ly < nlay; ly++) {
                 VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, l, x->is3d ? 0 : ly, 1 };
@@ -342,11 +369,15 @@ static void img_upload(nr_img *x, const tex_t *t, int linear, VkCommandBuffer cb
         for (uint32_t ly = 0; ly < nlay; ly++) {
             uint8_t *lin = bck ? blk : dst + ly * osize;   // (where the texture's own blocks go: straight into staging, or first into memory for the conversion)
             if (linear) {   // rows at the texture's own stride
-                uint64_t lo = nvn_tex_level_offset(&t->d, l) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
+                uint64_t lo = nvn_tex_level_offset(&t->d, l + x->drop) + (uint64_t)ly * t->L.layer_size; uint32_t st = t->d.stride ? t->d.stride : (uint32_t)pitch;
                 for (uint32_t r = 0; r < by * z; r++) memcpy(lin + r * pitch, t->mem + lo + (uint64_t)r * st, pitch);
-            } else if (nvn_deswizzle(&t->d, l, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }
-            if (bck) for (uint32_t s = 0; s < z; s++)
-                (etk ? bc_transcode_image : bc_decode_image_mt)(bck, blk + s * pitch * by, pitch, (int)w, (int)h, dst + ly * osize + s * opitch * orows, opitch);
+            } else if (nvn_deswizzle(&t->d, l + x->drop, ly, t->mem, lin, pitch)) { NRED_ONCE(22, "texture format %#x not laid out linearly (deswizzle)", t->d.format); free(blk); return; }
+            if (bck) {   // (a transcode, the costly kind, is kept on disk: tex_cache.h, DM_TEX_CACHE; the next start, or the next load of it, reads it back)
+                uint64_t key = etk ? tex_cache_key(blk, lsize, (bck & 31) | 32 | nvn_fmt_vk_astc() << 6, (int)w, (int)h, (int)z) : 0;
+                if (etk && tex_cache_get(key, dst + ly * osize, osize)) __atomic_add_fetch(&g_tc_hits, 1, __ATOMIC_RELAXED);
+                else { for (uint32_t s = 0; s < z; s++)
+                        (etk ? bc_transcode_image : bc_decode_image_mt)(bck, blk + s * pitch * by, pitch, (int)w, (int)h, dst + ly * osize + s * opitch * orows, opitch);
+                    if (etk) { tex_cache_put(key, dst + ly * osize, osize); __atomic_add_fetch(&g_tc_miss, 1, __ATOMIC_RELAXED); } } }
         }
         free(blk);
         VkBufferImageCopy rg = { .bufferOffset = o, .bufferRowLength = oblk || !bck ? ocols * (uint32_t)(bck ? 4 : bw) : ocols, .bufferImageHeight = oblk || !bck ? orows * (uint32_t)(bck ? 4 : bh) : orows,
@@ -670,6 +701,7 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     uint8_t fsw[4]; VkFormat f = nr_vkfmt(fmt_n, fsw);
     if (!fmt_class_same(x->fmt, f)) f = x->fmt;
     uint32_t lvl = hv && v.set_levels ? v.base_level : 0, nl = hv && v.set_levels ? v.nlevels : 0;
+    if (x->drop) { uint32_t d = x->drop; if (lvl >= d) lvl -= d; else { if (nl) nl = nl > d - lvl ? nl - (d - lvl) : 1; lvl = 0; } }   // (DM_NR_TEX_LOD: its level 0 is the game's level 1)
     uint32_t L = x->is3d ? 1 : x->layers, lay = hv && v.set_layers ? v.min_layer : 0, nlay = hv && v.set_layers && v.nlayers ? v.nlayers : L - (lay < L ? lay : 0);
     if (lvl >= x->levels || lay >= L) return VK_NULL_HANDLE;
     int k = vkind(r);
@@ -739,6 +771,27 @@ static int res_remake(nr_img *x, float f) {   // x made again at scale f, its co
     pthread_mutex_unlock(&g_tmu);
     free(n->views); free(n);
     return 1;
+}
+// DM_NR_TEX_LOD: a dropped texture made whole (a copy or clear touches it, or its texels are read): made again at the game's size and uploaded from memory at its next
+// use; its memory remembered, so a texture made there again is not dropped
+static const uint8_t *g_nodrop[4096]; static int g_nnodrop; static pthread_mutex_t g_ndmu = PTHREAD_MUTEX_INITIALIZER;   // (its own lock: asked while g_tmu is held, img_make)
+int nr_tex_nodrop_mem(const uint8_t *mem);
+int nr_tex_nodrop_mem(const uint8_t *mem) { int r = 0; pthread_mutex_lock(&g_ndmu); for (int i = 0; i < g_nnodrop && !r; i++) r = g_nodrop[i] == mem; pthread_mutex_unlock(&g_ndmu); return r; }
+void nr_img_undrop(nr_img *x) {
+    if (!x || !x->drop || !x->img) return;
+    pthread_mutex_lock(&g_tmu); pre_wait_locked(x); pthread_mutex_unlock(&g_tmu);   // (not while the upload-ahead worker fills it)
+    tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem;
+    nr_img *n = img_make_ex(&tt, 1, NULL); if (!n) return;
+    pthread_mutex_lock(&g_tmu);
+    nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
+    for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
+    free(x->views); x->views = NULL; x->nviews = 0;
+    x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = 0; x->drop = 0; x->nodrop = 1;
+    x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin; x->uploaded = 0; x->gpu = 0;
+    pthread_mutex_unlock(&g_tmu);
+    pthread_mutex_lock(&g_ndmu); if (g_nnodrop < 4096) g_nodrop[g_nnodrop++] = x->mem; pthread_mutex_unlock(&g_ndmu);
+    free(n->views); free(n);
+    static uint64_t k; if (k++ < 8) NLOG("textures: %ux%u (format %d) made whole again: a copy, clear or read touches it (DM_NR_TEX_LOD)", x->lw, x->lh, x->fmt);
 }
 static void res_apply(float f) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);

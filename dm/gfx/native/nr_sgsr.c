@@ -88,7 +88,7 @@ static void sg_barrier(VkCommandBuffer cb) {   // (all images stay in GENERAL: o
 }
 
 nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *x) {
-    if (!cb || !x || !x->img || !x->scaled || x->levels != 1 || x->layers > 1 || x->is3d || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return NULL;
+    if (!cb || !x || !x->img || !x->scaled || x->drop || x->levels != 1 || x->layers > 1 || x->is3d || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return NULL;
     if (nr_fmt_is_int(x->fmt) || !(x->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return NULL;
     VkFormatProperties fp; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, x->fmt, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return NULL;

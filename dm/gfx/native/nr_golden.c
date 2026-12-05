@@ -64,6 +64,7 @@ int nr_golden_tex_fill(const golden_texi *h, const uint8_t *data, size_t n) {
     nr_img *x = nr_img_for(&h->t);
     { const char *nf = getenv("DM_NR_NOFILL"); if (nf && x && (!strcmp(nf, "all") || strtoull(nf, NULL, 16) == (uint64_t)(uintptr_t)x->mem)) { NLOG("golden: %p not filled (DM_NR_NOFILL)", (const void *)x->mem); return 1; } }   // (debug: what the replay itself draws there)
     if (!x || !x->img) { NLOG("[RED] golden: no image for texture ser=%llu (format %#x)", (unsigned long long)h->t.serial, h->nvnfmt); return 0; }
+    if (x->drop) nr_img_undrop(x);   // (DM_NR_TEX_LOD: filled whole)
     nr_img *xs = NULL; if (x->scaled) { xs = x; x = nr_img_twin(x); if (!x) return 0; }   // (resolution scale: filled at the recorded size, then blitted into the scaled image)
     int depth = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, stencil = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     uint32_t nlay = x->is3d ? 1 : x->layers;

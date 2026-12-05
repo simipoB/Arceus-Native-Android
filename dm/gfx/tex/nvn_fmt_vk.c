@@ -80,6 +80,7 @@ int nvn_fmt_vk_decode(int f) {
     if (g_bc || f < 0x41 || f > 0x50 || f >= (int)(sizeof T / sizeof *T)) return 0;
     return T[f].kind ? bc_kind(T[f].vk) : 0;
 }
+int nvn_fmt_vk_astc(void) { return g_astc ? 1 : 0; }   // (transcodes go to ASTC, not ETC2: part of the texture cache's key)
 int nvn_fmt_vk_transcode(int f) { int k = nvn_fmt_vk_decode(f); return g_etc && k && bc_transcode_vk(k, 0, g_astc) ? k : 0; }
 // R11G11B10F as RGBA16F (nvn_fmt_vk_b10_as_rgba16; DM_VK_B10_AS_RGBA16, a Mali test): Arm's driver turns a lit-scene pass in R11G11B10F white (the format's maximum
 //   where a NaN or overflow lands), and the Persona 5 Royal Android port (Brandon04Gonzalez/p5r-android, MIT) stopped green / purple flickering on Mali by drawing

@@ -440,7 +440,7 @@ const char *nr_gpu_name(void) { return N.dev ? N.props.deviceName : "?"; }
 // a texture's texels read by the CPU (nvnTextureReadTexels): copied out once the GPU has finished what it was doing
 void nr_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb || !N.dev) return;
-    nr_img *x = nr_img_for(t); if (!x || !x->img) return; nr_img_read(x);
+    nr_img *x = nr_img_for(t); if (x && x->drop) { nr_img_undrop(x); nr_img_ready(x, t); } if (!x || !x->img) return; nr_img_read(x);
     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh; int nz = r->depth ? r->depth : 1;
     VkDeviceSize n = wb * hb * nz; void *m; VkDeviceMemory mem;
     VkBuffer b = nr_buf_make(n ? n : 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &mem);

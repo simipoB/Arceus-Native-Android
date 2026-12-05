@@ -162,8 +162,10 @@ typedef struct nr_img {
     // drawn at fewer pixels). twin_img: the image at the game's size, made at the first copy to or from memory, through which such copies go (blitted)
     uint32_t lw, lh; uint8_t scaled, elig; struct nr_img *twin_img;
     uint8_t sgsr_ok;    // (DM_NR_SGSR: the twin holds an upscale of the current content; cleared whenever the image is written)
+    uint8_t drop, nodrop;   // (DM_NR_TEX_LOD: the game's top level left out, the image a level smaller (scaled, w / lw = 0.5); nodrop: made whole again by a copy, never dropped again)
     uint32_t att_gen;   // (nr_exec.c narrow barriers: drawn into as an attachment since full barrier number att_gen)   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
 } nr_img;
+void nr_img_undrop(nr_img *x);               // DM_NR_TEX_LOD: a dropped texture made whole (its top level back), before a copy or clear touches it
 float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
 int nr_res_on(void);
 void nr_res_host(float s);                    // the settings' 3D render scale (0.25 .. 1), applied at a frame's end (native renderer)
