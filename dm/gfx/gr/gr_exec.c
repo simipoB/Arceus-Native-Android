@@ -225,11 +225,13 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
         pass_end(); if (gr_vk_tf_draw) gr_vk_tf_draw(&S, &B, dw); g_draws++; return; }
     if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
     if (gr_vk_sgsr && gr_vk_sgsr(&P.rt, &S, &B, 1)) { pass_end(); gr_vk_sgsr(&P.rt, &S, &B, 0); }   // (DM_NR_SGSR: the scaled images this draw samples upscaled first, outside the pass)
-    if (P.open && gr_vk_hazard && gr_vk_hazard(&S, &B)) pass_end();   // (the draw samples a target of the open pass: it ends first and the next one loads what it stored, as nr_exec.c)
+    if (P.open && gr_vk_hazard && gr_vk_hazard(&S, &B)) pass_end();
+    int nb = gr_vk_bounce_prepare ? gr_vk_bounce_prepare(&S, &B, 1) : 0; if (nb) { pass_end(); gr_vk_bounce_prepare(&S, &B, 0); }   // (misaligned writable storage: copied to aligned slots outside the pass first, nr_exec.c)   // (the draw samples a target of the open pass: it ends first and the next one loads what it stored, as nr_exec.c)
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
     gr_vk_draw(P.sec, &S, &B, dw, di); g_draws++; P.sec_draws++;
+    if (nb && gr_vk_bounce_finish) { pass_end(); gr_vk_bounce_finish(); }   // (and copied back after the draw)
 }
 // A nested list run from a kept secondary when (list, serial, targets, entry state) match one; else recorded into a new one (kept unless it read the game's memory).
 //   key: the list (a gr_list, or an NVN command list's handle); walker: how to walk it

@@ -292,6 +292,53 @@ static void wg_commit(VkCommandBuffer cb, VkPipelineBindPoint bp, nr_prog *pr, V
     else { if (WG.n) nrv.vkUpdateDescriptorSets(N.dev, WG.n, WG.w, 0, NULL); nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, 0, NULL); }
     WG.n = 0;
 }
+// ---------- A draw whose shaders write a storage buffer at an offset the device cannot bind (64-byte alignment on stock Adreno): before, bound to zeros under gr (the
+//   shader's writes lost; Scarlet's vertex shader 1b845b5814a3a1bc writes vp_s0). As nr_exec.c gfx_bounce_prepare / _finish: before the draw, outside any pass, each one is
+//   copied on the GPU to an aligned arena slot that stage_writes binds; after the draw the pass ends and the slots are copied back. DM_NR_BOUNCE=0: zeros, as before ----------
+typedef struct { int st, i; VkBuffer pb; VkDeviceSize po; VkBuffer ab; VkDeviceSize ao, n; } gr_gbounce;
+static gr_gbounce g_gb[8]; static int g_ngb; static uint64_t g_ngbounced;
+// compute's misaligned storage buffers (nr_exec.c's bounce, st 5): copied to an aligned arena slot before the dispatch, the written ones copied back after it
+typedef struct { VkBuffer pb; VkDeviceSize po; VkBuffer ab; VkDeviceSize ao, n; int back; } gr_cbounce;
+static gr_cbounce g_cb_[16]; static int g_ncb_;
+static int gb_find(int st, int i, VkBuffer *b, VkDeviceSize *o, VkDeviceSize *n) {
+    for (int k = 0; k < g_ngb; k++) if (g_gb[k].st == st && g_gb[k].i == i) { *b = g_gb[k].ab; *o = g_gb[k].ao; *n = g_gb[k].n; return 1; }
+    return 0;
+}
+static uint32_t ubo_word(gr_vk_cb *c, const gr_bindings *B, int st, int reg, int off);
+// dry: the count of storage buffers the draw writes at a misaligned offset (the caller ends the pass first when there are any); else copied in, outside the pass
+int gr_vk_bounce_prepare(const gr_draw_state *S, const gr_bindings *B, int dry) {
+    if (!dry) g_ngb = 0;
+    static int on = -1; if (on < 0) { const char *x = getenv("DM_NR_BOUNCE"); on = !(x && !strcmp(x, "0")); } if (!on) return 0;
+    VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment;
+    { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }
+    if (al <= 1) return 0;
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
+    nr_prog *pr = nr_prog_get(g); if (!pr) return 0;
+    static gr_vk_cb scratch; int cnt = 0;
+    if (!dry && (P.open || !PRI())) return 0;
+    for (int st = 0; st < 5; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue;
+        for (int i = 0; i < sh->nres && cnt < 8; i++) { const spv_res *r = &sh->res[i]; const nr_how *h = &sh->how[i];
+            if (r->kind != SPV_RES_SSBO || !h->rw) continue;
+            uint64_t addr = 0, size = 0;
+            if (h->what == NW_SSBO && h->reg < 16) { addr = B->ssbo[st][h->reg].addr; size = B->ssbo[st][h->reg].size; }
+            else if (h->what == NW_SBUFU) { uint32_t lo = ubo_word(&scratch, B, st, h->reg, h->off), hi = ubo_word(&scratch, B, st, h->reg, h->off + 4); addr = (uint64_t)hi << 32 | lo; }
+            VkBuffer pb; VkDeviceSize po, left; if (!addr || !nr_pool_buf(addr, &pb, &po, &left) || po % al == 0) continue;
+            VkDeviceSize m = size && size < left ? size : (left < (1u << 20) ? left : 1u << 20); m = (m + 3) & ~(VkDeviceSize)3; if (!m) continue;
+            if (dry) { cnt++; continue; }
+            if (!g_ngb) nr_barrier_all(PRI());
+            VkBuffer ab; VkDeviceSize ao; if (!nr_arena(m, al, &ab, &ao)) continue;
+            VkBufferCopy cp = { po, ao, m }; nrv.vkCmdCopyBuffer(PRI(), pb, ab, 1, &cp);
+            g_gb[g_ngb++] = (gr_gbounce){ st, i, pb, po, ab, ao, m }; cnt++;
+            NRED_ONCE(213, "DM_GR=2: a draw writes a storage buffer at a misaligned offset (%llu, the device wants %llu): through an aligned copy, written back after the draw", (unsigned long long)po, (unsigned long long)al); } }
+    if (!dry && g_ngb) nr_barrier_all(PRI());
+    return cnt;
+}
+void gr_vk_bounce_finish(void) {   // (the caller ended the pass: the slots copied back)
+    if (!g_ngb || !PRI() || P.open) { g_ngb = 0; return; }
+    VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
+    for (int k = 0; k < g_ngb; k++) { VkBufferCopy cp = { g_gb[k].ao, g_gb[k].po, g_gb[k].n }; nrv.vkCmdCopyBuffer(cb, g_gb[k].ab, g_gb[k].pb, 1, &cp); g_ngbounced++; }
+    nr_barrier_all(cb); g_ngb = 0;
+}
 static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st, VkDescriptorSet set) {
     if (!s || !s->nres) return;
     VkWriteDescriptorSet *w = WG.w; VkDescriptorBufferInfo *bi = WG.bi; VkDescriptorImageInfo *ii = WG.ii; VkBufferView *bv = WG.bv; uint32_t nw = WG.n;
@@ -329,7 +376,14 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
                     VkDeviceSize cap = r->kind == SPV_RES_UBO ? N.props.limits.maxUniformBufferRange : N.props.limits.maxStorageBufferRange, want = left;
                     if (r->kind == SPV_RES_UBO && want > 65536) want = 65536; if (want > cap) want = cap;
                     VkDeviceSize al = r->kind == SPV_RES_UBO ? N.props.limits.minUniformBufferOffsetAlignment : N.props.limits.minStorageBufferOffsetAlignment;
+                    { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && r->kind == SPV_RES_SSBO && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }   // (test: a phone's storage alignment on the PC, as nr_exec.c)
                     if (!al || po % al == 0) { b = pb; o = po; n = want; }
+                    else if (st < 5 && r->kind == SPV_RES_SSBO && h->rw && g_ngb && gb_find(st, i, &b, &o, &n)) { c->volatile_ = 1; }   // (gr_vk_bounce_prepare copied it to an aligned slot before the pass)
+                    else if (st == 5 && r->kind == SPV_RES_SSBO && g_ncb_ < 16 && PRI()) {   // compute (outside any pass, on the primary): an aligned slot, copied in on the GPU now, back after the dispatch if written (nr_exec.c)
+                        VkDeviceSize m = size && size < want ? size : (want < (1u << 20) ? want : 1u << 20); if (m > (64u << 20)) m = 64u << 20; m = (m + 3) & ~(VkDeviceSize)3;
+                        if (nr_arena(m, al, &b, &o)) { n = m; VkBufferCopy cp = { po, o, m }; nrv.vkCmdCopyBuffer(PRI(), pb, b, 1, &cp); g_cb_[g_ncb_++] = (gr_cbounce){ pb, po, b, o, m, h->rw };
+                            NRED_ONCE(214, "DM_GR=2: a compute storage buffer at a misaligned offset (%llu, the device wants %llu): through an aligned copy%s", (unsigned long long)po, (unsigned long long)al, h->rw ? ", written back" : ""); }
+                        else { b = N.zero_buf; o = 0; n = 65536; } }
                     else if (r->kind == SPV_RES_UBO || !h->rw) {   // misaligned: a snapshot of the memory now (so this secondary is good for this frame only)
                         VkDeviceSize m = r->kind == SPV_RES_UBO ? want : (size && size < want ? size : want); if (m > (1u << 20)) m = 1u << 20;
                         uint8_t *dd = cb_arena(c, m, al, &b, &o); if (dd) { memcpy(dd, (const void *)(uintptr_t)addr, m); n = m; } else { b = N.zero_buf; o = 0; n = 65536; }
@@ -614,12 +668,15 @@ void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispat
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : nr_desc_alloc(pr->dsl); if (!set && !pr->push) return;   // (the primary's own sets: per submission, as the native renderer's)
     gr_vk_cb *tmp = calloc(1, sizeof *tmp); if (!tmp) return;
-    WG.n = 0; gr_sup(tmp, B, pr, 1); stage_writes(tmp, B, pr->sh[5], 5, set); g_gsup_b = VK_NULL_HANDLE;
+    g_ncb_ = 0; WG.n = 0; gr_sup(tmp, B, pr, 1); stage_writes(tmp, B, pr->sh[5], 5, set); g_gsup_b = VK_NULL_HANDLE;
+    if (g_ncb_) nr_barrier_all(cb);   // (the copies in before the dispatch reads them)
     gr_vk_secondary_free(tmp);   // (its scratch memory goes once this submission is done)
     wg_commit(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr, set);
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     nr_barrier_all(cb);
+    for (int i = 0; i < g_ncb_; i++) if (g_cb_[i].back) { VkBufferCopy cp = { g_cb_[i].ao, g_cb_[i].po, g_cb_[i].n }; nrv.vkCmdCopyBuffer(cb, g_cb_[i].ab, g_cb_[i].pb, 1, &cp); }
+    if (g_ncb_) { nr_barrier_all(cb); g_ncb_ = 0; }
     (void)g_prim_owner;
 }
 // ---------- Transform feedback (nr_exec.c's tf_draw on gr's state): a draw with rasterizer discard while capturing (Legends: Arceus skins its characters so). The vertex
