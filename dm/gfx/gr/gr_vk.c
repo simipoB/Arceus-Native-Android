@@ -232,7 +232,7 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     if (P.rp && !nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); return 0; }
     if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
-    if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
+    if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1);
     P.open = 1;
     return 1;
 }
@@ -393,6 +393,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
                 (void)size;
             }
             if (r->kind == SPV_RES_UBO && n > N.props.limits.maxUniformBufferRange) n = N.props.limits.maxUniformBufferRange;
+            { static int dl = -1; if (dl < 0) dl = getenv("DM_DYNLOG") != NULL; if (dl) NLOG("   buf st %d b %u kind %d what %d zero %d o %llu n %llu", st, r->binding, r->kind, h->what, b == N.zero_buf, (unsigned long long)o, (unsigned long long)n); }
             bi[nw] = (VkDescriptorBufferInfo){ b, o, n ? n : 16 }; w[nw].pBufferInfo = &bi[nw]; nw++; break;
         }
         case SPV_RES_TEX: case SPV_RES_SIMG: case SPV_RES_IMG: {
@@ -411,6 +412,7 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
                      ok && hv && vv.set_format ? "(view format set)" : "", ok && hv ? vv.format : 0, r->dim, r->arrayed, r->depth, r->sclass); }
             if (!v) v = nr_dummy_view(r, storage);
             if (!storage && !smp) smp = nr_dummy_samp();
+            { static int dl = -1; if (dl < 0) dl = getenv("DM_DYNLOG") != NULL; if (dl) NLOG("   tex st %d b %u tid %d sid %d v %d s %d", st, r->binding, tid, sid, v != VK_NULL_HANDLE, smp != VK_NULL_HANDLE); }
             ii[nw] = (VkDescriptorImageInfo){ storage ? VK_NULL_HANDLE : smp, v, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
         }
         case SPV_RES_SAMP: ii[nw] = (VkDescriptorImageInfo){ nr_dummy_samp(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
@@ -525,9 +527,12 @@ static VkRect2D scissor_rect(const gr_draw_state *S) {
         sc = (VkRect2D){ { (int32_t)x0, (int32_t)y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } }; }
     return sc;
 }
+static long g_dn, g_why_lo = -2, g_why_hi;   // (DM_GR_DRAWWHY=lo-hi, diagnosis: for those draws (counted from 1), the gr_vk.c line that left each out)
+#define GRET0 do { if (g_why_lo >= 0 && g_dn >= g_why_lo && g_dn <= g_why_hi) NLOG("[gr] draw %ld left out at gr_vk.c:%d", g_dn, __LINE__); return 0; } while (0)
 int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {
-    if (!c) return 0;
-    { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return 0; }   // (diagnosis, as nr_exec.c: draws after the first N left out)
+    g_dn++; if (g_why_lo == -2) { const char *e = getenv("DM_GR_DRAWWHY"); g_why_lo = -1; if (e) { g_why_lo = atol(e); const char *d = strchr(e, '-'); g_why_hi = d ? atol(d + 1) : g_why_lo; } }
+    if (!c) GRET0;
+    { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) GRET0; }   // (diagnosis, as nr_exec.c: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     // an indirect-count multi-draw (nr_exec.c draw's rule): where the GPU can read the count (vkCmdDraw*IndirectCount) the group's first record makes all its draws
@@ -536,12 +541,12 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     int mgroup = 0; uint32_t mmax = 0, mstride = 0;
     if (mdi) { uint32_t pd = dw ? (uint32_t)dw->pad : (uint32_t)di->pad; mmax = pd & 0xffffu; mstride = pd >> 16;
         static int cpu = -1; if (cpu < 0) cpu = getenv("DM_NR_MDI_CPU") != NULL;
-        if (!cpu && N.mdic && nrv.vkCmdDrawIndirectCount && nrv.vkCmdDrawIndexedIndirectCount && mmax && mstride >= (dw ? 16u : 20u) && !(mstride & 3) && !(mdi & 3)) { if (mdi_i) return 0; mgroup = 1; }
-        else { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); c->volatile_ = 1; if ((uint32_t)mdi_i >= n) return 0; } }
-    if (S->rast_discard) return 0;   // (a capture goes through gr_vk_tf_draw, outside the pass: gr_exec.c draw_in; discard without capturing changes nothing)
-    if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) return 0;
+        if (!cpu && N.mdic && nrv.vkCmdDrawIndirectCount && nrv.vkCmdDrawIndexedIndirectCount && mmax && mstride >= (dw ? 16u : 20u) && !(mstride & 3) && !(mdi & 3)) { if (mdi_i) GRET0; mgroup = 1; }
+        else { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); c->volatile_ = 1; if ((uint32_t)mdi_i >= n) GRET0; } }
+    if (S->rast_discard) GRET0;   // (a capture goes through gr_vk_tf_draw, outside the pass: gr_exec.c draw_in; discard without capturing changes nothing)
+    if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) GRET0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
-    nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); return 0; }
+    nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); GRET0; }
     int prim = dw ? dw->prim : di->prim;
     nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;
     memcpy(k.cfmt, P.cfmt, sizeof k.cfmt); k.dfmt = P.dfmt; k.samples = (uint8_t)P.samples;
@@ -569,7 +574,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
                                       k.stride[a.stream] = S->stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
-    VkPipeline pipe = nr_pso_get(&k); if (!pipe) return 0;
+    VkPipeline pipe = nr_pso_get(&k); if (!pipe) GRET0;
     { static int on = -1; if (on < 0) on = getenv("DM_NR_LOGDRAW") != NULL; g_logdraw = on; }
     if (g_logdraw) for (int l = 0; l < 32; l++) if (k.attr[l].used) NLOG("   attr %d: vk fmt %u bind %u off %u inst %u div %u stride %u", l, k.attr[l].fmt, k.attr[l].bind, k.attr[l].off, k.attr[l].inst, k.attr[l].div, k.attr[l].bind < 16 ? k.stride[k.attr[l].bind] : 0);
     if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_ndraw, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
@@ -585,7 +590,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     VkCommandBuffer cb = c->cb;
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : cb_set(c, pr->dsl);
-    if (!set && !pr->push) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); return 0; }
+    if (!set && !pr->push) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); GRET0; }
     g_nr_sgsr_bind = !P.scaled && nr_sgsr_on && nr_sgsr_on() && nr_res_on();   // (DM_NR_SGSR: scaled images read through their upscaled twins, gr_vk_sgsr)
     gr_sup(c, B, pr, 0);
     WG.n = 0; for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); g_gsup_b = VK_NULL_HANDLE; g_nr_sgsr_bind = 0; wg_commit(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr, set);
@@ -594,7 +599,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
     if (!N.origin_ll) { v.y = vy + vh; v.height = -vh; }   // NVN's upper-left origin: NDC +1 on the first row (nr_exec.c)
     nrv.vkCmdSetViewport(cb, 0, 1, &v);
-    VkRect2D sc = scissor_rect(S); if (!sc.extent.width || !sc.extent.height) return 0;
+    VkRect2D sc = scissor_rect(S); if (!sc.extent.width || !sc.extent.height) GRET0;
     nrv.vkCmdSetScissor(cb, 0, 1, &sc);
     int bias_on = S->poly.offset_en & (k.poly == 1 ? 2 : k.poly == 2 ? 1 : 4);
     nrv.vkCmdSetDepthBias(cb, bias_on ? S->po.units : 0, bias_on ? S->po.clamp : 0, bias_on ? S->po.factor : 0);
@@ -614,10 +619,10 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     if (dw) {
-        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) return 0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return 0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
+        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
         else if (quads) {
-            uint32_t nq = (uint32_t)dw->count / 4; if (!nq) return 0;
-            VkBuffer ib; VkDeviceSize io; uint32_t *ix = cb_arena(c, (VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) return 0;
+            uint32_t nq = (uint32_t)dw->count / 4; if (!nq) GRET0;
+            VkBuffer ib; VkDeviceSize io; uint32_t *ix = cb_arena(c, (VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) GRET0;
             for (uint32_t q = 0; q < nq; q++) { uint32_t b0 = q * 4; ix[q * 6] = b0; ix[q * 6 + 1] = b0 + 1; ix[q * 6 + 2] = b0 + 2; ix[q * 6 + 3] = b0; ix[q * 6 + 4] = b0 + 2; ix[q * 6 + 5] = b0 + 3; }
             re->ib = ib; re->io = io; re->quads = 1; re->stage = 3;
             nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32); re->stage = 4;
@@ -625,12 +630,12 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         } else nrv.vkCmdDraw(cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     } else {
         VkBuffer ib; VkDeviceSize io; VkIndexType it = di->itype == NVN_INDEX_TYPE_UNSIGNED_INT ? VK_INDEX_TYPE_UINT32 : di->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
-        if (!nr_pool_buf(di->ibuf, &ib, &io, NULL)) return 0;
+        if (!nr_pool_buf(di->ibuf, &ib, &io, NULL)) GRET0;
         uint32_t count = (uint32_t)di->count;
         if (quads || (it == VK_INDEX_TYPE_UINT8_EXT && !N.u8_index)) {   // indices read now and rewritten (so this secondary is good for this frame only)
-            if (di->ind) return 0;
+            if (di->ind) GRET0;
             int bpi = it == VK_INDEX_TYPE_UINT32 ? 4 : it == VK_INDEX_TYPE_UINT16 ? 2 : 1; const uint8_t *src = (const uint8_t *)(uintptr_t)di->ibuf;
-            uint32_t n = quads ? count / 4 * 6 : count; uint32_t *ix = cb_arena(c, (VkDeviceSize)n * 4 + 4, 4, &ib, &io); if (!ix) return 0;
+            uint32_t n = quads ? count / 4 * 6 : count; uint32_t *ix = cb_arena(c, (VkDeviceSize)n * 4 + 4, 4, &ib, &io); if (!ix) GRET0;
             #define IDX(i) (bpi == 4 ? ((const uint32_t *)src)[i] : bpi == 2 ? ((const uint16_t *)src)[i] : src[i])
             if (quads) for (uint32_t q = 0; q < count / 4; q++) { uint32_t a = IDX(q * 4), b = IDX(q * 4 + 1), cc = IDX(q * 4 + 2), d = IDX(q * 4 + 3); ix[q * 6] = a; ix[q * 6 + 1] = b; ix[q * 6 + 2] = cc; ix[q * 6 + 3] = a; ix[q * 6 + 4] = cc; ix[q * 6 + 5] = d; }
             else for (uint32_t i = 0; i < n; i++) ix[i] = IDX(i) == 0xff ? 0xffffffffu : IDX(i);
@@ -639,7 +644,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         }
         re->ib = ib; re->io = io; re->quads = quads; re->itype = it; re->stage = 3;
         nrv.vkCmdBindIndexBuffer(cb, ib, io, it); re->stage = 4;
-        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return 0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return 0; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
+        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
     return 1;

@@ -274,7 +274,7 @@ static int pass_begin(void) {
     if (P.rp) { nr_img *ax[9]; memcpy(ax, P.sx, sizeof ax); ax[8] = P.dx;   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
         if (!nr_rp_begin(CB(), &ri, P.cfmt, P.dfmt, P.samples, ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_INLINE)) { NRED_ONCE(140, "a render pass could not begin: its draws left out"); nr_pass_ts_end(CB(), 0); return 0; } }
     else nrv.vkCmdBeginRendering(CB(), &ri);
-    if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL);
+    if (getenv("DM_NR_LOGPASS")) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1);
     P.open = 1;
     return 1;
 }
@@ -408,6 +408,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                 (void)size;
             }
             if (r->kind == SPV_RES_UBO && n > N.props.limits.maxUniformBufferRange) n = N.props.limits.maxUniformBufferRange;
+            { static int dl = -1; if (dl < 0) dl = getenv("DM_DYNLOG") != NULL; if (dl) NLOG("   buf st %d b %u kind %d what %d zero %d o %llu n %llu", st, r->binding, r->kind, h->what, b == N.zero_buf, (unsigned long long)o, (unsigned long long)n); }
             bi[nw] = (VkDescriptorBufferInfo){ b, o, n ? n : 16 }; w[nw].pBufferInfo = &bi[nw]; nw++; break;
         }
         case SPV_RES_TEX: case SPV_RES_SIMG: case SPV_RES_IMG: {
@@ -425,6 +426,7 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                      ok && hv && vv.set_format ? "(view format set)" : "", ok && hv ? vv.format : 0, r->dim, r->arrayed, r->depth, r->sclass); }
             if (!v) v = nr_dummy_view(r, storage);
             if (!storage && !smp) { smp = nr_dummy_samp(); if (v && tid) NRED_ONCE(65, "a texture (ID %d) with sampler ID %d, which is not registered: the stand-in sampler", tid, sid); }
+            { static int dl = -1; if (dl < 0) dl = getenv("DM_DYNLOG") != NULL; if (dl) NLOG("   tex st %d b %u tid %d sid %d v %d s %d", st, r->binding, tid, sid, v != VK_NULL_HANDLE, smp != VK_NULL_HANDLE); }
             ii[nw] = (VkDescriptorImageInfo){ storage ? VK_NULL_HANDLE : smp, v, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; break;
         }
         case SPV_RES_SAMP: ii[nw] = (VkDescriptorImageInfo){ nr_dummy_samp(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL }; w[nw].pImageInfo = &ii[nw]; nw++; NRED_ONCE(64, "separate sampler binding %s not resolved", r->name); break;
@@ -749,6 +751,10 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_vmask[1]);
         nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S.st_wmask[1]);
         nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S.st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S.st_ref[1]); }
+    { static int dl = -1; if (dl < 0) dl = getenv("DM_DYNLOG") != NULL;   // (diagnosis, the same line as gr_vk.c's: to compare the two draw by draw)
+      if (dl) { NLOG("   dyn vp %g %g %g %g dr %g %g sc %d %d %u %u bias %d %g %g %g st %x/%x %x/%x %u/%u bc %g %g %g %g sop %u %u %u %u / %u %u %u %u dt %u dw %u dcmp %u st %u", v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bias_on, S.po.units, S.po.clamp, S.po.factor, S.st_vmask[0], S.st_vmask[1], S.st_wmask[0], S.st_wmask[1], S.st_ref[0], S.st_ref[1], S.blend_color[0], S.blend_color[1], S.blend_color[2], S.blend_color[3], k.sop[0][0], k.sop[0][1], k.sop[0][2], k.sop[0][3], k.sop[1][0], k.sop[1][1], k.sop[1][2], k.sop[1][3], k.dt, k.dw, k.dcmp, k.st);
+        for (int s2 = 0; s2 < 2; s2++) for (int q = 0; q < 16; q++) if (S.ubo[s2][q].addr) NLOG("   ubo %d %d %#llx %llu", s2, q, (unsigned long long)S.ubo[s2][q].addr, (unsigned long long)S.ubo[s2][q].size);
+        for (int q = 0; q < 16; q++) if (S.vbuf[q].address) NLOG("   vb %d %#llx", q, (unsigned long long)S.vbuf[q].address); } }
     // vertex buffers
     for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
         VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
