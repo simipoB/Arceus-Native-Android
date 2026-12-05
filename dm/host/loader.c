@@ -819,6 +819,31 @@ static int arc_pool_retry(module_t *m, uint64_t lim, int64_t p0, int64_t p1) {
     LOG("%s: pool lookup retry (crash #3): a failed lookup at +%#llx flushes and looks again, up to 4 times (code at +%#llx)", m->name, (unsigned long long)site, (unsigned long long)cave);
     return 2;
 }
+// Quality levers for Legends: Arceus 1.1.1 (12-02 RE, every word checked here before it is written; start-up patches, each off unless its setting asks):
+//   DM_ARC_SSR=0        screen-space reflections off: the game never clears its flag, so three full-resolution compute dispatches run every frame. +0x29faf28 skips
+//                       the dispatches (ldr w8 → mov w8, wzr) and +0x29bcd60 gives the lighting shader 0 for the flag (ldr s0 → movi d0, #0), so no stale reflection is read
+//   DM_ARC_CASCADES=1   one shadow cascade instead of two (the count's MOV at +0x277d844; the targets shrink with it): shadows past the first cascade are lost
+//   DM_ARC_SHADOW=512   shadow maps 512 instead of 1024 (the size pair's MOVK at +0x277d7d8)
+//   DM_ARC_WEATHER=0    the lighting shader's weather layer off (rain / snow only; csel → mov at +0x29fc8f4)
+static int arc_quality(module_t *m, int64_t p0, int64_t p1) {
+    static const struct { const char *env, *want, *what; uint64_t off; uint32_t orig, rep; } Q[] = {
+        { "DM_ARC_SSR", "0", "screen-space reflections off (dispatches)", 0x29faf28, 0xb85503a8u, 0x2a1f03e8u },
+        { "DM_ARC_SSR", "0", "screen-space reflections off (shader flag)", 0x29bcd60, 0xbd403fe0u, 0x2f00e400u },
+        { "DM_ARC_CASCADES", "1", "one shadow cascade", 0x277d844, 0x52800048u, 0x52800028u },
+        { "DM_ARC_SHADOW", "512", "shadow maps 512", 0x277d7d8, 0xf2c0800au, 0xf2c0400au },
+        { "DM_ARC_WEATHER", "0", "weather layer off", 0x29fc8f4, 0x1a9fd7e2u, 0x2a1f03e2u },
+    };
+    int n = 0;
+    for (unsigned i = 0; i < sizeof Q / sizeof *Q; i++) {
+        const char *e = getenv(Q[i].env); if (!e || strcmp(e, Q[i].want)) continue;
+        uint32_t w = 0; int ok = Q[i].off + 4 <= m->text_end;
+        if (ok) { memcpy(&w, m->base + Q[i].off, 4); ok = w == Q[i].orig && !overlaps_rewrite(m, Q[i].off, 4, p0, p1); }
+        if (!ok) { LOG("[RED] %s: %s not applied: +%#llx holds %08x, not %08x", m->name, Q[i].what, (unsigned long long)Q[i].off, w, Q[i].orig); continue; }
+        memcpy(m->base + Q[i].off, &Q[i].rep, 4); mod_page_note(m, Q[i].off, 4); n++;
+        LOG("%s: %s (%s=%s, +%#llx)", m->name, Q[i].what, Q[i].env, Q[i].want, (unsigned long long)Q[i].off);
+    }
+    return n;
+}
 // Crash leaving Jubilife Village (Legends: Arceus 1.1.1, pc main+0x2b94314; on in this test build, DM_ARC_HEAP_KEEP=0 leaves it out). A VFX resource's destructor
 //   (main+0x2b94288, vtable main+0x4195290), run from a deferred-destroy queue a few frames late, frees through its allocator [this+0x60]: a gfl forwarding heap
 //   (0x70 bytes, vtable main+0x40c2e00, ctor main+0x84b1c0, upstream at +0x38). Those heaps live in a 29-slot table (0x28 bytes a slot: +0x10 the heap, +0x18 the
@@ -1134,7 +1159,7 @@ static int builtin_patches(module_t *m, uint64_t lim, int64_t p0, int64_t p1, in
     if (strcmp(m->name, "main")) return 0;
     int n = bmod_apply(m, lim, p0, p1);
     if (pfps_build(m->build_id)) return n + paldea_fps_patch(m, lim, p0, p1);   // (Scarlet / Violet 4.0.0: none of the Sword / Shield patches below are its)
-    if (!strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) return n + arc_wide(m, lim, p0, p1) + arc_res(m, p0, p1) + arc_wide_render(m, p0, p1) + arc_pool_retry(m, lim, p0, p1) + arc_heap_keep(m, p0, p1) + arc_scale(m, lim, p0, p1) + gr_hooks(m, p0, p1);   // (Legends: Arceus 1.1.1: its 60 is hle_nvn.c arc_step, not the Sword / Shield patch; the game renderer after its patches)
+    if (!strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) return n + arc_wide(m, lim, p0, p1) + arc_res(m, p0, p1) + arc_wide_render(m, p0, p1) + arc_pool_retry(m, lim, p0, p1) + arc_heap_keep(m, p0, p1) + arc_quality(m, p0, p1) + arc_scale(m, lim, p0, p1) + gr_hooks(m, p0, p1);   // (Legends: Arceus 1.1.1: its 60 is hle_nvn.c arc_step, not the Sword / Shield patch; the game renderer after its patches)
     n += wide_patch(m, lim, p0, p1);
     n += galar_shadow_patch(m, p0, p1) + galar_draw_patch(m, p0, p1) + galar_step_pin(m, p0, p1);
     n += galar_pool_dump(m, p0, p1);
