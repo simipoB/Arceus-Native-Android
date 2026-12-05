@@ -434,6 +434,7 @@ int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
             if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
             int tid = res_tid_gr(&scratch, B, st, r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL; if (!x) continue;
             for (int k = 0; k < 9; k++) if (P.ax[k] && (P.ax[k] == x || P.ax[k]->mem == x->mem)) {
+                { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) NLOG("[gr] hazard %llu: slot %d, %s", (unsigned long long)g_hazards + 1, k, r->name); }
                 if (!g_hazards++) NLOG("[gr] a draw reads an image the open pass draws into (slot %d, %s): %s", k, r->name, m == 2 ? "the pass ends first" : "left as it is (DM_NR_HAZARD=log)");
                 return m == 2; } } }
     return 0;
@@ -475,7 +476,14 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) return 0; }   // (diagnosis, as nr_exec.c: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
-    if (mdi) { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); c->volatile_ = 1; if ((uint32_t)mdi_i >= n) return 0; }
+    // an indirect-count multi-draw (nr_exec.c draw's rule): where the GPU can read the count (vkCmdDraw*IndirectCount) the group's first record makes all its draws
+    //   with the count the GPU wrote, the others are left out; else the count read now (DM_NR_MDI_CPU=1 forces that). Before, always read now: Scarlet's culling writes
+    //   the count earlier in the same submission, so gr saw a stale one and left the field's geometry out (black world on the S25+, missing terrain in the PC replay)
+    int mgroup = 0; uint32_t mmax = 0, mstride = 0;
+    if (mdi) { uint32_t pd = dw ? (uint32_t)dw->pad : (uint32_t)di->pad; mmax = pd & 0xffffu; mstride = pd >> 16;
+        static int cpu = -1; if (cpu < 0) cpu = getenv("DM_NR_MDI_CPU") != NULL;
+        if (!cpu && N.mdic && nrv.vkCmdDrawIndirectCount && nrv.vkCmdDrawIndexedIndirectCount && mmax && mstride >= (dw ? 16u : 20u) && !(mstride & 3) && !(mdi & 3)) { if (mdi_i) return 0; mgroup = 1; }
+        else { uint32_t n = 0; memcpy(&n, (const void *)(uintptr_t)mdi, 4); c->volatile_ = 1; if ((uint32_t)mdi_i >= n) return 0; } }
     if (S->rast_discard) return 0;   // (a capture goes through gr_vk_tf_draw, outside the pass: gr_exec.c draw_in; discard without capturing changes nothing)
     if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) return 0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
@@ -552,7 +560,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     if (dw) {
-        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) return 0; nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
+        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) return 0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return 0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
         else if (quads) {
             uint32_t nq = (uint32_t)dw->count / 4; if (!nq) return 0;
             VkBuffer ib; VkDeviceSize io; uint32_t *ix = cb_arena(c, (VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) return 0;
@@ -577,7 +585,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         }
         re->ib = ib; re->io = io; re->quads = quads; re->itype = it; re->stage = 3;
         nrv.vkCmdBindIndexBuffer(cb, ib, io, it); re->stage = 4;
-        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return 0; nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
+        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return 0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return 0; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
     return 1;

@@ -41,7 +41,8 @@ static struct {
 } P;
 static gr_vk_cb *g_transient[4096]; static int g_ntransient;   // this frame's one-time secondaries, freed at frame end
 static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr_vk_execute(P.sec); if (g_ntransient < 4096) g_transient[g_ntransient++] = P.sec; else gr_vk_secondary_free(P.sec); P.sec = NULL; P.sec_draws = 0; }
-static void pass_end_at(int line) { if (!P.open) return; { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) LOG("[gr] pass ends (gr_exec.c:%d)", line); } sec_flush(); gr_vk_pass_end(); P.open = 0; }   // (DM_NR_LOGPASS: the line that ended it)
+static uint64_t g_draws, g_pdraws0;   // (g_draws: declared again below with the other counters; g_pdraws0: g_draws when the open pass began, DM_NR_LOGPASS)
+static void pass_end_at(int line) { if (!P.open) return; { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) LOG("[gr] pass ends (gr_exec.c:%d), %llu draws", line, (unsigned long long)(g_draws - g_pdraws0)); } sec_flush(); gr_vk_pass_end(); P.open = 0; }   // (DM_NR_LOGPASS: the line that ended it)
 #define pass_end() pass_end_at(__LINE__)
 static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step: the state hash runs at every nested call whose entry state changed)
     const uint8_t *b = p; size_t i = 0;
@@ -58,7 +59,7 @@ static int pass_begin(const p_clear_ds *cds) {
     if (P.open) return 1;
     if (!gr_vk_pass_begin(&P.rt, NULL, 0, cds)) return 0;
     g_passes++;
-    P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull);
+    P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull); g_pdraws0 = g_draws;
     return 1;
 }
 static uint64_t g_rt_merged;

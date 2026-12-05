@@ -134,7 +134,7 @@ static int carry_add(void) {   // the open pass's waiting clears carried (1), or
     pend_drop(); return 1;
 }
 static void pass_end_(void) {
-    { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (P.open && lg) NLOG("pass ends (nr_exec.c:%d)", g_end_line); }
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (P.open && lg) NLOG("pass ends (nr_exec.c:%d), %llu draws", g_end_line, (unsigned long long)(g_draws - P.draws0)); }
     if (!P.open) { if (!pend_any()) return; if (carry_add()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: carried to the next pass, else a pass of their own)
     if (P.rp) nr_rp_end(CB()); else nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0));
     if (narrow_on() && !P.stw) { g_bar_pend = 2; for (int s = 0; s < 9; s++) if (P.sx[s]) P.sx[s]->att_gen = g_full_gen; } else bar_full(CB());

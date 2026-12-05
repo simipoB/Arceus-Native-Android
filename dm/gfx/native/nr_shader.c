@@ -418,6 +418,8 @@ static VkShaderModule vraw_module(nr_shader *vs, int gl, uint32_t um, uint32_t s
     return m;
 }
 static VkPipeline pso_make(const nr_pkey *k) {
+    { static int lk = -1; if (lk < 0) lk = getenv("DM_NR_LOGPSO") != NULL;   // (diagnosis: each new pipeline's key, to compare the game renderer's with the native renderer's)
+      if (lk) NLOG("pso: cfmt %u %u %u %u dfmt %u topo %u poly %u cull %u front %u clamp %u discard %u dz %u a2c %u blend %#x dt %u dw %u dcmp %u st %u chmask %#x tfcap %u", k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->dfmt, k->topo, k->poly, k->cull, k->front, k->clamp, k->discard, k->depth_zero, k->a2c, k->blend_en, k->dt, k->dw, k->dcmp, k->st, k->chmask, k->tfcap); }
     nr_prog *pr = k->prog; nr_shader *vs = pr->sh[0], *fs = k->tfcap ? NULL : pr->sh[1];   // (a capture never runs the game's fragment shader)
     if (!vs) return VK_NULL_HANDLE;
     int glv = !k->tfcap && !N.clip_control && !k->depth_zero && vs->glmod && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];   // (the vertex stage's GL-depth variant, chosen below)
