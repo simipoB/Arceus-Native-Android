@@ -143,18 +143,25 @@ static uint64_t vsync_gate(uint64_t *iv_out) {
     uint64_t now = mono(), vs = 0, r = 0;
     if (!nr_vsync_get(&vs, &r) || !r) { r = 16666667ull; vs = 0; }
     uint64_t frame = want_frame_ns(), k = (frame + r / 2) / r; if (!k) k = 1;
-    uint64_t iv = k * r, eps = 1000000ull; *iv_out = iv;
+    // The hand-over's place in the refresh before the frame's own: eps after that vsync (Choreographer's). At 1 ms the present raced the compositor's own wake
+    //   on the S25+ (Shield Route 4, gr, 60 Hz, 12-04): the present path's 'gpu' split 15.6 / 32.3 ms, about half the frames shown a refresh late, so uneven.
+    //   DM_NR_PACE_GATE_US: microseconds after that vsync (kept under a refresh)
+    static int64_t geps = -1; if (geps < 0) { const char *e = getenv("DM_NR_PACE_GATE_US"); geps = e && *e ? (int64_t)strtoll(e, NULL, 10) * 1000 : 1000000; if (geps < 0) geps = 0;
+        NLOG("frame pacing (vsync): hand-over %.1f ms after the vsync before the frame's place", geps / 1e6); }
+    uint64_t iv = k * r, eps = (uint64_t)geps + 500000ull < r ? (uint64_t)geps : r - 500000ull; *iv_out = iv;
     if (k < 2) return 0;   // (the display's own rate: FIFO paces it)
     uint64_t t = VG.tgt ? VG.tgt + iv : 0;
     if (t && vs) { int64_t m = ((int64_t)(t - vs) + (int64_t)r / 2) / (int64_t)r; t = vs + (uint64_t)(m * (int64_t)r); }   // (on a vsync the display reported: no drift)
     // The lead, as the display-timing route asks (vkp_want_grid with a lead of one interval): a frame (re)starting the grid takes the place an interval after the
     // first it could make, so a later frame that comes up to an interval late (the game's own work, 40-60 ms frames on the S25+) still makes its place and the
     // screen does not show the hitch. Costs an interval of input delay. DM_NR_PACE_LEAD=0: the first place it can make, no lead.
-    static int lead = -1; if (lead < 0) { const char *e = getenv("DM_NR_PACE_LEAD"); lead = !(e && !strcmp(e, "0")); }
+    static int lead = -1; if (lead < 0) { const char *e = getenv("DM_NR_PACE_LEAD"); lead = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "2") ? 2 : 1; }
     if (!t || t - r + eps < now) {   // late (or the first): the first place it can still make, plus the lead
         if (t) VG.late++;
         uint64_t base = vs ? vs : now; t = base + ((now + r - eps - base) / r + 1) * r; while (t - r + eps < now) t += r;
-        if (lead && !VG.tgt) t += iv; }   // (the lead once, when the grid starts: after a late frame the first place it can make, no lead again: a restart then shows a 3-4 refresh gap, not 5 (scratchpad sim/gate2.c))
+        if (lead == 2 || (lead && !VG.tgt)) t += iv; }   // (DM_NR_PACE_LEAD=2: the lead again after every late frame; on the S25+ (Shield Route 4, 12-04) a late frame in the load left play
+                                                         //   with ~15 ms at the gate instead of ~30, and a 19-21 ms GPU frame then missed its refresh 5-13 % of the time)
+        // (the lead once, when the grid starts: after a late frame the first place it can make, no lead again: a restart then shows a 3-4 refresh gap, not 5 (scratchpad sim/gate2.c))
     VG.tgt = t;
     uint64_t g = t - r + eps;
     if (VG.prev) { uint64_t d = g - VG.prev; VG.sum += d; VG.nsum++; } VG.prev = g; VG.n++;
@@ -175,7 +182,7 @@ static pthread_mutex_t g_scmu = PTHREAD_MUTEX_INITIALIZER;
 //   sleeping to its vsync gate; wake = how late it woke past the gate; qp = vkQueuePresentKHR itself; late = actualPresentTime - earliestPresentTime from the display's
 //   record (>0: shown later than it could have been; display-timing GPUs only); gpu = earliestPresentTime - the present call (the GPU finishing the frame and the
 //   compositor latching it); show = actualPresentTime - the present call. Written for the Scarlet battle stall (12-02 S25+: acquire waits ~24 ms with a 16-18 ms GPU).
-enum { PL_N = 1024, PL_K = 8, PL_ID = 64 };
+enum { PL_N = 1024, PL_K = 10, PL_ID = 64 };
 static struct { pthread_mutex_t mu; float v[PL_K][PL_N]; int n[PL_K]; uint64_t last, ids[PL_ID], at[PL_ID]; } PL = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static int pl_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PRESENTLOG"); v = e && !strcmp(e, "1"); } return v; }
 static int pl_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
@@ -187,7 +194,7 @@ static void pl_log(uint64_t now) {
     pthread_mutex_lock(&PL.mu);
     if (!PL.last) PL.last = now;
     if (now - PL.last < 10000000000ull) { pthread_mutex_unlock(&PL.mu); return; }
-    static const char *nm[PL_K] = { "acq", "q", "gate", "wake", "qp", "late", "gpu", "show" };
+    static const char *nm[PL_K] = { "acq", "q", "gate", "wake", "qp", "late", "gpu", "show", "busy", "gpuw" };
     char b[640]; int o = snprintf(b, sizeof b, "present path (10 s, p50/p95 ms):");
     for (int k = 0; k < PL_K; k++) { int n = PL.n[k]; if (!n) continue; qsort(PL.v[k], (size_t)n, sizeof(float), pl_cmp);
         o += snprintf(b + o, sizeof b - (size_t)o, " %s %.1f/%.1f (%d)", nm[k], PL.v[k][n / 2], PL.v[k][(n * 95) / 100 < n ? (n * 95) / 100 : n - 1], n); PL.n[k] = 0;
@@ -195,7 +202,7 @@ static void pl_log(uint64_t now) {
     PL.last = now; pthread_mutex_unlock(&PL.mu);
     NLOG("%s", b);
 }
-typedef struct { uint32_t idx; VkSemaphore sem; int timed; VkPresentTimeGOOGLE pt; uint64_t gate; } pjob;
+typedef struct { uint32_t idx; VkSemaphore sem; int timed; VkPresentTimeGOOGLE pt; uint64_t gate; VkFence f; } pjob;
 static struct { pjob q[8]; int head, tail, busy, lost, started, on; pthread_mutex_t mu; pthread_cond_t cv; } PT = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 static void *present_main(void *a) {
     (void)a;
@@ -218,6 +225,7 @@ static void *present_main(void *a) {
         VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &j.pt };
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = j.timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &j.sem, .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &j.idx };
         VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
+        if (!PT.lost && pl_on() && j.f) { int busy = nrv.vkGetFenceStatus(N.dev, j.f) != VK_SUCCESS; pl_add(8, busy); if (busy) { uint64_t w0 = mono(); nrv.vkWaitForFences(N.dev, 1, &j.f, VK_TRUE, 100000000ull); pl_add(9, (mono() - w0) / 1e6); } }   // (DM_NR_PRESENTLOG: the frame's GPU work still running at its present? busy = fraction, gpuw = the wait for it)
         if (!PT.lost) { uint64_t t0 = pl_on() ? mono() : 0; pthread_mutex_lock(&g_scmu); r = nr_queue_present(&pi); pthread_mutex_unlock(&g_scmu);
             if (t0) { pl_add(4, (mono() - t0) / 1e6); if (j.timed) pl_sent(j.pt.presentID, t0); pl_log(t0); } }
         pthread_mutex_lock(&PT.mu);
@@ -372,7 +380,7 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
     pthread_mutex_unlock(&g_nr_qmu);
     r = VK_SUCCESS;
     for (int j = 0; j < nshow && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR); j++) {
-        pjob jb = { .idx = order[j], .sem = ssem[j], .timed = timed, .pt = pt, .gate = gate ? gate + (uint64_t)j * sp : 0 };
+        pjob jb = { .idx = order[j], .sem = ssem[j], .timed = timed, .pt = pt, .gate = gate ? gate + (uint64_t)j * sp : 0, .f = W.fence[s] };
         if (j && timed) { jb.pt.presentID = (uint32_t)++g_pid; jb.pt.desiredPresentTime = pt.desiredPresentTime ? pt.desiredPresentTime + (uint64_t)j * sp : 0; }
         if (PT.on) { present_push(&jb); continue; }
         if (jb.gate) { struct timespec ts = { (time_t)(jb.gate / 1000000000ull), (long)(jb.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }
