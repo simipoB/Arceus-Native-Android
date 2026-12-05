@@ -64,6 +64,13 @@ __attribute__((weak)) void gr_note_cpu_written(const tex_t *t);
 static void ft_add(const tex_t *t) { (void)t; }
 static void ft_del(uint64_t serial) { (void)serial; }
 static void ft_flush(const uint8_t *a, uint64_t n) { (void)a; (void)n; }
+// Memory pools: the backend's table (the flags decide whether a pool gets GPU memory when made: nvn_vk.c's mtl_pool_add_ex; the native renderer has none) and the
+//   dirty-page tracker. Sparse virtual pools (flags 0x200, MapVirtual: hle_nvn.c vpool_*) are not here: no game the game renderer runs maps one; said if one does
+#include "../nvn/nvn_dirty.h"
+void mtl_pool_flags(const void *mem, int flags) __attribute__((weak));
+void mtl_pool_add_ex(const void *mem, uint64_t size, int flags) __attribute__((weak));
+static uint8_t *vpool_reserve(const pool_t *o) { LOG("[RED] [gr] a sparse virtual memory pool (size %#llx): the game renderer has none, it gets no memory", (unsigned long long)o->size); return NULL; }
+static void vpool_release(const pool_t *o) { (void)o; }
 // Separate texture binds' first slot (as hle_nvn.c: 128 for a game whose profile has nvn_septex_base)
 #ifdef DM_GAME_NVN_SEPTEX_BASE
 #define SEPTEX_SLOT0 128

@@ -44,6 +44,9 @@ PURE = [
     #   queue first (the NVN layer's still: rq_drain); the CPU-filled texture tracking (ft_*) is off for every game this builds (gr_nvn.c)
     r'nvnTexture(Initialize|Finalize|WriteTexels|WriteTexelsStrided|FlushTexels|ReadTexels|ReadTexelsStrided|InvalidateTexels)',
     r'nvnProgram(Finalize|SetShaders|SetShadersExt|SetSampleShading)',
+    # (batch 6) memory pools: the backend's pool table (mtl_pool_add_ex / mtl_pool_del, under gr's pool-delete lock) and the dirty-page tracker (nvn_dirty.c).
+    #   Sparse (virtual) pools are not here: no game the game renderer runs maps one (gr_nvn.c vpool_*)
+    r'nvnMemoryPool(Initialize|Finalize|FlushMappedRange)',
 ]
 # Not pure though they match: they reach hle_nvn.c's tables or the old engine (left to it until their family moves)
 NOT = {'nvnTextureBuilderSetPackagedTextureData'}
