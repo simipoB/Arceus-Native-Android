@@ -722,6 +722,24 @@ static void quality_tier(void) {
     if (b) fprintf(stderr, "boot: quality tier: the player's own kept:%s\n", kept);
     if (res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out, the player chose one (%s=%s)\n", rc && *rc ? "DM_RES_CAP" : "DM_NR_RES_SCALE", rc && *rc ? rc : rs);
 }
+// 1 while the native renderer's automatic resolution runs (DM_NR_RES_SCALE=auto under DM_RENDERER=native: nr_tex.c nr_res_frame steps the scale by the GPU's time).
+//   The fps guard (graphics_auto) then takes no resolution steps for a short frame rate: both would lower the same scale (the guard's through nr_res_host, the
+//   ceiling of auto's), each judging the other's step as its own. The guard keeps what auto does not do: heat (a hot phone's 720p step), battery saver, the
+//   lighter shadows / draw distance when even the floor falls short (lock30_lite / lock30_draw). Said once
+static int nr_auto_res(void) {
+    static int v = -1;
+    if (v < 0) { extern int rsel_native(void) __attribute__((weak)); const char *e = getenv("DM_NR_RES_SCALE");
+        v = e && !strcmp(e, "auto") && rsel_native && rsel_native();
+        if (v) fprintf(stderr, "fps guard: the native renderer's automatic resolution steps the 3D render scale by the GPU's time; the guard keeps heat, battery saver and the lighter settings, and takes no steps for the frame rate\n"); }
+    return v;
+}
+// 1 when automatic resolution is at its floor (nr_res_scale, DM_NR_RES_MIN): the guard's "lightest scale and still short" for the lighter settings
+static int nr_auto_floor(void) {
+    extern float nr_res_scale(void) __attribute__((weak));
+    if (!nr_auto_res() || !nr_res_scale) return 0;
+    const char *m = getenv("DM_NR_RES_MIN"); float lo = m ? (float)atof(m) : 0.5f; if (lo < 0.25f) lo = 0.25f;
+    return nr_res_scale() <= lo + 0.01f;
+}
 #if DM_GAME_PROGRAM_ID == 0x01001F5010DFA000ull   // (Legends: Arceus only: its RomFS files)
 // "Draw distance" (the settings' DM_ARC_DRAW: near / far / veryfar; Default: none): the player's OWN config files, read from their RomFS, with the distance values
 //   rewritten, laid over the RomFS like Lower specs (nothing of the game's comes with the app). The files are FlatBuffers of named settings, each {name, type, ?, min,
@@ -1252,7 +1270,7 @@ static void graphics_auto(void) {
         if (held >= 24) wait = 12;   // two minutes held at this step: the next step down waits a minute again
         cpu_short = short_ && cpu_bound ? cpu_short + 1 : 0;
         if (cpu_short == 2 && !(said_cpu++ % 6)) fprintf(stderr, "fps guard: %.1f fps, short of %d, and the CPU is the limit (game thread %.1f ms, GPU %.1f ms of %.1f)\n", fps, g_fps_guard, cpu, gpu, budget);
-        if (cpu_short >= 6 && (lv >= lo || nogain)) lock30_draw(1, cpu, budget);   // (the lightest step and still short, with the CPU the limit: fewer things to draw from the next start)
+        if (cpu_short >= 6 && (lv >= lo || nogain || nr_auto_floor())) lock30_draw(1, cpu, budget);   // (the lightest step and still short, with the CPU the limit: fewer things to draw from the next start)
         if (full && cpu > 0 && cpu < 0.5 * budget && cool >= 120) lock30_draw(0, cpu, budget);   // (ten calm minutes with the CPU half idle: the normal distance may come back)
         int fgp = atomic_exchange(&g_fg_pressure, 0);   // (frame generation's pictures cost the game frames: a step now, judged like any other)
         // Heat takes no step while playing (2026-11-24): its handheld mode / scale drop is a live scale change, which came before the crashes in #90. Hot: the
@@ -1261,9 +1279,9 @@ static void graphics_auto(void) {
           if (hot && !(hg && !strcmp(hg, "0"))) { if (!heat_file_pct()) heat_next_start(67, "graphics auto: the phone is hot");
               else if (!said++) fprintf(stderr, "graphics auto: the phone is hot; 3D render scale %d %% is chosen already (in use since this start, or from the next)\n", heat_file_pct()); } }
         int for_heat = 0,
-            for_rate = (slow >= (gpu_bound ? 1 : 2) || fgp) && !nogain && !probe;
+            for_rate = (slow >= (gpu_bound ? 1 : 2) || fgp) && !nogain && !probe && !(nr_auto_res() && !(lv < 2 && lo >= 2));   // (automatic resolution: only the step to handheld mode, not the scale's)
         atomic_store(&g_guard_heat, hot ? 2 : 0);
-        atomic_store(&g_guard_room, g_fps_guard && lv < lo && !nogain && !probe && !cpu_bound && !fgp);
+        atomic_store(&g_guard_room, g_fps_guard && lv < lo && !nogain && !probe && !cpu_bound && !fgp && !nr_auto_res());
         if (fgp && for_rate && lv < lo) fprintf(stderr, "fps guard: frame generation costs the game frames: a lighter step first\n");
         double r_up = lv > 0 && LM[lv - 1] == LM[lv] ? LS[lv - 1] / LS[lv] : 9;   // (up to TV mode: no early guess, the mode's cost is not the pixels')
         int up_early = lv > 0 && !probe && gpu > 0 && cool >= 2 && full && !hot && gpu * r_up * r_up < 0.75 * budget;
@@ -1271,7 +1289,7 @@ static void graphics_auto(void) {
             if (!for_heat && held < 24 && wait < 192) wait *= 2;   // short again soon after a step up: wait twice as long next time
             probe = 3; probe_hot = for_heat; fps_was = fps_avg > 1 ? fps_avg : fps;
             int to = lv + 1;
-            if ((cpu_bound || for_heat) && to < 2 && lo >= 2) to = 2;   // (the CPU the limit, or hot: handheld mode, the game's lighter settings, not a smaller picture first)
+            if ((cpu_bound || for_heat || nr_auto_res()) && to < 2 && lo >= 2) to = 2;   // (the CPU the limit, or hot: handheld mode, the game's lighter settings, not a smaller picture first)
             lv = to; L30_APPLY(); cool = 0; held = 0; slow = 0; since = 0;
             fprintf(stderr, "%s: %.1f fps (GPU %.1f ms, game thread %.1f ms of %.1f)%s: %s, render scale %d %%; a step up after %d s steady\n", for_heat ? "graphics auto: the phone is hot" : "fps guard",
                     fps > 0 ? fps : fps_avg, gpu, cpu, budget, cpu_bound ? ", the CPU the limit" : "", mode ? "TV mode" : "handheld mode", (int)(cap * LS[lv] * 100 + 0.5f), wait * 5);
@@ -1409,7 +1427,8 @@ static void graphics_auto(void) {
         // Start at 85 % and settle: a phone that holds 30 there for a calm minute goes up to the game's full size, one short of it goes down to 720p, and back when a step falls
         //   short, so each phone settles at the most it holds at a steady 30. Starting at full size and stepping down only after two short checks let slower phones
         //   (Xclipse 530, Mali, a hot Dimensity) spend minutes under 30, which the game's fixed step turns into slow motion (#289 #299 #300)
-        { static int started; if (!started) { started = 1; const char *e = getenv("DM_RES_START"); int st = e && *e ? atoi(e) : g_lvl_cap > 0 ? 0 : RES_START; if (st < 0) st = 0; if (st > res_lowest()) st = res_lowest();
+        { static int started; if (!started) { started = 1; const char *e = getenv("DM_RES_START"); int st = e && *e ? atoi(e) : g_lvl_cap > 0 || nr_auto_res() ? 0 : RES_START; if (st < 0) st = 0;   // (automatic resolution: it starts the scale itself)
+              if (st > res_lowest()) st = res_lowest();
               if (st > 0) { lv = st; dm_res_factor_set(k_res_steps[lv]); cool = 0; held = 0; slow = 0; since = 0;
                             fprintf(stderr, "fps guard: starting at 3D render scale %d %% (%dp); a step up after each calm minute at a steady 30\n", (int)(k_res_eff[lv] * 100 + 0.5f), (int)(1080 * k_res_eff[lv] + 0.5f)); }
               return; } }
@@ -1433,15 +1452,15 @@ static void graphics_auto(void) {
         { static int said_cpu; if (short_ && cpu_bound && !probe && !(said_cpu++ % 12))   // (said once a minute at most)
               fprintf(stderr, "fps guard: %.1f fps, short of %d, but the CPU is the limit (game thread %.1f ms, GPU %.1f ms of %.1f): the 3D render scale stays\n", fps, g_fps_guard, cpu, gpu, budget); }
         { static int lite_short, lite_calm;   // (lock30_lite: 6 short checks at the floor = 30 s; 120 calm ones at full size = 10 minutes)
-          lite_short = g_fps_guard == 30 && short_ && (lv >= res_lowest() || nogain) && !probe && !hot ? lite_short + 1 : 0;
+          lite_short = g_fps_guard == 30 && short_ && (lv >= res_lowest() || nogain || nr_auto_floor()) && !probe && !hot ? lite_short + 1 : 0;
           lite_calm = g_fps_guard == 30 && lv == 0 && full && !hot && cpu > 0 && cpu < 0.5 * budget && gpu > 0 && gpu < 0.5 * budget ? lite_calm + 1 : 0;
           if (lite_short >= 6) { lite_short = 0; lock30_lite(1, fps_avg, gpu, cpu, budget); }
           else if (lite_calm >= 120) { lite_calm = 0; lock30_lite(0, fps_avg, gpu, cpu, budget); } }
         int fgp = atomic_exchange(&g_fg_pressure, 0);   // (frame generation's pictures cost the game frames: a step now, judged like any other)
         int for_heat = hot && lv < RES_HOT && since >= 6 && !noheat && !probe,   // (heat alone stops at 720p; only a frame rate short of 30 goes lower)
-            for_rate = (slow >= (gpu_bound ? 1 : 3) || fgp) && !nogain && !probe && !cpu_bound;   // (one step at a time: the last one judged first)
+            for_rate = (slow >= (gpu_bound ? 1 : 3) || fgp) && !nogain && !probe && !cpu_bound && !nr_auto_res();   // (one step at a time: the last one judged first; automatic resolution: its own)
         atomic_store(&g_guard_heat, hot ? (lv >= RES_HOT ? 2 : 1) : 0);
-        atomic_store(&g_guard_room, g_fps_guard && lv < res_lowest() && !nogain && !probe && !cpu_bound && !fgp);
+        atomic_store(&g_guard_room, g_fps_guard && lv < res_lowest() && !nogain && !probe && !cpu_bound && !fgp && !nr_auto_res());
         if (fgp && for_rate) fprintf(stderr, "fps guard: frame generation costs the game frames: a lighter 3D picture first\n");
         // up early: the GPU's time projected to the next larger size (pixels grow with the square of the scale) fits in 75 % of the budget, after 10 s calm at the full rate
         double r_up = lv > 0 ? k_res_eff[lv - 1] / k_res_eff[lv] : 1;
