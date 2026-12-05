@@ -693,6 +693,31 @@ static void device_profile(void) {
     fprintf(stderr, "boot: device profile %s, %s (chip %s %s%s, %.1f GB memory): graphics %s, anisotropic filtering %sx, textures %s\n", p ? p->name : "none", p ? p->what : "chip not in the table",
             *maker ? maker : "?", *model ? model : "unknown", force ? ", DM_PROFILE" : "", gb, g ? g : "default", an ? an : "default", tq ? tq : "full");
 }
+#include "quality_tier.h"   // the game-side quality settings by the phone's tier (tests/t_quality_tier.c)
+// After device_profile (DM_GRAPHICS is set by then): the chip's profile again (DM_PROFILE honoured), the memory and the Graphics level give the tier; its settings
+//   go in where the player left them unset (quality_tier.h). Read by the loader's start-up patches (loader.c galar_shadow_patch / galar_draw_patch, arc_quality,
+//   pal_quality)
+static void quality_tier(void) {
+    char maker[PROP_VALUE_MAX] = "", model[PROP_VALUE_MAX] = ""; __system_property_get("ro.soc.manufacturer", maker); __system_property_get("ro.soc.model", model);
+    const char *force = getenv("DM_PROFILE"); const struct prof *p = NULL;
+    if (force) { for (unsigned i = 0; i < sizeof g_profiles / sizeof *g_profiles; i++) if (!strcmp(g_profiles[i].name, force)) p = &g_profiles[i]; }
+    else p = profile_of(maker, model);
+    long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGESIZE); double gb = pages > 0 && psz > 0 ? (double)pages * psz / 1e9 : 0;
+    int f = qt_force(getenv("DM_QUALITY_TIER"));
+    if (f == -1) { fprintf(stderr, "boot: quality tier off (DM_QUALITY_TIER=0): the game-side quality settings as chosen\n"); return; }
+    int tier = f >= 0 ? f : qt_tier(p ? p->name : NULL, gb, getenv("DM_GRAPHICS"));
+    int game = DM_PORT_ARCEUS ? QT_ARCEUS : DM_PORT_PALDEA ? QT_PALDEA : QT_GALAR;
+    const char *la = getenv("DM_LITE_AUTO"); int lite = la && !strcmp(la, "1");
+    struct qt_set q[4]; int n = qt_settings(game, tier, q); char set[256] = "", kept[256] = ""; size_t a = 0, b = 0;
+    for (int i = 0; i < n; i++) {
+        const char *cur = getenv(q[i].env); int lt = lite && (!strcmp(q[i].env, "DM_SHADOWS") || !strcmp(q[i].env, "DM_DRAW_DIST"));
+        if (qt_may_set(cur, lt, tier)) { setenv(q[i].env, q[i].val, 1); if (a < sizeof set) a += (size_t)snprintf(set + a, sizeof set - a, " %s=%s", q[i].env, q[i].val); }
+        else if (b < sizeof kept) b += (size_t)snprintf(kept + b, sizeof kept - b, " %s=%s", q[i].env, cur);
+    }
+    fprintf(stderr, "boot: quality tier %s%s (chip profile %s, %.1f GB, graphics %s):%s%s\n", qt_names[tier], f >= 0 ? " (DM_QUALITY_TIER)" : "", p ? p->name : "none", gb,
+            getenv("DM_GRAPHICS") ? getenv("DM_GRAPHICS") : "default", a ? " set" : n ? " nothing set" : " nothing changed", set);
+    if (b) fprintf(stderr, "boot: quality tier: the player's own kept:%s\n", kept);
+}
 #if DM_GAME_PROGRAM_ID == 0x01001F5010DFA000ull   // (Legends: Arceus only: its RomFS files)
 // "Draw distance" (the settings' DM_ARC_DRAW: near / far / veryfar; Default: none): the player's OWN config files, read from their RomFS, with the distance values
 //   rewritten, laid over the RomFS like Lower specs (nothing of the game's comes with the app). The files are FlatBuffers of named settings, each {name, type, ?, min,
@@ -1343,6 +1368,7 @@ static void lite_boot(void) {   // at start, after fps_guard_init: what lock30_l
     const char *sh = getenv("DM_SHADOWS"), *dd = getenv("DM_DRAW_DIST"); int a = 0, b = 0;
     if (!sh || !*sh) { setenv("DM_SHADOWS", "low", 1); a = 1; }
     if (!dd || !*dd || atoi(dd) == 100) { setenv("DM_DRAW_DIST", "75", 1); b = 1; }
+    if (a || b) setenv("DM_LITE_AUTO", "1", 1);   // (quality_tier: the guard's, not the player's; the low tier may go lighter)
     if (a || b) fprintf(stderr, "boot: %s%s%s, chosen by the fps guard (this phone could not hold 30 at the lightest 3D render scale; Settings -> Graphics overrides it)\n",
                         a ? "shadows low" : "", a && b ? " and " : "", b ? "draw distance 75 %" : "");
 }
@@ -1651,6 +1677,7 @@ static void host_start(void) {
     lite_boot();   // (lighter shadows and draw distance, when the fps guard remembered this phone needs them)
 #endif
     device_profile();   // the chip tier's defaults, under env.txt
+    quality_tier();   // the game-side quality settings by that tier, under env.txt (quality_tier.h)
 #if DM_PORT_ARCEUS
     heat_boot();   // (the 3D render scale the heat guard chose last time: never changed while playing in this game)
 #endif

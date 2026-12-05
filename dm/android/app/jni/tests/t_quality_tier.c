@@ -1,0 +1,52 @@
+// Quality tier unit test (quality_tier.h): which phones get the lighter game-side settings at start, and which settings. Expected values are hand-written.
+// Linux / WSL / macOS: cc -o /tmp/t_quality_tier t_quality_tier.c && /tmp/t_quality_tier
+#include "../quality_tier.h"
+#include <stdio.h>
+
+static int checks, fails;
+#define CHECK(c, s) do { checks++; int ok_ = !!(c); fails += !ok_; printf("%s %s\n", ok_ ? "✓" : "✗", s); } while (0)
+
+static int has(int game, int tier, const char *env, const char *val) {
+    struct qt_set s[4]; int n = qt_settings(game, tier, s);
+    for (int i = 0; i < n; i++) if (!strcmp(s[i].env, env)) return !strcmp(s[i].val, val);
+    return 0;
+}
+
+int main(void) {
+    // tiers
+    CHECK(qt_tier("sd8", 11.2, NULL) == QT_TOP, "Galaxy S25+ (SM8750, 12 GB): top");
+    CHECK(qt_tier("sd8", 11.2, "auto") == QT_TOP, "the same with Graphics Auto: top");
+    CHECK(qt_tier(NULL, 11.2, NULL) == QT_TOP, "a chip not in the table, 12 GB: top (as before)");
+    CHECK(qt_tier("sd8old", 7.8, NULL) == QT_MID, "Snapdragon 888, 8 GB: mid");
+    CHECK(qt_tier("high", 11.2, NULL) == QT_MID, "Dimensity 9000 / Exynos 2000 series: mid");
+    CHECK(qt_tier("mid", 7.8, NULL) == QT_MID, "Tensor: mid");
+    CHECK(qt_tier("sd6", 7.8, NULL) == QT_LOW, "Snapdragon 6 series: low");
+    CHECK(qt_tier("low", 11.2, NULL) == QT_LOW, "Dimensity 7000 with 12 GB: low");
+    CHECK(qt_tier("sd8", 7.0, NULL) == QT_MID, "Snapdragon 8 series with 7 GB: mid (memory)");
+    CHECK(qt_tier("sd8", 5.0, NULL) == QT_LOW, "Snapdragon 8 series with 5 GB: low (memory)");
+    CHECK(qt_tier("sd8", 0, NULL) == QT_TOP, "memory unknown: the chip decides");
+    CHECK(qt_tier("sd8", 11.2, "lowest") == QT_LOW, "Graphics Lowest: low");
+    CHECK(qt_tier("sd8", 11.2, "low") == QT_MID, "Graphics Low on a top phone: mid");
+    CHECK(qt_tier("sd6", 7.8, "low") == QT_LOW, "Graphics Low on a low phone: low");
+    CHECK(qt_tier("sd6", 4.0, "high") == QT_TOP, "Graphics High: top whatever the phone");
+    // DM_QUALITY_TIER
+    CHECK(qt_force(NULL) == -2 && qt_force("") == -2 && qt_force("x") == -2, "unset or unknown: the phone's own");
+    CHECK(qt_force("0") == -1 && qt_force("off") == -1, "0 / off: off");
+    CHECK(qt_force("top") == QT_TOP && qt_force("mid") == QT_MID && qt_force("low") == QT_LOW, "forced tiers");
+    // settings
+    struct qt_set s[4];
+    CHECK(qt_settings(QT_GALAR, QT_TOP, s) == 0 && qt_settings(QT_ARCEUS, QT_TOP, s) == 0 && qt_settings(QT_PALDEA, QT_TOP, s) == 0, "top: nothing, every game");
+    CHECK(has(QT_GALAR, QT_MID, "DM_SHADOWS", "low") && has(QT_GALAR, QT_MID, "DM_DRAW_DIST", "85"), "Sword / Shield mid: shadows low, draw 85 %");
+    CHECK(has(QT_GALAR, QT_LOW, "DM_SHADOWS", "lowest") && has(QT_GALAR, QT_LOW, "DM_DRAW_DIST", "75"), "Sword / Shield low: shadows lowest, draw 75 %");
+    CHECK(qt_settings(QT_ARCEUS, QT_MID, s) == 1 && has(QT_ARCEUS, QT_MID, "DM_ARC_SSR", "0"), "Arceus mid: SSR off only");
+    CHECK(has(QT_ARCEUS, QT_LOW, "DM_ARC_SSR", "0") && has(QT_ARCEUS, QT_LOW, "DM_ARC_CASCADES", "1") && has(QT_ARCEUS, QT_LOW, "DM_ARC_SHADOW", "512"), "Arceus low: SSR off, 1 cascade, 512");
+    CHECK(qt_settings(QT_PALDEA, QT_MID, s) == 1 && has(QT_PALDEA, QT_MID, "DM_PAL_CASCADES", "1"), "Scarlet / Violet mid: one cascade");
+    CHECK(has(QT_PALDEA, QT_LOW, "DM_PAL_CASCADES", "1") && has(QT_PALDEA, QT_LOW, "DM_PAL_DYNRES_MIN", "0.5"), "Scarlet / Violet low: one cascade, dynres 0.5");
+    // who wins
+    CHECK(qt_may_set(NULL, 0, QT_MID) && qt_may_set("", 0, QT_MID), "unset: the tier sets it");
+    CHECK(!qt_may_set("normal", 0, QT_LOW) && !qt_may_set("100", 0, QT_LOW), "the player's own value (Normal, 100 %): kept");
+    CHECK(!qt_may_set("low", 1, QT_MID) && qt_may_set("low", 1, QT_LOW), "the fps guard's choice: only low goes past it");
+
+    printf("t_quality_tier: %d checks, %d failed\n", checks, fails);
+    return fails != 0;
+}

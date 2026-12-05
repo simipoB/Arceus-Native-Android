@@ -358,7 +358,8 @@ public final class GameMenu {
             { "1", t(a, "On"), t(a, "On: the game's own animation (grey boxes on some phones)") } });
         // Sword / Shield: shadow maps and the terrain detail layers' draw distance (loader.c galar_shadow_patch / galar_draw_patch), from the next start
         if (galarMode) {
-            choice(a, "DM_SHADOWS", t(a, "Shadows"), new String[][] { { "", t(a, "Normal"), t(a, "Normal: as the game is made") },
+            choice(a, "DM_SHADOWS", t(a, "Shadows"), new String[][] { { "", t(a, "Auto"), t(a, "Auto: as the game is made on a fast phone, lighter on the others (from the next start)") },
+                { "normal", t(a, "Normal"), t(a, "Normal: as the game is made") },
                 { "low", t(a, "Low"), t(a, "Low: softer shadows, lighter on the GPU (from the next start)") },
                 { "lowest", t(a, "Lowest"), t(a, "Lowest: soft shadows near you only, far shadows off: the lightest (from the next start)") } });
             slider(a, t(a, "Draw distance"), "DM_DRAW_DIST", 50, 200, 100, v -> v == 100 ? t(a, "the game's own (100 %)") : v + " %");

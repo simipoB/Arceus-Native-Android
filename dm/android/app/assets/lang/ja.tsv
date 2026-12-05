@@ -462,6 +462,7 @@ Tap only	タップのみ
 the game's own (100 %)	ゲーム本来（100 %）
 Normal	標準
 Normal: as the game is made	標準：ゲーム本来の設定
+Auto: as the game is made on a fast phone, lighter on the others (from the next start)	自動：高性能な端末ではゲーム本来の設定、その他の端末では軽量（次回起動から）
 Low: softer shadows, lighter on the GPU (from the next start)	低：影が柔らかくなり、GPUの負荷が減ります（次回起動から）
 Lowest: soft shadows near you only, far shadows off: the lightest (from the next start)	最低：近くの影だけ（柔らかめ）、遠くの影なし：最も軽い（次回起動から）
 How far grass and field details are drawn (from the next start). Lower: lighter and cooler. Higher: more detail in the distance, heavier on the GPU.	草やフィールドの細部を描く距離です（次回起動から）。低い：軽く、発熱が少ない。高い：遠くまで細かく、GPUの負荷が増えます。

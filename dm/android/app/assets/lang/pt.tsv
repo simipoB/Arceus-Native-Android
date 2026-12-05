@@ -462,6 +462,7 @@ Tap only	Só tocar
 the game's own (100 %)	o do jogo (100 %)
 Normal	Normal
 Normal: as the game is made	Normal: como o jogo foi feito
+Auto: as the game is made on a fast phone, lighter on the others (from the next start)	Auto: como o jogo foi feito em um celular rápido, mais leve nos outros (a partir do próximo início)
 Low: softer shadows, lighter on the GPU (from the next start)	Baixas: sombras mais suaves, menos carga na GPU (a partir do próximo início)
 Lowest: soft shadows near you only, far shadows off: the lightest (from the next start)	Mínimas: sombras suaves só perto, sem sombras distantes: o mais leve (a partir do próximo início)
 How far grass and field details are drawn (from the next start). Lower: lighter and cooler. Higher: more detail in the distance, heavier on the GPU.	Até onde a grama e os detalhes do campo são desenhados (a partir do próximo início). Menos: mais leve e frio. Mais: mais detalhe ao longe, mais carga na GPU.
