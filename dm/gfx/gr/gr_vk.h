@@ -42,6 +42,8 @@ __attribute__((weak)) int  gr_vk_cb_uses(const gr_vk_cb *cb, int kind, int id); 
 __attribute__((weak)) int  gr_vk_cb_volatile(const gr_vk_cb *cb);      // it read the game's memory while recorded: good for this frame only
 __attribute__((weak)) void gr_vk_secondary_free(gr_vk_cb *cb);        // the native renderer frees it once the GPU has finished every submission that used it
 // Work inside a secondary
+__attribute__((weak)) int  gr_vk_narrow_check(const gr_draw_state *st, const gr_bindings *b);   // narrow barriers (DM_NR_NARROW_BARRIER): 1 = end the pass, then gr_vk_want_full
+__attribute__((weak)) void gr_vk_want_full(void);
 __attribute__((weak)) int  gr_vk_draw(gr_vk_cb *cb, const gr_draw_state *st, const gr_bindings *b, const p_draw *dw, const p_draw_idx *di);
 // Work outside passes (the open pass, if any, is ended first by gr_exec)
 __attribute__((weak)) void gr_vk_tf_draw(gr_draw_state *st, const gr_bindings *b, const p_draw *dw);   // a capture (rasterizer discard while capturing): moves st->tf_off on

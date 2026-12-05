@@ -177,14 +177,16 @@ static void cpuw_flush(void) {
     if (lost) NRED_ONCE(207, "DM_GR=2: more than 512 textures written by the CPU in a frame: some may show old content in kept secondaries");
 }
 void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); cpuw_flush(); }
-void gr_vk_frame_end(void) { if (g_nr_sub) nr_sub_commit(); }
+static void gbar_due_out(void); static int gnarrow_on(void); static uint64_t g_gnarrow, g_gbreak;
+void gr_vk_frame_end(void) { if (g_nr_sub) { gbar_due_out(); nr_sub_commit(); }
+    { static uint64_t f; if (gnarrow_on() && ++f % 1800 == 0) NLOG("[gr] barriers: %llu narrow, %llu passes ended for a vertex-side read", (unsigned long long)g_gnarrow, (unsigned long long)g_gbreak); } }
 void gr_vk_drain(void);
 void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with everything submitted: what waited for it goes now)
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
 int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
-static struct { int open, rp, pidx; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
+static struct { int open, rp, pidx, stw, narrow; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
                 float scx, scy; int scaled; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -200,8 +202,46 @@ static VkClearColorValue clear_color(uint32_t fmt, const float rgba[4]) {
     for (int i = 0; i < 4; i++) { if (k == 1) c.uint32[i] = (uint32_t)rgba[i]; else if (k == 2) c.int32[i] = (int32_t)rgba[i]; else c.float32[i] = rgba[i]; }
     return c;
 }
+// ---------- Narrow barriers between passes (nr_exec.c's, DM_NR_NARROW_BARRIER=1; off by default until measured on phones): a pass that only draws leaves a
+// barrier due instead of a full one; the next pass begins with one from the drawing stages to its fragment side only, so its vertex work can overlap the
+// previous pass's fragment work. A full one instead where a vertex-side stage samples an image drawn since the last full barrier (gr_vk_narrow_check), where a
+// pass's shaders write storage, and before everything outside passes (each of those begins with nr_barrier_all already) and at the submission's end ----------
+static int g_gbar;   // 0 none due, 1 a full one, 2 a narrow one will do
+static uint32_t g_gfull = 1;   // full barriers recorded here (nr_img.att_gen)
+static int gnarrow_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_NARROW_BARRIER"); v = e && atoi(e) > 0; if (v) NLOG("[gr] barriers: narrow between passes that only draw (DM_NR_NARROW_BARRIER)"); } return v; }
+static void gbar_full(VkCommandBuffer cb) { g_gbar = 0; g_gfull++; nr_barrier_all(cb); }
+static void gbar_narrow(VkCommandBuffer cb) {
+    g_gbar = 0; g_gnarrow++;
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT };
+    VkPipelineStageFlags src = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (N.geom) src |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT; if (N.tess) src |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+    VkPipelineStageFlags dst = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    nrv.vkCmdPipelineBarrier(cb, src, dst, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *r, const nr_how *h);
+static int gprog_stw(nr_prog *pr) {   // a graphics stage writes storage (cached in pr->stw as nr_exec.c's prog_stw: 0 unknown, 1 no, 2 yes)
+    if (!pr->stw) { pr->stw = 1; for (int st = 0; st < 5; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue;
+        for (int i = 0; i < sh->nres; i++) if ((sh->res[i].kind == SPV_RES_SSBO && sh->how[i].rw) || sh->res[i].kind == SPV_RES_IMG || sh->res[i].kind == SPV_RES_IBUF) pr->stw = 2; } }
+    return pr->stw == 2;
+}
+// before a draw (gr_exec.c draw_in): 1 when its vertex side samples an image drawn since the last full barrier: the open pass must end, and a full barrier comes next
+int gr_vk_narrow_check(const gr_draw_state *S, const gr_bindings *B) {
+    if (!gnarrow_on() || !(g_gbar == 2 || (P.open && P.narrow))) return 0;
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); if (!pr) return 0;
+    static const int VST[4] = { 0, 2, 3, 4 }; static gr_vk_cb scratch;
+    for (int q = 0; q < 4; q++) { nr_shader *sh = pr->sh[VST[q]]; if (!sh) continue;
+        for (int i = 0; i < sh->nres; i++) { const spv_res *r = &sh->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
+            int tid = res_tid_gr(&scratch, B, VST[q], r, &sh->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
+            if (x && x->att_gen == g_gfull) { g_gbreak++; return 1; } } }
+    return 0;
+}
+static void gbar_due_out(void) { if (g_gbar && PRI()) gbar_full(PRI()); }   // (the submission's end: what is due, as a full one)
+void gr_vk_want_full(void) { if (gnarrow_on()) g_gbar = 1; }   // (after gr_vk_narrow_check said so and the pass ended)
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
+    P.stw = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
     memset(P.cfmt, 0, sizeof P.cfmt); P.dfmt = 0; P.ncolor = 0; P.hd = P.hs = 0; P.w = P.h = 0xffffffffu; P.layers = 0xffffffffu; P.samples = 1; memset(P.ax, 0, sizeof P.ax);
     P.pidx = nr_st_pass_next(); memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
     VkRenderingAttachmentInfo ca[8], da, sa; memset(ca, 0, sizeof ca);
@@ -244,7 +284,9 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     P.open = 1;
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI()); nr_barrier_all(PRI()); P.open = 0;
+void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI());
+    if (gnarrow_on() && !P.stw) { g_gbar = 2; for (int k = 0; k < 9; k++) if (P.ax[k]) P.ax[k]->att_gen = g_gfull; } else gbar_full(PRI());
+    P.open = 0;
     for (int k = 0; k < 9; k++) if (P.ax[k]) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out)   // (nr_report_flush: the timestamps of the counter reports recorded in it)
 void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
 // ---------- Inline mode (the default without kept secondaries, DM_GR_CACHE / DM_GR_NVN_CACHE): passes take their draws inline, recorded straight into the
@@ -565,6 +607,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) GRET0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
     nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); GRET0; }
+    if (gnarrow_on() && gprog_stw(pr)) P.stw = 1;   // (its shaders write storage: a full barrier after this pass)
     int prim = dw ? dw->prim : di->prim;
     nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;
     memcpy(k.cfmt, P.cfmt, sizeof k.cfmt); k.dfmt = P.dfmt; k.samples = (uint8_t)P.samples;

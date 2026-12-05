@@ -310,6 +310,7 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
     if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
     if (gr_vk_sgsr && gr_vk_sgsr(&P.rt, &S, &B, 1)) { pass_end(); gr_vk_sgsr(&P.rt, &S, &B, 0); }   // (DM_NR_SGSR: the scaled images this draw samples upscaled first, outside the pass)
     if (P.open && gr_vk_hazard && gr_vk_hazard(&S, &B)) pass_end();
+    if (gr_vk_narrow_check && gr_vk_narrow_check(&S, &B)) { pass_end(); gr_vk_want_full(); }   // (narrow barriers: its vertex side reads what a pass just drew)
     int nb = gr_vk_bounce_prepare ? gr_vk_bounce_prepare(&S, &B, 1) : 0; if (nb) { pass_end(); gr_vk_bounce_prepare(&S, &B, 0); }   // (misaligned writable storage: copied to aligned slots outside the pass first, nr_exec.c)   // (the draw samples a target of the open pass: it ends first and the next one loads what it stored, as nr_exec.c)
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
