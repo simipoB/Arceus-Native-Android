@@ -248,12 +248,6 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     if (rsel_native()) { if (nr_pool_add) nr_pool_add(mem, size); return; }
     vk_mtl_pool_add(mem, size);
 }
-void vk_mtl_pool_add_ex(const void *mem, uint64_t size, int flags);
-void nr_pool_add_ex(const void *mem, uint64_t size, int flags) __attribute__((weak));
-void mtl_pool_add_ex(const void *mem, uint64_t size, int flags) {
-    if (rsel_native()) { if (nr_pool_add_ex) nr_pool_add_ex(mem, size, flags); return; }
-    vk_mtl_pool_add_ex(mem, size, flags);
-}
 void vk_mtl_pool_del(const void *mem);
 void nr_pool_del(const void *mem) __attribute__((weak));
 void mtl_pool_del(const void *mem) {

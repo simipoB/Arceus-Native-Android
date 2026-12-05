@@ -1405,38 +1405,19 @@ bind:
     e.backed = 1; *out = e;
 }
 static _Atomic uint64_t g_pool_late_n, g_pool_late_bytes, g_pool_late_ns;   // pools backed late, their bytes, the time it took (the census line)
-static _Atomic uint64_t g_pool_early_n, g_pool_early_bytes, g_pool_early_ns;   // pools backed when made because their flags say buffer pool (pool_early below)
-// Pools whose NVN flags say the GPU reads them as buffers are backed when they are made, as every pool was before the late backing (0682c76): backing one late, at the GPU's
-//   first read, stalled the replay thread 20-390 ms a pool, on Xclipse 530 89-116 times a run all through play (the 2026-11-25 logs, #383 #384 #398 #400). In every
-//   census so far the flags tell them apart: CPU-writable GPU pools (0x22 CPU uncached + GPU cached, 0x12 GPU uncached, 0x24 CPU cached) are the buffer pools (224 of
-//   236 MB of 0x22 read as buffers) and the late backings were all of them, while CPU-no-access pools (0x21 textures, 0xa1 compressible render targets) and shader code
-//   (0x61) never were: those stay the game's own memory, so the memory saving of the late backing stays. A pool the flags miss is still backed at its first read.
-//   Not for virtual / physical pools (0x100 / 0x200) or unknown flags (-1). DM_VK_POOL_EARLY=0: back only at the first read (v0.99 - v1.01)
-static int pool_early(int flags) {
-    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_POOL_EARLY"); on = !(e && !atoi(e)); }
-    if (!on || flags < 0) return 0;
-    return !(flags & 0x1) && !(flags & 0x8) && (flags & 0x30) && !(flags & (0x40 | 0x80 | 0x100 | 0x200));   // CPU access, GPU access; not shader code, compressible, physical or virtual
-}
-void mtl_pool_add_ex(const void *mem, uint64_t size, int flags) {
+void mtl_pool_add(const void *mem, uint64_t size) {
     mtl_init();
     uintptr_t pg = (uintptr_t)(g_host_import ? g_host_align : (VkDeviceSize)getpagesize()), lo = (uintptr_t)mem, hi = lo + size;
     uintptr_t a = lo & ~(pg - 1), b = (hi + pg - 1) & ~(pg - 1); VkDeviceSize n = b - a;
     pool_ent e = { lo, hi, a, VK_NULL_HANDLE, VK_NULL_HANDLE, n, mem, NULL, NULL, 0, 0 };
-    e.flags = flags;
+    e.flags = -1;
     if (!pool_lazy()) pool_back(&e);
-    else if (pool_early(flags)) {   // (the pool is not yet in the table nor tracked: backed as before the late backing, late = 0, on the thread making it)
-        uint64_t t0 = mono_ns(); pool_back(&e); uint64_t dt = mono_ns() - t0;
-        uint64_t k = atomic_fetch_add(&g_pool_early_n, 1); atomic_fetch_add(&g_pool_early_bytes, n); atomic_fetch_add(&g_pool_early_ns, dt);
-        if (!k) VLOG("memory pools: pools the GPU reads as buffers (by their flags: CPU-writable GPU pools) get GPU memory when made, not at the first read (DM_VK_POOL_EARLY=0: at the first read)");
-        if (k < 3 || dt > 20000000) VLOG("memory pools: pool %p+%#llx (flags %#x) backed when made (%.2f ms)", mem, (unsigned long long)size, flags, dt / 1e6);
-    }
     pthread_mutex_lock(&g_mu);
     if (g_npool == g_cpool) { g_cpool = g_cpool ? g_cpool * 2 : 64; g_pools = realloc(g_pools, g_cpool * sizeof *g_pools); }
     g_pools[g_npool++] = e; ps_add(g_npool - 1); g_plast = -1;
     g_gfx_bind_gen++;   // (a new pool can reuse a deleted one's buffer handle: draw_'s state shadow binds the streams again)
     pthread_mutex_unlock(&g_mu);
 }
-void mtl_pool_add(const void *mem, uint64_t size) { mtl_pool_add_ex(mem, size, -1); }
 // The game's NVN flags of a pool just made (hle_nvn.c, after mtl_pool_add): for the census line only
 void mtl_pool_flags(const void *mem, int flags) {
     pthread_mutex_lock(&g_mu);
@@ -1584,7 +1565,7 @@ typedef struct { VkBuffer buf; vmalloc_t a; uint8_t *map; VkDeviceSize used, siz
 // (ra / box: the part of the target the pass's contents can write, seg_area: ra 0 unknown (the whole target), 1 known and nothing yet, 2 known: box)
 // (dsk / dsw / dst: a game pass that pass_end closed knows whether it wrote its depth / stencil attachment (P.dwrote / swrote, a clear by load op included) and whether
 //   a draw in it tested either (P.dtest); dsk 0: not known (our own passes, a pass closed elsewhere), taken as written and tested: seg_record_prim's NONE ops)
-typedef struct { int pass, fgp; VkCommandBuffer cb; VkRenderingInfo ri; VkRenderingAttachmentInfo ca[8], da, sa; uint32_t cf[8], dsfmt, samples, work; int ra; VkRect2D box; uint8_t dsk, dsw, dst, own; uint32_t pgd; } seg_t;   // (own / pgd: DM_VK_PASSGPU on held frames: ours, draws in it)
+typedef struct { int pass, fgp; VkCommandBuffer cb; VkRenderingInfo ri; VkRenderingAttachmentInfo ca[8], da, sa; uint32_t cf[8], dsfmt, samples, work; int ra; VkRect2D box; uint8_t dsk, dsw, dst; } seg_t;
 typedef struct {
     VkCommandPool pool; VkCommandBuffer cb, ucb; int ucb_open; uint64_t fence;
     VkCommandBuffer prim; VkCommandBuffer *sec; int nsec, csec; int dec; seg_t *seg; int nseg, cseg; seg_t cur;   // (the held frame's pieces: above; prim the submission's own primary)
@@ -1718,102 +1699,6 @@ static void gpu_ts_done(sub_t *s) {
     if (vkGetQueryPoolResults(g_dev, g_tsq, (uint32_t)i * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0]) atomic_fetch_add(&g_gpu[s->frame % GRING].ns, (uint64_t)((t[1] - t[0]) * g_tsper));
     atomic_fetch_sub(&g_gpu[s->frame % GRING].pending, 1);
 }
-// DM_VK_PASSGPU=1 (a measurement, off by default): GPU time per render pass. A timestamp at the top of the pipe before each pass begins and at the bottom after it ends,
-//   in the submission's primary (not in a held frame's pieces: DM_VK_FRAME_HOLD=0 to see them all). On a tiler passes overlap, so each pass is charged its increment
-//   t1 - max (t0, the latest end so far): the increments add up to the time the GPU was busy with passes. Passes are told apart by their targets (size, first colour
-//   format, colour count, depth format) and the how-many-th pass with those targets it is in its frame. Every 300 frames the passes taking most time are logged
-//   ("[passgpu]"), then the counts start again. The timestamps between passes keep the GPU from running a pass into the next: the total is a little above normal
-enum { PG_PER = 512, PG_STATS = 1024, PG_SIGS = 96 };
-typedef struct { uint16_t w, h; uint32_t cf0, dsf; uint8_t nc, ord, own; } pg_sig;
-typedef struct { pg_sig sig; uint32_t draws; uint64_t frame; uint16_t mg, area; } pg_meta;   // (mg: passes merged into it; area: render area, per mille of the target)
-typedef struct { pg_sig sig; double ms; uint64_t n, draws, mg, area; } pg_stat;
-static int g_pg, g_pg_every = 300; static VkQueryPool g_pgq; static double g_pgper;
-static pg_meta g_pgm[NSUB][PG_PER / 2]; static int g_pgn[NSUB], g_pg_open = -1; static uint64_t g_pg_draws0;
-static pg_sig g_pg_fsig[PG_SIGS]; static uint8_t g_pg_fcnt[PG_SIGS]; static int g_pg_nfs; static uint64_t g_pg_fframe = ~0ull;   // (record side: this frame's targets seen)
-static pg_stat g_pgs[PG_STATS]; static int g_pg_ns; static uint64_t g_pg_last, g_pg_from = ~0ull, g_pg_frames, g_pg_lastf = ~0ull; static double g_pg_tot;   // (completion side)
-static uint64_t g_stat_draws;
-static int pg_sig_eq(const pg_sig *a, const pg_sig *b) { return a->w == b->w && a->h == b->h && a->cf0 == b->cf0 && a->dsf == b->dsf && a->nc == b->nc && a->ord == b->ord && a->own == b->own; }
-static void pg_init(uint32_t valid_bits) {
-    const char *e = getenv("DM_VK_PASSGPU"); if (!e || atoi(e) <= 0) return;
-    if (!valid_bits || !(g_props.limits.timestampPeriod > 0)) { VLOG("[passgpu] the queue has no timestamps: no per-pass GPU time"); return; }
-    VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = PG_PER * NSUB };
-    if (vkCreateQueryPool(g_dev, &qi, NULL, &g_pgq)) { g_pgq = VK_NULL_HANDLE; return; }
-    g_pgper = g_props.limits.timestampPeriod; g_pg = 1; { const char *v = getenv("DM_VK_PASSGPU_EVERY"); if (v && atoi(v) > 0) g_pg_every = atoi(v); }   // (DM_VK_PASSGPU_EVERY=<n>: logged every n frames, 1 for a golden frame)
-    VLOG("[passgpu] GPU time per render pass, logged every %d frames (DM_VK_PASSGPU; held frames: each pass or merged run as the flush begins it)", g_pg_every);
-}
-static void pg_sub_begin(sub_t *s) {   // (the primary, before any pass)
-    int i = (int)(s - g_subs); g_pgn[i] = 0;
-    if (g_pg && !s->dec) vkCmdResetQueryPool(s->cb, g_pgq, (uint32_t)i * PG_PER, PG_PER);
-}
-static void pg_pass_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *cf, uint32_t dsfmt, int own) {
-    g_pg_open = -1; sub_t *s = g_sub;
-    if (!g_pg || !s || s->dec || cb != s->cb) return;
-    int i = (int)(s - g_subs), k = g_pgn[i]; if (k >= PG_PER / 2) return;
-    if (g_frame_no != g_pg_fframe) { g_pg_fframe = g_frame_no; g_pg_nfs = 0; }
-    pg_sig sg = { (uint16_t)(ri->renderArea.offset.x + ri->renderArea.extent.width), (uint16_t)(ri->renderArea.offset.y + ri->renderArea.extent.height),
-                  ri->colorAttachmentCount ? cf[0] : 0, ri->pDepthAttachment && ri->pDepthAttachment->imageView ? dsfmt : 0, (uint8_t)ri->colorAttachmentCount, 0, (uint8_t)own };
-    int j = 0; for (; j < g_pg_nfs; j++) { pg_sig t = g_pg_fsig[j]; t.ord = 0; if (pg_sig_eq(&t, &sg)) break; }
-    if (j == g_pg_nfs && j < PG_SIGS) { g_pg_fsig[j] = sg; g_pg_fcnt[j] = 0; g_pg_nfs++; }
-    if (j < PG_SIGS) sg.ord = g_pg_fcnt[j] < 255 ? g_pg_fcnt[j]++ : 255;
-    g_pgm[i][k] = (pg_meta){ sg, 0, g_frame_no, 0, 1000 }; g_pg_draws0 = g_stat_draws; g_pg_open = k;
-    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k));
-}
-static void pg_pass_end(VkCommandBuffer cb) {
-    sub_t *s = g_sub; if (g_pg_open < 0 || !s || cb != s->cb) return;
-    int i = (int)(s - g_subs), k = g_pg_open; g_pg_open = -1;
-    g_pgm[i][k].draws = (uint32_t)(g_stat_draws - g_pg_draws0); g_pgn[i] = k + 1;
-    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k + 1));
-}
-// Held frames (DM_VK_FRAME_HOLD=2): the flush (seg_record_prim) begins each pass, or a run of passes merged into one, in the primary with the render area and stores
-//   decided then; the timestamps go around that. The pass's key is its whole target (as on the unheld path, so the tables compare); mg and area say what the flush did
-static void pg_held_start(sub_t *s) { if (!g_pg) return; int i = (int)(s - g_subs); g_pgn[i] = 0; g_pg_open = -1; vkCmdResetQueryPool(s->prim, g_pgq, (uint32_t)i * PG_PER, PG_PER); }
-static void pg_held_begin(sub_t *s, const seg_t *g, int last, const VkRect2D *ra) {
-    g_pg_open = -1; if (!g_pg) return;
-    int i = (int)(s - g_subs), k = g_pgn[i]; if (k >= PG_PER / 2) return;
-    if (s->frame != g_pg_fframe) { g_pg_fframe = s->frame; g_pg_nfs = 0; }
-    const VkRenderingInfo *ri = &g->ri;
-    pg_sig sg = { (uint16_t)(ri->renderArea.offset.x + ri->renderArea.extent.width), (uint16_t)(ri->renderArea.offset.y + ri->renderArea.extent.height),
-                  ri->colorAttachmentCount ? g->cf[0] : 0, ri->pDepthAttachment && ri->pDepthAttachment->imageView ? g->dsfmt : 0, (uint8_t)ri->colorAttachmentCount, 0, g->own };
-    int j = 0; for (; j < g_pg_nfs; j++) { pg_sig t = g_pg_fsig[j]; t.ord = 0; if (pg_sig_eq(&t, &sg)) break; }
-    if (j == g_pg_nfs && j < PG_SIGS) { g_pg_fsig[j] = sg; g_pg_fcnt[j] = 0; g_pg_nfs++; }
-    if (j < PG_SIGS) sg.ord = g_pg_fcnt[j] < 255 ? g_pg_fcnt[j]++ : 255;
-    uint32_t d = 0; for (int q = (int)(g - s->seg); q <= last; q += 2) d += s->seg[q].pgd;
-    double full = (double)ri->renderArea.extent.width * ri->renderArea.extent.height, a = (double)ra->extent.width * ra->extent.height;
-    g_pgm[i][k] = (pg_meta){ sg, d, s->frame, (uint16_t)((last - (int)(g - s->seg)) / 2), (uint16_t)(full > 0 ? 1000 * a / full + 0.5 : 1000) }; g_pg_open = k;
-    vkCmdWriteTimestamp(s->prim, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k));
-}
-static void pg_held_end(sub_t *s) {
-    if (!g_pg || g_pg_open < 0) return; int i = (int)(s - g_subs), k = g_pg_open; g_pg_open = -1; g_pgn[i] = k + 1;
-    vkCmdWriteTimestamp(s->prim, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pgq, (uint32_t)(i * PG_PER + 2 * k + 1));
-}
-static int pg_cmp(const void *a, const void *b) { double x = ((const pg_stat *)a)->ms, y = ((const pg_stat *)b)->ms; return x < y ? 1 : x > y ? -1 : 0; }
-static void pg_done(sub_t *s) {   // (the completion thread, submissions in order)
-    if (!g_pg) return;
-    int i = (int)(s - g_subs), n = g_pgn[i]; if (!n) return;
-    static uint64_t t[PG_PER];
-    if (vkGetQueryPoolResults(g_dev, g_pgq, (uint32_t)i * PG_PER, (uint32_t)(2 * n), sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
-    for (int k = 0; k < n; k++) {
-        const pg_meta *m = &g_pgm[i][k]; uint64_t t0 = t[2 * k], t1 = t[2 * k + 1];
-        if (g_pg_from == ~0ull) g_pg_from = m->frame;
-        if (m->frame != g_pg_lastf) { g_pg_lastf = m->frame; g_pg_frames++; }
-        if (t1 < t0) continue;
-        uint64_t st = t0 > g_pg_last ? t0 : g_pg_last; double ms = t1 > st ? (double)(t1 - st) * g_pgper / 1e6 : 0; if (t1 > g_pg_last) g_pg_last = t1;
-        int j = 0; for (; j < g_pg_ns; j++) if (pg_sig_eq(&g_pgs[j].sig, &m->sig)) break;
-        if (j == g_pg_ns) { if (j >= PG_STATS) continue; g_pgs[j] = (pg_stat){ m->sig, 0, 0, 0, 0, 0 }; g_pg_ns++; }
-        g_pgs[j].ms += ms; g_pgs[j].n++; g_pgs[j].draws += m->draws; g_pgs[j].mg += m->mg; g_pgs[j].area += m->area; g_pg_tot += ms;
-    }
-    if (g_pg_frames >= (uint64_t)g_pg_every) {
-        double f = (double)g_pg_frames; qsort(g_pgs, (size_t)g_pg_ns, sizeof *g_pgs, pg_cmp);
-        VLOG("[passgpu] frames %llu-%llu: passes %.2f ms a frame in %d kinds of pass; the ones taking most (ms a frame, share, passes and draws a frame; target WxH, colour formats x count, depth format, k-th such pass in the frame):",
-             (unsigned long long)g_pg_from, (unsigned long long)g_pg_lastf, g_pg_tot / f, g_pg_ns);
-        static int rows; if (!rows) { const char *v = getenv("DM_VK_PASSGPU_ROWS"); rows = v && atoi(v) > 0 ? atoi(v) : 24; }   // (DM_VK_PASSGPU_ROWS: rows logged, 24)
-        for (int j = 0; j < g_pg_ns && j < rows; j++) { const pg_stat *p = &g_pgs[j];
-            VLOG("[passgpu] %5.2f ms %4.1f %%  %4.1f x %6.1f draws  %ux%u c%u x%u d%u #%u  area %3.0f %%%s%s", p->ms / f, g_pg_tot > 0 ? 100 * p->ms / g_pg_tot : 0, p->n / f, p->n ? (double)p->draws / f : 0,
-                 p->sig.w, p->sig.h, p->sig.cf0, p->sig.nc, p->sig.dsf, p->sig.ord, p->n ? p->area / (10.0 * p->n) : 100, p->mg ? "  +merged" : "", p->sig.own ? " (ours: present / scaling / overlay)" : "");
-            if (p->mg) VLOG("[passgpu]        (%.1f passes merged in a frame)", p->mg / f); }
-        g_pg_ns = 0; g_pg_tot = 0; g_pg_frames = 0; g_pg_from = ~0ull;
-    }
-}
 // A GPU wait (a timeline semaphore, else a fence) that does not give up on an error a wait may not return: Arm's driver waits with ppoll() and does not restart it when a
 // signal interrupts it, and the wait ends with VK_ERROR_INITIALIZATION_FAILED (-3) (MaliBridge MK-01: every 7-10 s on a Mali-G925 under Android's runtime). Such a wait is
 // waited again (naps from 0.5 ms to 20 ms) until its own deadline, or 30 s for one without; success, a timeout at the deadline, a lost device or no memory come back as they
@@ -1846,7 +1731,7 @@ static void *completion_main(void *unused) { DM_THREAD_NAME("dm-complete");
             if (late != want) { late = want; late_t = now; } else if (told != want && now - late_t > 10000000000ull) { told = want; nvn_vk_crumbs_dump("GPU hang: a submission more than 10 s late"); }
             continue; }
         if (r) { nvn_vk_crumbs_dump("device lost"); VDIE("%s failed: %d (device lost?)", g_tlsem ? "vkWaitSemaphores" : "vkWaitForFences", r); }
-        cr_completed(s); post_apply(s); gpu_ts_done(s); pg_done(s);
+        cr_completed(s); post_apply(s); gpu_ts_done(s);
         pthread_mutex_lock(&g_cmu);
         memmove(g_inflight, g_inflight + 1, (size_t)--g_nin * sizeof *g_inflight);
         atomic_store(&g_done, want);
@@ -1884,8 +1769,7 @@ static void completion_start(void) {
 #endif
         if (g_qf < nq && qp[g_qf].timestampValidBits && g_props.limits.timestampPeriod > 0 && want_ts) {
             VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * NSUB };
-            if (vkCreateQueryPool(g_dev, &qi, NULL, &g_tsq)) g_tsq = VK_NULL_HANDLE; g_tsper = g_props.limits.timestampPeriod; }
-        pg_init(g_qf < nq ? qp[g_qf].timestampValidBits : 0); }
+            if (vkCreateQueryPool(g_dev, &qi, NULL, &g_tsq)) g_tsq = VK_NULL_HANDLE; g_tsper = g_props.limits.timestampPeriod; } }
     report_ts_init();
     pthread_t t; pthread_create(&t, NULL, completion_main, NULL); pthread_detach(t);
 }
@@ -1974,7 +1858,6 @@ void mtl_sub_begin(void) {
         atomic_fetch_add(&g_gpu[k].pending, 1);
         vkCmdResetQueryPool(s->cb, g_tsq, (uint32_t)i * 2, 2); vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, (uint32_t)i * 2); }
     cr_sub_begin(s);
-    pg_sub_begin(s);   // (DM_VK_PASSGPU)
     g_sub = s;
     g_bar_clean = g_after_pass = 0;
     static int inited; if (!inited) { inited = 1; state_reset(); }
@@ -2195,7 +2078,7 @@ static VkRect2D seg_area(const sub_t *s, int i, int last) {
 static void seg_pass_begin(const VkRenderingInfo *ri, const uint32_t *cf, uint32_t dsfmt, uint32_t samples, int game) {   // the gap ends; the pass's contents go to a secondary
     sub_t *s = g_sub; VKCHECK(vkEndCommandBuffer(s->cb)); seg_push(s, (seg_t){ .pass = 0, .fgp = -1, .cb = s->cb, .work = g_gap_work }); g_gap_cb = VK_NULL_HANDLE;
     seg_t *g = &s->cur; memset(g, 0, sizeof *g); g->pass = 1; g->fgp = g_seg_fgp; g->ri = *ri; g->dsfmt = dsfmt; g->samples = samples ? samples : 1;
-    g->ra = game && seg_area_ok(ri) && ra_on() ? 1 : 0; g->own = !game; g->pgd = (uint32_t)g_stat_draws;   // (a game's pass: its area measured as its contents are recorded, seg_area_note)
+    g->ra = game && seg_area_ok(ri) && ra_on() ? 1 : 0;   // (a game's pass: its area measured as its contents are recorded, seg_area_note)
     for (uint32_t i = 0; i < ri->colorAttachmentCount && i < 8; i++) { g->ca[i] = ri->pColorAttachments[i]; g->cf[i] = cf && ri->pColorAttachments[i].imageView ? cf[i] : 0; }
     if (ri->pDepthAttachment) g->da = *ri->pDepthAttachment;
     if (ri->pStencilAttachment) g->sa = *ri->pStencilAttachment;
@@ -2216,7 +2099,6 @@ static void rend_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint
     int game = g_ra_next; g_ra_next = 0;
     if (g_sub && g_sub->dec && cb == g_sub->cb && !g_seg_in && !swapchain) { seg_pass_begin(ri, cf, dsfmt, samples, game); g_seg_fgp = -1; return; }
     g_seg_fgp = -1;
-    pg_pass_begin(cb, ri, cf, dsfmt, swapchain || !game);   // (DM_VK_PASSGPU)
     rend_begin_ex(cb, ri, cf, dsfmt, samples, swapchain, 0, NULL);
 }
 // (area: the render area when it is smaller than ri's, seg_area; the framebuffer stays the size of ri's, so the cached ones serve both)
@@ -2262,9 +2144,8 @@ static void rend_begin_ex(VkCommandBuffer cb, const VkRenderingInfo *ri, const u
 static void rend_end(VkCommandBuffer cb) {
     // (a held frame: the pass's secondary ends and a new gap begins; the breadcrumbs' pass closes there, its GPU mark with DM_VK_BREADCRUMBS in the gap, after the pass:
     //   a fill is not allowed inside a pass. That mark is work in the gap, so with breadcrumbs on the passes around it are not run as one, seg_record_prim)
-    if (g_sub && g_sub->dec && g_seg_in && cb == g_sub->cb) { VKCHECK(vkEndCommandBuffer(cb)); g_sub->cur.pgd = (uint32_t)g_stat_draws - g_sub->cur.pgd; seg_push(g_sub, g_sub->cur); g_seg_in = 0; seg_gap_begin(g_sub); cr_pass_end(g_sub->cb); return; }
+    if (g_sub && g_sub->dec && g_seg_in && cb == g_sub->cb) { VKCHECK(vkEndCommandBuffer(cb)); seg_push(g_sub, g_sub->cur); g_seg_in = 0; seg_gap_begin(g_sub); cr_pass_end(g_sub->cb); return; }
     if (g_dynren) vkCmdEndRendering(cb); else vkCmdEndRenderPass(cb);
-    pg_pass_end(cb);   // (DM_VK_PASSGPU)
     cr_pass_end(cb);   // (breadcrumbs: with DM_VK_BREADCRUMBS the GPU marks the pass done)
 }
 // the render pass a secondary's contents are recorded against: the one rend_begin_ex would begin for ri (compatibility leaves the load / store ops out)
@@ -3676,11 +3557,8 @@ static void shmod_count(VkShaderModule m, int64_t bytes, int sign) { if (m) { at
 // Integer vertex formats under float inputs (DM_VK_VFMT_INTBITS, default on; 0 turns it off): see spv_vin_raw. The game feeds 8 / 16-bit UINT attributes (packed
 //   normals, colours, indices: Sword / Shield's field at locations 7, 8, 11) into inputs the translated shader declares float and converts itself. Adreno hands the
 //   bits over unchanged; Arm r44 converts the integer first, and the lit field went white (POCO X6 Pro, G615: 79 % of the lit target at 1024+ -> 0 %)
-// Arm (Mali) only since v1.01: on Qualcomm's old 1.1.128 driver (Xiaomi 12, Adreno 730, v1.0) the rewritten vertex modules left the field's ground undrawn (sky
-//   through the terrain); that driver has no depth clip control, so it draws with the GL-depth copy, as Mali does. Adreno's driver hands the integer's bits over
-//   unchanged anyway (the reason it never showed the white field). DM_VK_VFMT_INTBITS=1 / 0 still forces it on / off on any GPU
-static int intbits_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_VFMT_INTBITS"); v = e && *e ? *e != '0' : g_gpuid.vendor == 0x13B5;
-    VLOG("vertex attributes: 8 / 16-bit integer formats under float inputs %s", v ? "read as integers and bitcast in the vertex shader" : "left as they are (Arm's GPUs only; DM_VK_VFMT_INTBITS=1 on any)"); } return v; }
+static int intbits_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_VFMT_INTBITS"); v = !(e && *e == '0');
+    VLOG("vertex attributes: 8 / 16-bit integer formats under float inputs %s", v ? "read as integers and bitcast in the vertex shader" : "left as they are (DM_VK_VFMT_INTBITS=0)"); } return v; }
 static int intbits_kind(VkFormat f) {   // 1 an 8 / 16-bit UINT format, 2 SINT, 0 other
     switch (f) { case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT:
                  case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT: return 1;
@@ -8753,10 +8631,8 @@ static void pool_census(void) {
     for (int k = 0; k < ng && o < (int)sizeof fl - 120; k++)
         o += snprintf(fl + o, sizeof fl - (size_t)o, "%s%#x: %d, %.0f MB (buffers %.0f, textures only %.0f, neither %.0f)", k ? "; " : "", g[k].flags, g[k].n, g[k].b / M, g[k].buf / M, g[k].tex / M, g[k].none / M);
     if (other) snprintf(fl + o, sizeof fl - (size_t)o, "; %d more with other flags", other);
-    VLOG("[mem] pool census: %d pools, %.0f MB: read as buffers %d (%.0f MB), texture data only %d (%.0f MB), neither %d (%.0f MB); on GPU memory %d (%.0f MB; %llu backed when made, %.0f MB, %.0f ms; %llu backed late, %.0f MB, %.0f ms in all; %s); by flags %s",
-         n, all / M, nbuf, bbuf / M, ntex, btex / M, nnone, bnone / M, nback, bback / M,
-         (unsigned long long)atomic_load(&g_pool_early_n), atomic_load(&g_pool_early_bytes) / M, atomic_load(&g_pool_early_ns) / 1e6,
-         (unsigned long long)atomic_load(&g_pool_late_n), atomic_load(&g_pool_late_bytes) / M,
+    VLOG("[mem] pool census: %d pools, %.0f MB: read as buffers %d (%.0f MB), texture data only %d (%.0f MB), neither %d (%.0f MB); on GPU memory %d (%.0f MB; %llu backed late, %.0f MB, %.0f ms in all; %s); by flags %s",
+         n, all / M, nbuf, bbuf / M, ntex, btex / M, nnone, bnone / M, nback, bback / M, (unsigned long long)atomic_load(&g_pool_late_n), atomic_load(&g_pool_late_bytes) / M,
          atomic_load(&g_pool_late_ns) / 1e6, pool_lazy() ? "only pools read as buffers" : "every pool", fl);
 }
 // Once a minute: where the renderer's memory is, so growth can be told apart (caches that level off: shaders, pipelines; anything else that keeps rising is a leak)
@@ -8859,7 +8735,6 @@ static void ds_none(sub_t *s, int i, int last) {
 static void seg_record_prim(sub_t *s) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VKCHECK(vkBeginCommandBuffer(s->prim, &bi));
-    pg_held_start(s);   // (DM_VK_PASSGPU)
     pthread_mutex_lock(&g_fgrmu); fgr_rstart_build();
     for (int i = 0; i < s->nseg; i++) { seg_t *g = &s->seg[i];
         if (!g->pass) { vkCmdExecuteCommands(s->prim, 1, &g->cb); continue; }
@@ -8876,11 +8751,9 @@ static void seg_record_prim(sub_t *s) {
         VkRect2D ra = seg_area(s, i, last); const VkRect2D *fa = &g->ri.renderArea;   // (the part of the targets these passes' draws reach)
         int small = ra.offset.x != fa->offset.x || ra.offset.y != fa->offset.y || ra.extent.width != fa->extent.width || ra.extent.height != fa->extent.height;
         g_ra_px_full += (uint64_t)fa->extent.width * fa->extent.height; g_ra_px += (uint64_t)ra.extent.width * ra.extent.height; g_ra_n += small;
-        pg_held_begin(s, g, last, &ra);   // (DM_VK_PASSGPU)
         rend_begin_ex(s->prim, &g->ri, g->cf, g->dsfmt, g->samples, 0, 1, small ? &ra : NULL);
         for (int j = i; j <= last; j += 2) vkCmdExecuteCommands(s->prim, 1, &s->seg[j].cb);
         if (g_dynren) vkCmdEndRendering(s->prim); else vkCmdEndRenderPass(s->prim);
-        pg_held_end(s);
         i = last;
     }
     pthread_mutex_unlock(&g_fgrmu);

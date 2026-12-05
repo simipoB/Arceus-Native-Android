@@ -38,7 +38,6 @@
 #define mtl_pkg_miss vk_mtl_pkg_miss
 #define mtl_pkg_stats vk_mtl_pkg_stats
 #define mtl_pool_add vk_mtl_pool_add
-#define mtl_pool_add_ex vk_mtl_pool_add_ex
 #define mtl_pool_del vk_mtl_pool_del
 #define mtl_pool_flags vk_mtl_pool_flags
 #define mtl_present vk_mtl_present

@@ -102,7 +102,7 @@ static int shaders_out(const char *dir) {   // every shader into <dir>/b-<chain>
         fprintf(map, "golden\t%d\t%s\t%s\trecording\n", n++, stage_name(h.stage), hex); free(d);
     }
     fclose(map);
-    snprintf(p, sizeof p, "%s/shader_map.tsv", dir); setenv("DM_NVN_SHMAP", p, 1); setenv("DM_SPV_DIR", dir, 1); unsetenv("DM_SPV_PAK"); unsetenv("DM_LIVE_SPV");
+    snprintf(p, sizeof p, "%s/shader_map.tsv", dir); setenv("DM_NVN_SHMAP", p, 1); setenv("DM_SPV_DIR", dir, 1); unsetenv("DM_SPV_PAK"); unsetenv("DM_LIVE_SPV"); { const char *pk = getenv("DM_GOLDEN_PAK"); if (pk && *pk) setenv("DM_SPV_PAK", pk, 1); }   /* (debug: the phone's own shader pack) */
     return n;
 }
 
