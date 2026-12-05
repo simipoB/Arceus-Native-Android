@@ -187,10 +187,10 @@ static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img *
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, t); nr_img_gpu_write(x);
     uint32_t lvl = has_v && v->set_levels ? v->base_level : 0, lay = has_v && v->set_layers ? v->min_layer : 0, nl = has_v && v->set_layers && v->nlayers ? v->nlayers : 1;
-    if (x->is3d) { lay = 0; nl = 1; }
+    if (x->is3d) { uint32_t dz = (x->depth >> lvl) ? x->depth >> lvl : 1; if (!(has_v && v->set_layers)) { lay = 0; nl = dz; } if (lay >= dz) lay = 0; if (lay + nl > dz) nl = dz - lay; }   // (a 3D target: its slices as layers, all of them unless the view picks some, as nr_exec.c's att_view (ba082e55); before, one slice: Scarlet's 32x32x32 light volume got 1 of 32)
     VkFormat f = nr_vkfmt(has_v && v->set_format ? v->format : t->d.format, NULL); if (!f || (x->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) f = x->fmt;
     *w = x->w >> lvl; *h = x->h >> lvl; if (!*w) *w = 1; if (!*h) *h = 1; *layers = nl; *fmt = (uint32_t)f;
-    return nr_view_get(x, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
+    return nr_view_get(x, (VkImageViewType)((nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) | (x->is3d ? NR_VT_SLICES : 0)), f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
 }
 static VkClearColorValue clear_color(uint32_t fmt, const float rgba[4]) {
     VkClearColorValue c; int k = nr_fmt_is_int((VkFormat)fmt);
@@ -236,7 +236,8 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     P.open = 1;
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_barrier_all(PRI()); P.open = 0; }
+void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI()); nr_barrier_all(PRI()); P.open = 0; }   // (nr_report_flush: the timestamps of the counter reports recorded in it)
+void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
@@ -417,6 +418,25 @@ int gr_vk_sgsr(const p_set_rt *rt, const gr_draw_state *S, const gr_bindings *B,
         nr_img *tw = nr_sgsr_up(PRI(), x); if (!tw) continue;
         x->twin_img = tw; x->sgsr_ok = 1; n++; }
     return n;
+}
+// ---------- A draw that samples an image the open pass draws into (nr_exec.c pass_hazard's rule, DM_NR_HAZARD: unset ends the pass first, log only logs, 0 off).
+//   Scarlet's field lighting reads targets of the pass it draws in; without the pass ending (its stores, a barrier, the next pass loading them) the read saw
+//   nothing written yet on the S25+ and the 3D world came out black under gr while the native renderer drew it. 1: the caller ends the pass before the draw ----------
+static uint64_t g_hazards;
+int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
+    static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; }
+    if (!P.open || !m) return 0;
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
+    nr_prog *pr = nr_prog_get(g); if (!pr) return 0;
+    static gr_vk_cb scratch;
+    for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i];
+            if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
+            int tid = res_tid_gr(&scratch, B, st, r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL; if (!x) continue;
+            for (int k = 0; k < 9; k++) if (P.ax[k] && (P.ax[k] == x || P.ax[k]->mem == x->mem)) {
+                if (!g_hazards++) NLOG("[gr] a draw reads an image the open pass draws into (slot %d, %s): %s", k, r->name, m == 2 ? "the pass ends first" : "left as it is (DM_NR_HAZARD=log)");
+                return m == 2; } } }
+    return 0;
 }
 
 // ---------- Draws (nr_exec.c's draw, into the secondary) ----------

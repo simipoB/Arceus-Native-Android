@@ -379,6 +379,10 @@ const gr_hook_t *gr_hook_table(int *n, int game) {
         if (k_hooks[i].mode != mode || k_hooks[i].game != g) continue;
         if (off) { const char *n = k_hooks[i].h.name, *p = off; size_t ln = strlen(n); int skip = 0;
             while ((p = strstr(p, n))) { if ((p == off || p[-1] == ',') && (p[ln] == 0 || p[ln] == ',')) { skip = 1; break; } p += ln; }
+            for (const char *q = off; !skip && *q; ) {   // (an entry ending in '*': every host function whose name starts so, e.g. DM_GR_OFF=palk_*,palx_*: a group at a time)
+                const char *e2 = strchr(q, ','); size_t l = e2 ? (size_t)(e2 - q) : strlen(q);
+                if (l > 1 && q[l - 1] == '*' && !strncmp(n, q, l - 1)) skip = 1;
+                q += l; if (*q == ',') q++; }
             if (skip) { LOG("[gr] DM_GR_OFF: %s left to the game", n); continue; } }
         sel[k++] = k_hooks[i].h;
     }

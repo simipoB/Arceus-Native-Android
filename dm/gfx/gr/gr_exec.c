@@ -41,7 +41,8 @@ static struct {
 } P;
 static gr_vk_cb *g_transient[4096]; static int g_ntransient;   // this frame's one-time secondaries, freed at frame end
 static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr_vk_execute(P.sec); if (g_ntransient < 4096) g_transient[g_ntransient++] = P.sec; else gr_vk_secondary_free(P.sec); P.sec = NULL; P.sec_draws = 0; }
-static void pass_end(void) { if (!P.open) return; sec_flush(); gr_vk_pass_end(); P.open = 0; }
+static void pass_end_at(int line) { if (!P.open) return; { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) LOG("[gr] pass ends (gr_exec.c:%d)", line); } sec_flush(); gr_vk_pass_end(); P.open = 0; }   // (DM_NR_LOGPASS: the line that ended it)
+#define pass_end() pass_end_at(__LINE__)
 static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step: the state hash runs at every nested call whose entry state changed)
     const uint8_t *b = p; size_t i = 0;
     for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 0x9e3779b97f4a7c15ull; h ^= h >> 29; }
@@ -223,6 +224,7 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
         pass_end(); if (gr_vk_tf_draw) gr_vk_tf_draw(&S, &B, dw); g_draws++; return; }
     if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
     if (gr_vk_sgsr && gr_vk_sgsr(&P.rt, &S, &B, 1)) { pass_end(); gr_vk_sgsr(&P.rt, &S, &B, 0); }   // (DM_NR_SGSR: the scaled images this draw samples upscaled first, outside the pass)
+    if (P.open && gr_vk_hazard && gr_vk_hazard(&S, &B)) pass_end();   // (the draw samples a target of the open pass: it ends first and the next one loads what it stored, as nr_exec.c)
     if (!P.sec) split_check();
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
@@ -311,7 +313,8 @@ static int cacheable_walk(const gr_list *l) {
     }
     return 0;
 }
-static void outside(void) { pass_end(); }
+static void outside_at(int line) { pass_end_at(line); }
+#define outside() outside_at(__LINE__)
 
 // ---------- NVN records inside gr lists (GRC_NVN: what SiGfx recorded through the host NVN, until it is rewritten), and NVN command lists they call ----------
 // The same state as the nn::gfx commands set, from the host's own record format (dm/gfx/nvn/nvn_obj.h, written by hle_nvn.c)
@@ -391,13 +394,15 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_DRAW_IDX: if (!state_only) draw_in(into, NULL, a); break;
     case OP_DISPATCH: if (!state_only && !into) { outside(); gr_vk_dispatch(&S, &B, a); } break;
     case OP_CLEAR_COLOR: case OP_CLEAR_DS: if (!state_only && !into) clear_bound(h->op == OP_CLEAR_COLOR ? a : NULL, h->op == OP_CLEAR_DS ? a : NULL); break;
+    case OP_RESET_COUNTER: break;   // (nothing to do, as nr_exec.c: counts read as visible; ending the pass for it split Scarlet's depth prepass by draw)
+    case OP_REPORT_COUNTER: if (!state_only && !into) { if (gr_vk_report_counter) gr_vk_report_counter(a); else { outside(); gr_vk_nvn_op(h, a); } } break;   // (inside the open pass, as nr_exec.c: Scarlet reports a counter between every depth-prepass draw, and ending the pass for each split one pass into 503)
     case OP_BARRIER: if (!state_only && !into) { uint32_t bits = (uint32_t)*(const int32_t *)a; if (bits) { if (P.open) pass_end(); else gr_vk_barrier(bits); } } break;
     case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
     case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
     case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
     case OP_COPY_T2T: if (!state_only && !into) { outside(); gr_vk_copy_t2t(a); } break;
     case OP_CLEAR_TEX: if (!state_only && !into) { outside(); gr_vk_clear_tex(a); } break;
-    default: if (!state_only && !into) { outside(); gr_vk_nvn_op(h, a); } break;   // (CPU-visible effects)
+    default: if (!state_only && !into) { { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg && P.open) LOG("[gr] NVN op %u ends the pass", (unsigned)h->op); } outside(); gr_vk_nvn_op(h, a); } break;   // (CPU-visible effects)
     }
 }
 static void walk_nvn(const uint8_t *p, int depth, gr_vk_cb *into, int state_only) {
