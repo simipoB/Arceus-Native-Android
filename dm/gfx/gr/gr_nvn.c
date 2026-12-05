@@ -145,6 +145,7 @@ GR_NONE(nvnCommandBufferInsertDebugMarker); GR_NONE(nvnCommandBufferPushDebugGro
 GR_NONE(nvnCommandBufferPopDebugGroupId); GR_NONE(nvnCommandBufferInsertDebugMarkerStatic); GR_NONE(nvnCommandBufferWaitEvent); GR_NONE(nvnWindowFinalize);
 // (no implementation in the NVN layer either: it answers 0. Kept the same until a phone run says the game uses the answer)
 GR_NONE(nvnWindowGetNativeWindow);
+GR_NONE(nvnCommandBufferSetConservativeRasterDilate);   // (Scarlet / Violet, gr_api_pal_eng.c; Vulkan's conservative raster is an extension the backend does not use)
 // (none in the NVN layer either. Sword / Shield's ClearShaderResources binds null handles with it (gr_api_sigfx.c sig_clear_textures); NVN would bind
 //   descriptor 0 there, which nothing has done so far: left as it was until a phone run compares the two)
 GR_NONE(nvnCommandBufferBindTextures);
