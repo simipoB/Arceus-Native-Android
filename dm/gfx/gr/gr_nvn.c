@@ -71,6 +71,9 @@ void mtl_pool_flags(const void *mem, int flags) __attribute__((weak));
 void mtl_pool_add_ex(const void *mem, uint64_t size, int flags) __attribute__((weak));
 static uint8_t *vpool_reserve(const pool_t *o) { LOG("[RED] [gr] a sparse virtual memory pool (size %#llx): the game renderer has none, it gets no memory", (unsigned long long)o->size); return NULL; }
 static void vpool_release(const pool_t *o) { (void)o; }
+// GPU counter timestamps: DM_GPU_TS=614 reads them as the Switch GPU's own 614.4 MHz ticks (a test setting, hle_nvn.c dm_gpu_ts614), read here the same way
+static int gr_gpu_ts614(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GPU_TS"); v = e && !strcmp(e, "614"); } return v; }
+#define dm_gpu_ts614 gr_gpu_ts614
 // Separate texture binds' first slot (as hle_nvn.c: 128 for a game whose profile has nvn_septex_base)
 #ifdef DM_GAME_NVN_SEPTEX_BASE
 #define SEPTEX_SLOT0 128

@@ -47,6 +47,8 @@ PURE = [
     # (batch 6) memory pools: the backend's pool table (mtl_pool_add_ex / mtl_pool_del, under gr's pool-delete lock) and the dirty-page tracker (nvn_dirty.c).
     #   Sparse (virtual) pools are not here: no game the game renderer runs maps one (gr_nvn.c vpool_*)
     r'nvnMemoryPool(Initialize|Finalize|FlushMappedRange)',
+    # (batch 7) what Legends: Arceus asks besides: a sampler compare, GPU timestamps (gr_nvn.c gr_gpu_ts614: the DM_GPU_TS setting, read as the NVN layer does)
+    r'nvnSamplerCompare', r'nvnDevice(GetTimestampInNanoseconds|GetCurrentTimestampInNanoseconds|RegisterFastClearColor|RegisterFastClearDepth|FinalizeCommandHandle)',
 ]
 # Not pure though they match: they reach hle_nvn.c's tables or the old engine (left to it until their family moves)
 NOT = {'nvnTextureBuilderSetPackagedTextureData'}
