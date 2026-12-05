@@ -102,7 +102,7 @@ static int shaders_out(const char *dir) {   // every shader into <dir>/b-<chain>
         fprintf(map, "golden\t%d\t%s\t%s\trecording\n", n++, stage_name(h.stage), hex); free(d);
     }
     fclose(map);
-    snprintf(p, sizeof p, "%s/shader_map.tsv", dir); setenv("DM_NVN_SHMAP", p, 1); setenv("DM_SPV_DIR", dir, 1); unsetenv("DM_SPV_PAK"); unsetenv("DM_LIVE_SPV"); { const char *pk = getenv("DM_GOLDEN_PAK"); if (pk && *pk) setenv("DM_SPV_PAK", pk, 1); }   /* (debug: the phone's own shader pack) */
+    snprintf(p, sizeof p, "%s/shader_map.tsv", dir); setenv("DM_NVN_SHMAP", p, 1); setenv("DM_SPV_DIR", dir, 1); unsetenv("DM_SPV_PAK"); unsetenv("DM_LIVE_SPV");
     return n;
 }
 
@@ -232,5 +232,6 @@ int main(int argc, char **argv) {
     { extern void nvn_vk_cache_save(void) __attribute__((weak)), nr_cache_save(void) __attribute__((weak)); if (getenv("DM_GOLDEN_PCACHE_SAVE")) { if (nr_cache_save) nr_cache_save(); else if (nvn_vk_cache_save) nvn_vk_cache_save(); } }   // (tests the pipeline cache kept on disk)
     if (!keep) { char cmd[1200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir); if (system(cmd)) {} }
     fflush(stderr);
+    if (getenv("DM_GOLDEN_EXIT")) exit(rc);   // (diagnosis: a normal exit, so a profiler's data (gprof gmon.out) is written)
     _exit(rc);   // (the replay's threads and driver are not torn down: nothing to keep)
 }

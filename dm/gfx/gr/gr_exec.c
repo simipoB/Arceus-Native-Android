@@ -569,15 +569,20 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr lis
 // ---------- NVN command lists as a submission (the PC golden player, golden_play_gr: a recording's NVN lists run through gr's executor and gr_vk, to check
 //   both against the native renderer's own pictures on the same frames) ----------
 void gr_exec_nvn_begin(void);
+static struct timespec g_nvn_t0;   // (the PC player's submissions: gr's own time for each, begin to the end of recording, logged every 60 as the phone's)
 void gr_exec_nvn_begin(void) {
     static int init; if (!init++) state_reset();
     gr_vk_frame_begin(); P.open = 0; P.sec = NULL; P.sec_draws = 0; g_dirty = 1;
+    clock_gettime(CLOCK_MONOTONIC, &g_nvn_t0);
 }
 void gr_exec_nvn(const uint8_t *handle);
 void gr_exec_nvn(const uint8_t *handle) { if (handle) walk_nvn(handle, 0, NULL, 0); }
 void gr_exec_nvn_end(void);
 void gr_exec_nvn_end(void) {
-    pass_end(); gr_vk_frame_end();
+    pass_end();
+    { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); static double acc, mx; static uint64_t d0; static int k; double ms = (t1.tv_sec - g_nvn_t0.tv_sec) * 1e3 + (t1.tv_nsec - g_nvn_t0.tv_nsec) / 1e6; acc += ms; if (ms > mx) mx = ms;
+      if (++k == 60) { LOG("[gr] last 60 submissions: %.2f ms each in gr (longest %.1f), %llu draws each", acc / 60, mx, (unsigned long long)((g_draws - d0) / 60)); k = 0; acc = mx = 0; d0 = g_draws; } }
+    gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
     g_ntransient = 0;
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",

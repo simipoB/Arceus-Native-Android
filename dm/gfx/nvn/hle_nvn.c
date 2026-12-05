@@ -1487,11 +1487,11 @@ static void dump_frame(void) {
         if (!d) continue;
         total += d; nfn++;
         if (g_tsv && calls) fprintf(g_tsv, "%llu\t%s\t%llu\n", g_frame, nvn_names[i], d);
-        if (g_frame <= (uint64_t)nframes && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);
+        if ((g_frame <= (uint64_t)nframes || g_frame % 300 == 0) && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);   // (and every 300th frame: which NVN calls the game still makes)
     }
     if (g_tsv) fflush(g_tsv);
     if (g_frame <= (uint64_t)nframes) LOG("[nvn] %s %llu: %u functions %llu calls |%s", g_frame ? "frame" : "init", g_frame, nfn, total, line);
-    else if (g_frame % 300 == 0) LOG("[nvn] frame %llu: %u functions %llu calls", g_frame, nfn, total);
+    else if (g_frame % 300 == 0) LOG("[nvn] frame %llu: %u functions %llu calls%s%s", g_frame, nfn, total, nfn ? " |" : "", line);
     if (g_frame % 300 == 0 && g_frame && rq_on() && g_rq_order > 0) { pthread_mutex_lock(&g_rq_mu); uint64_t q = g_rq_reg_n, s = g_rq_reg_same; pthread_mutex_unlock(&g_rq_mu);
         LOG("[nvn] frame %llu: registrations through the replay queue %llu, left out as unchanged %llu (nvn_rq.h)", (unsigned long long)g_frame, (unsigned long long)q, (unsigned long long)s); }
     g_frame++; cs_dump();

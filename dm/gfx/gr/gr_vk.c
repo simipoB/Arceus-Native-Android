@@ -31,6 +31,7 @@ struct gr_vk_cb {
     int volatile_;            // read the game's memory at record time: not to be kept past its frame
     uint64_t ids[4];          // the texture and sampler descriptor IDs it bound, as a 256-bit filter (gr_vk_cb_uses: kept until one of them changes)
     uint64_t fence;           // freed once this submission is done (set at free)
+    int prim;                 // (inline mode: cb is the submission's primary, no secondary of its own: gr_vk_inline)
     struct gr_vk_cb *next;
 };
 int gr_vk_cb_volatile(const gr_vk_cb *cb);
@@ -124,6 +125,7 @@ static gr_vk_cb *g_cbs_free[CB_KEEP]; static int g_ncbs_free;
 int gr_vk_live, gr_vk_dead_n;   // (secondaries alive, and of them waiting for the GPU: DM_GR_MAPS)
 static void cb_destroy(gr_vk_cb *c) {
     gr_vk_live--; gr_vk_dead_n--;
+    if (c->prim) c->cb = VK_NULL_HANDLE;   // (the primary is the submission's own)
     // (kept and begun again, without a reset of its own: a begin resets it, the pool allowing that. Freed and made anew, each frame's several hundred went
     //   through the kernel for their memory (S25+ 11-30 profile: 47 % of the CPU in ioctl, 13 % in mmap / munmap / madvise). A RELEASE_RESOURCES reset crashed
     //   Adreno before, while draws could still go out without a descriptor set)
@@ -179,6 +181,7 @@ void gr_vk_frame_end(void) { if (g_nr_sub) nr_sub_commit(); }
 void gr_vk_drain(void);
 void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with everything submitted: what waited for it goes now)
 static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HANDLE; }
+int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
 static struct { int open, rp; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
@@ -226,10 +229,10 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     sa = da;
     if (cds && cds->depth_mask) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
     if (cds && cds->stencil_mask) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = gr_vk_inline() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     P.rp = nr_rp_on();   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
-    if (P.rp && !nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); return 0; }
+    if (P.rp && !nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); return 0; }
     if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
     if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1);
@@ -238,8 +241,17 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
 }
 void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI()); nr_barrier_all(PRI()); P.open = 0; }   // (nr_report_flush: the timestamps of the counter reports recorded in it)
 void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
+// ---------- Inline mode (the default without kept secondaries, DM_GR_CACHE / DM_GR_NVN_CACHE): passes take their draws inline, recorded straight into the
+//   submission's primary; no secondary is begun, reset or executed per pass. On the S25+ (Scarlet field, 140 passes and their clears a frame) the secondaries'
+//   driver work (begin, implicit reset, vkResetCommandPool, its callocs and locks) was ~15 % of the replay thread. The gr_vk_cb stays, for its scratch memory and
+//   descriptor sets, with cb = the primary. DM_GR_INLINE=0: secondaries as before ----------
+int gr_vk_inline(void);
+int gr_vk_inline(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_INLINE"); v = !(e && !strcmp(e, "0")) && !getenv("DM_GR_CACHE") && !getenv("DM_GR_NVN_CACHE");
+    NLOG("[gr] passes: %s", v ? "draws recorded inline into the primary (DM_GR_INLINE=0: a secondary per pass)" : "a secondary per pass"); } return v; }
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
+    if (gr_vk_inline()) { gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
+        c->cb = PRI(); c->prim = 1; gr_vk_live++; return c; }
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
     if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
@@ -257,8 +269,8 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     nrv.vkBeginCommandBuffer(c->cb, &bi);
     return c;
 }
-void gr_vk_secondary_end(gr_vk_cb *c) { if (c) nrv.vkEndCommandBuffer(c->cb); }
-void gr_vk_execute(gr_vk_cb *c) { if (c && P.open) p_vkCmdExecuteCommands(PRI(), 1, &c->cb); }
+void gr_vk_secondary_end(gr_vk_cb *c) { if (c && !c->prim) nrv.vkEndCommandBuffer(c->cb); }
+void gr_vk_execute(gr_vk_cb *c) { if (c && !c->prim && P.open) p_vkCmdExecuteCommands(PRI(), 1, &c->cb); }
 void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; gr_vk_dead_n++; }
 
 // ---------- Descriptors (nr_exec.c's stage_writes, on gr's bindings and the secondary's own sets and memory) ----------
