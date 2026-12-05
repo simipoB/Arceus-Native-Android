@@ -569,8 +569,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     int ccw = S->poly.front == NVN_FRONT_FACE_CCW; if (N.origin_ll) ccw = !ccw;
     k.front = (uint8_t)(ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     k.clamp = (uint8_t)!!S->depth_clamp; k.depth_zero = (uint8_t)N.depth_zero; k.a2c = S->ms.a2c;
-    k.logic_en = S->color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = (uint8_t)S->color.logic_op; k.blend_en = (uint8_t)S->color.blend_en; k.chmask = S->chmask.mask;
-    for (int i = 0; i < 8; i++) if (k.cfmt[i]) memcpy(&k.blend[i], &S->blend[i], sizeof S->blend[i]);
+    k.logic_en = S->color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = (uint8_t)S->color.logic_op; k.chmask = S->chmask.mask;
+    for (int i = 0; i < 8; i++) if (k.cfmt[i] && (S->color.blend_en >> i & 1)) { k.blend_en |= (uint8_t)(1u << i); memcpy(&k.blend[i], &S->blend[i], sizeof S->blend[i]); }   // (only what the pipeline uses, nr_exec.c's rule: old blend values in targets that do not blend made one pipeline many keys)
     k.dt = (uint8_t)(P.hd && S->ds.dt); k.dw = (uint8_t)(k.dt && S->ds.dw); k.dcmp = (uint8_t)(k.dt ? cmp_of(S->ds.df) : VK_COMPARE_OP_ALWAYS);
     k.st = (uint8_t)(P.hs && S->ds.st);
     if (k.st) { int f[2][4] = { { S->ds.fail_f, S->ds.zpass_f, S->ds.zfail_f, S->ds.sf_f }, { S->ds.fail_b, S->ds.zpass_b, S->ds.zfail_b, S->ds.sf_b } };
