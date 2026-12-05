@@ -16,13 +16,34 @@ PURE = [
     r'nvnBufferGet(Address|Size|MemoryPool|MemoryOffset)', r'nvnBufferMap', r'nvnBuffer(Flush|Invalidate)MappedRange',
     r'nvnMemoryPool(GetBufferAddress|Map|GetSize|GetFlags|InvalidateMappedRange)',
     r'nvnDeviceGet(Integer|ImageHandle|SeparateTextureHandle|SeparateSamplerHandle|TextureHandle|TexelFetchHandle|WindowOriginMode|DepthMode)',
+    # (2026-12-05, batch 2) initializers / finalizers / setters of the object given, with at most a call into the renderer's backend (mtl_*: the native
+    #   renderer's own shim, dm/gfx/native/nr_shim.c, not the NVN layer)
+    r'nvnDevice(Initialize|Finalize|InstallDebugCallback|SetWindowOriginMode|SetDepthMode)',
+    r'nvnQueueBuilder\w+', r'nvnQueue(Initialize|Finalize|GetError|Flush|WaitSync)',
+    r'nvnSync(Initialize|Finalize)',
+    r'nvnCommandBuffer(Initialize|Finalize|SetMemoryCallback|SetMemoryCallbackData|IsRecording|RestoreZCullData|SaveZCullData)',
+    r'nvn(Texture|Sampler)PoolGetSize',
+    r'nvnWindowBuilder\w+', r'nvnWindowSetCrop',
+    r'nvnProgramInitialize', r'nvnSampler(Initialize|Finalize)', r'nvnBuffer(Initialize|Finalize)',
+    r'nvn(Buffer|MemoryPool|Program|Sampler|Texture|TexturePool|SamplerPool|Queue|Sync|Window|CommandBuffer|Event|Device)SetDebugLabel',
+    r'nvnEvent(BuilderSetDefaults|BuilderSetStorage|Initialize|Finalize|GetValue|Signal)',
+    # (batch 3) command recording: every record goes into the game renderer's list for that command buffer (gr_nvn.c cmd_alloc → gr_rec.c gr_nvn_alloc), in the
+    #   NVN layer's record format, which gr_exec.c nvn_op runs. Not here: the binds that number textures by descriptor pool (the pool tables move with the
+    #   resources), FenceSync (with the queue), Begin / EndRecording, Copy / CallCommands, Add*Memory and BindProgram (gr_nvn.c, by hand)
+    r'nvnCommandBuffer(SignalEvent|ResetCounter|ReportCounter|ReportValue|CopyBufferToBuffer|UpdateUniformBuffer|ClearBuffer|SetRenderTargets|ClearColor(ui|i)?'
+    r'|SetStencilCullCriteria|ClearDepthStencil|SetViewports?|SetScissors?|SetDepthRanges?|Bind(Blend|Color|ChannelMask|Multisample|Polygon|DepthStencil|VertexAttrib|VertexStream)State'
+    r'|BindVertexBuffers?|Bind(Uniform|Storage)Buffers?|SetStencil(ValueMask|Mask|Ref)|SetPolygonOffsetClamp|Draw\w+|MultiDraw\w+|DispatchCompute\w*|Barrier'
+    r'|CopyBufferToTexture|CopyTextureToBuffer|ClearTexture(ui)?|CopyTextureToTexture|SetCopy(Row|Image)Stride|SetBlendColor|\w*TransformFeedback\w*'
+    r'|SetRenderEnable\w*|SetDepthClamp|SetAlphaRef|SetLineWidth|SetPointSize|SetPrimitiveRestart|SetRasterizerDiscard|SetSampleMask|SetConservativeRasterEnable'
+    r'|SetTiledCache\w+|SetColorReduction\w+|Downsample\w*|GetCommandMemoryUsed|GetControlMemoryUsed|SetCommandMemoryCallbackEnabled)',
 ]
 # Not pure though they match: they reach hle_nvn.c's tables or the old engine (left to it until their family moves)
 NOT = {'nvnTextureBuilderSetPackagedTextureData'}
-HELPERS = ['log_layout', 'tex_swz']   # static helpers the copies call (copied too); g_devinfo / nvn_api / g_layout_logged come with them below
+HELPERS = ['log_layout', 'tex_swz', 'ev_signal', 'rec', 'copy_view', 'tex_snap', 'bind_state', 'rec_downsample']   # static helpers the copies call (copied too); g_devinfo / nvn_api / g_layout_logged come with them below
 STATIC_BLOCKS = [r'^static const int g_devinfo\[\] = \{', r'^__attribute__\(\(weak\)\) int dm_sdk_major', r'^static void nvn_api\(int api\[2\]\) \{',
                  r'^static uint64_t g_layout_logged;', r'^typedef struct \{ NVNdevice \*dev; const pool_t \*pool; int64_t off; uint64_t size; \} buf_builder_t;',
-                 r'^typedef struct \{ uint32_t magic; const pool_t \*pool; int64_t off; uint64_t size; \} buf_t;']
+                 r'^typedef struct \{ uint32_t magic; const pool_t \*pool; int64_t off; uint64_t size; \} buf_t;',
+                 r'^#define REC\(', r'^#define RECN\(', r'^#define SNAP_OFF\(', r'^#define REC_SNAP\(', r'^enum \{ MDI_MAX = ']
 
 def blocks(src):
     """(name, text) of every NVN(...) / NVN_NOPROTO(...) definition, braces balanced"""
@@ -58,7 +79,7 @@ def static_block(src, pat):
     return src[s:e]
 
 def helper(src, name):
-    m = re.search(r'^static [^\n(]*\b' + name + r'\(', src, re.M)
+    m = re.search(r'^static [^\n(]*?\b' + name + r'\(', src, re.M)
     if not m: sys.exit('gr_nvn_gen: helper not found: ' + name)
     d = 0; j = src.index('{', m.start())
     while True:
@@ -79,8 +100,12 @@ def main():
     seen = set(); body = []
     for n, t in pure:
         if n in seen: continue
-        seen.add(n); body.append(re.sub(r'^NVN(_NOPROTO)?\(', lambda m: 'GRN' + (m.group(1) or '') + '(', t))
+        seen.add(n); body.append(re.sub(r'\bh_(nvn\w+)', r'g_\1', re.sub(r'^NVN(_NOPROTO)?\(', lambda m: 'GRN' + (m.group(1) or '') + '(', t)))
     pre = [static_block(src, p) for p in STATIC_BLOCKS] + [helper(src, h) for h in HELPERS]
+    # (a copy that calls another NVN function calls the game renderer's copy of it: it must be one)
+    for n, t in pure:
+        for c in set(re.findall(r'\bh_(nvn\w+)', t)):
+            if c not in seen: sys.exit('gr_nvn_gen: %s calls %s, which is not copied' % (n, c))
     txt = ('// GENERATED by gr_nvn_gen.py from dm/gfx/nvn/hle_nvn.c: do not edit; run the generator again. %d functions.\n' % len(seen) +
            '\n'.join(pre) + '\n' + '\n'.join(body) + '\n')
     if '--check' in sys.argv:

@@ -39,15 +39,76 @@ typedef struct { const char *name; void *fn; } gr_own_fn;
 #define SP(s) (&((const samp_t *)(s))->p)
 #define ONCE_LOG(...) do { static int once_; if (!once_++) LOG("[gr] " __VA_ARGS__); } while (0)
 #define OLOG(...) do { } while (0)
+#define NVN_WHERE() do { } while (0)
+#define CB(c) ((cmd_t *)(c))
+#define QB(b) ((queue_builder_t *)(b))
+#define WB(b) ((win_builder_t *)(b))
+void mtl_set_origin_lower_left(int on); void mtl_set_depth_zero(int on); void mtl_xv_window_tex(uint64_t serial);   // (the backend: dm/gfx/native/nr_shim.c)
+
+// ---------- command recording: into the game renderer's list for the command buffer (gr_rec.c), never the game's command memory ----------
+// Every NVN command buffer records into a gr list of its own while gr_nvn_mode() (DM_GR=2; Sword / Shield unless DM_GR_SIGFX=0): gr_rec.c gr_nvn_begin / gr_nvn_end
+//   / gr_nvn_call / gr_nvn_alloc. The records keep the NVN layer's format (nvn_obj.h op_hdr + payload), which gr_exec.c nvn_op runs.
+uint8_t *gr_nvn_alloc(void *cb, uint32_t size); int gr_nvn_begin(void *cb); uint64_t gr_nvn_end(void *cb); int gr_nvn_call(void *cb, uint64_t handle);
+static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); }
+// Room for one record. A command buffer gr has no list for (past gr_rec.c's 32768: said there) records into a scratch area that nothing runs, said here once
+static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
+    size = (size + 7) & ~7u;
+    uint8_t *g = gr_nvn_alloc(o, size); if (g) return g;
+    static __thread uint8_t *scr; static __thread uint32_t nscr;
+    if (size > nscr) { free(scr); nscr = size < 4096 ? 4096 : size; scr = malloc(nscr); if (!scr) abort(); }
+    ONCE_LOG("[RED] a command buffer records outside a gr list (not begun, or no list for it): its records are left out");
+    return scr;
+}
+GRN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
+    cmd_t *o = CB(c);
+    if (o->recording) LOG("[RED] [gr] BeginRecording re-entered");
+    o->recording = 1; o->begin = NULL;
+    if (!gr_nvn_begin(o)) ONCE_LOG("[RED] BeginRecording: no gr list for this command buffer");
+}
+GRN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
+    cmd_t *o = CB(c); uint64_t gl = gr_nvn_end(o); o->recording = 0;
+    return (NVNcommandHandle)gl;
+}
+// A call of another recording: a gr list as a GRC_CALL (gr_nvn_call), else (an NVN handle) an NVN call record, as the NVN layer does
+GRN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+    for (int i = 0; i < n; i++) { if (gr_nvn_call(CB(c), (uint64_t)h[i])) continue; uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
+}
+GRN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) { g_nvnCommandBufferCopyCommands(c, n, h); }
+// The game's command memory: lists are host memory, so it holds nothing. Kept as the NVN layer counts it (GetCommandMemoryUsed reads 0 while
+//   begin is NULL, as it did under DM_GR=2 there)
+GRN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    const pool_t *pl = (const pool_t *)p; cmd_t *o = CB(c);
+    if (pl && pl->mem && n) { o->cur = pl->mem + off; o->end = pl->mem + off + n; }
+    o->used = 0;
+}
+GRN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) { (void)c; (void)m; (void)n; }
 
 #include "gr_nvn_pure.inc"
+
+// (the NVN layer's DM_VK_TRACE_FS block left out: it reads the program table, which has not moved)
+GRN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
+    *REC(c, OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){(const prog_t *)p, stages};
+}
+
+// What the NVN layer serves as doing nothing (hle_nvn.c g_nops, and names it has no implementation of: hle_nvn_none), the game renderer's own
+static uint64_t gr_none(void) { return 0; }
+#define GR_NONE(name) __attribute__((used, section(DM_SECT("grnvn")))) static const gr_own_fn gn_##name = {#name, (void *)gr_none}
+GR_NONE(nvnCommandBufferSetPatchSize); GR_NONE(nvnCommandBufferSetDepthBounds); GR_NONE(nvnCommandBufferWaitSync); GR_NONE(nvnCommandBufferSetShaderScratchMemory);
+GR_NONE(nvnCommandBufferPushDebugGroupDynamic); GR_NONE(nvnCommandBufferPopDebugGroup); GR_NONE(nvnCommandBufferInsertDebugMarkerDynamic);
+GR_NONE(nvnCommandBufferInsertDebugMarker); GR_NONE(nvnCommandBufferPushDebugGroup); GR_NONE(nvnCommandBufferPushDebugGroupStatic);
+GR_NONE(nvnCommandBufferPopDebugGroupId); GR_NONE(nvnCommandBufferInsertDebugMarkerStatic); GR_NONE(nvnCommandBufferWaitEvent); GR_NONE(nvnWindowFinalize);
+// (no implementation in the NVN layer either: it answers 0. Kept the same until a phone run says the game uses the answer)
+GR_NONE(nvnWindowGetNativeWindow);
 
 // ---------- by name ----------
 extern const gr_own_fn __start_grnvn[] __attribute__((weak)), __stop_grnvn[] __attribute__((weak));
 void *hle_nvn_impl(const char *name);
 static _Atomic int g_left;   // names served by hle_nvn.c so far
 void *gr_impl(const char *name);
+int gr_nvn_mode(void);
 void *gr_impl(const char *name) {
+    // (DM_GR_SIGFX=0, a test setting: Sword / Shield's NVN command buffers are left to the NVN layer, which records them into the game's command memory)
+    if (!gr_nvn_mode() && !strncmp(name, "nvnCommandBuffer", 16)) return hle_nvn_impl(name);
     for (const gr_own_fn *e = __start_grnvn; e && e < __stop_grnvn; e++) if (!strcmp(e->name, name)) return e->fn;
     int n = atomic_fetch_add(&g_left, 1) + 1;
     LOG("[gr] still from the NVN layer: %s (%d names so far)", name, n);
