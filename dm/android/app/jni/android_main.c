@@ -708,7 +708,7 @@ static void quality_tier(void) {
     int tier = f >= 0 ? f : qt_tier(p ? p->name : NULL, gb, getenv("DM_GRAPHICS"));
     int game = DM_PORT_ARCEUS ? QT_ARCEUS : DM_PORT_PALDEA ? QT_PALDEA : QT_GALAR;
     const char *la = getenv("DM_LITE_AUTO"); int lite = la && !strcmp(la, "1");
-    struct qt_set q[8]; int n = qt_settings(game, tier, q); char set[320] = "", kept[320] = ""; size_t a = 0, b = 0;
+    struct qt_set q[12]; int n = qt_settings(game, tier, q); char set[320] = "", kept[320] = ""; size_t a = 0, b = 0;
     // the native renderer's automatic resolution, unless the player chose a resolution (the 3D render scale slider: DM_RES_CAP; or DM_NR_RES_SCALE in env.txt)
     const char *rc = getenv("DM_RES_CAP"), *rs = getenv("DM_NR_RES_SCALE"); int res_own = (rc && *rc) || (rs && *rs);
     // Not on Legends: Arceus (phone 12-05, int14 on the S25+): auto plus SGSR left the 3D picture black (the HUD drew), and auto without SGSR cost the pacing

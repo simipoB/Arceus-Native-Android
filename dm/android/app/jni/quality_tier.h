@@ -7,6 +7,8 @@
 //     Sword / Shield     mid: shadows low (512 x 512 maps), draw distance 85 %     low: shadows lowest (512, the near cascade only), draw distance 75 %
 //     Legends: Arceus    mid: screen-space reflections off                         low: also one shadow cascade and 512 shadow maps
 //     Scarlet / Violet   mid: one shadow cascade                                   low: also the game's dynamic resolution down to 0.5 x 0.5
+//     every game         mid: large packaged textures (long side 1024+) from their second mip level (DM_NR_TEX_LOD, nr: a quarter of their memory and reads)
+//                        low: the same from 512 up
 //   Each only where the setting is unset (the player's own value, from env.txt, wins; the Galar menu's Normal is written as "normal" for that reason), or, on the low
 //   tier, where the fps guard set it (DM_LITE_AUTO=1). DM_QUALITY_TIER=0 turns this off; =top / mid / low forces a tier.
 //   The S25+ (SM8750, 12 GB) is top: no game-side setting changes there; only the automatic resolution (qt_res_settings), which stays at 100 % while the GPU keeps up.
@@ -35,7 +37,7 @@ static int qt_force(const char *e) {
     return -2;
 }
 struct qt_set { const char *env, *val; };
-// The settings for a game at a tier, into out (at most 4); returns how many
+// The settings for a game at a tier, into out (at most 5); returns how many
 static int qt_settings(int game, int tier, struct qt_set *out) {
     int n = 0;
     if (tier == QT_TOP) return 0;
@@ -54,6 +56,9 @@ static int qt_settings(int game, int tier, struct qt_set *out) {
         if (low) out[n++] = (struct qt_set){ "DM_PAL_DYNRES_MIN", "0.5" };
         break;
     }
+    // the native renderer's lighter textures (nr DM_NR_TEX_LOD, session 37 12-05; PC goldens clean in all 3 games, only softer), every game
+    out[n++] = (struct qt_set){ "DM_NR_TEX_LOD", "1" };
+    out[n++] = (struct qt_set){ "DM_NR_TEX_LOD_MIN", low ? "512" : "1024" };
     return n;
 }
 // The native renderer's automatic resolution (nr_tex.c DM_NR_RES_SCALE=auto: down in steps while the GPU is over the frame's budget, back up to 100 % with room),
