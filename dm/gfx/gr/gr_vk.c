@@ -184,7 +184,7 @@ static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HAND
 int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
-static struct { int open, rp; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
+static struct { int open, rp, pidx; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
                 float scx, scy; int scaled; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -203,6 +203,7 @@ static VkClearColorValue clear_color(uint32_t fmt, const float rgba[4]) {
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
     memset(P.cfmt, 0, sizeof P.cfmt); P.dfmt = 0; P.ncolor = 0; P.hd = P.hs = 0; P.w = P.h = 0xffffffffu; P.layers = 0xffffffffu; P.samples = 1; memset(P.ax, 0, sizeof P.ax);
+    P.pidx = nr_st_pass_next(); memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
     VkRenderingAttachmentInfo ca[8], da, sa; memset(ca, 0, sizeof ca);
     for (int i = 0; rt && i < rt->n && i < 8; i++) {
         ca[i] = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
@@ -211,6 +212,8 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples; P.ax[i] = x; P.aw[i] = w; P.ah[i] = h; P.al[i] = l;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
         for (int k = 0; k < nclear; k++) if (clears[k].index == i) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, clears[k].rgba); }
+        if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) nr_img_read(x);   // (loaded: what drew it before is needed)
+        if (nr_st_skip_at(P.pidx, i, x, f)) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[i] = 1; }   // (nothing reads what this pass leaves in it: on a tiler, not written back)
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
     VkImageView dv = VK_NULL_HANDLE;
@@ -229,6 +232,8 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     sa = da;
     if (cds && cds->depth_mask) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
     if (cds && cds->stencil_mask) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
+    if (P.ax[8] && ((P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))) nr_img_read(P.ax[8]);
+    if (P.ax[8] && nr_st_skip_at(P.pidx, 8, P.ax[8], P.dfmt)) { da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[8] = 1; }
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = gr_vk_inline() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     P.rp = nr_rp_on();   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
@@ -239,7 +244,8 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     P.open = 1;
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI()); nr_barrier_all(PRI()); P.open = 0; }   // (nr_report_flush: the timestamps of the counter reports recorded in it)
+void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI()); nr_barrier_all(PRI()); P.open = 0;
+    for (int k = 0; k < 9; k++) if (P.ax[k]) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out)   // (nr_report_flush: the timestamps of the counter reports recorded in it)
 void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
 // ---------- Inline mode (the default without kept secondaries, DM_GR_CACHE / DM_GR_NVN_CACHE): passes take their draws inline, recorded straight into the
 //   submission's primary; no secondary is begun, reset or executed per pass. On the S25+ (Scarlet field, 140 passes and their clears a frame) the secondaries'

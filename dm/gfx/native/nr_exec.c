@@ -177,7 +177,24 @@ void nr_exec_frame_end(void) {
     nr_res_frame();   // (resolution scale: DM_NR_RES_SCALE=auto)
     { static uint64_t fr; if (narrow_on() && ++fr % 1800 == 0) NLOG("barriers: %llu narrow, %llu passes begun again for a vertex-side read", (unsigned long long)g_nnarrow, (unsigned long long)g_nbreak); }
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
+    { static int every = -1; if (every < 0) { const char *x = getenv("DM_NR_STLOG"); every = x ? 1 : 0; }   // (DM_NR_STLOG=1: the counts every frame)
+      if (every) NLOG("stores left out so far: %llu, needed after all: %llu (%d passes this frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx); }
     g_pidx = 0;
+}
+// The same bookkeeping for the game renderer's passes (gr_vk.c): numbered by this counter (reset with the frame, as these), the same table, so a copy,
+// a sample or the present marks what a gr pass drew as needed exactly as for these
+int nr_st_pass_next(void) { return g_pidx++; }
+int nr_st_skip_at(int pidx, int slot, const nr_img *x, uint32_t fmt) {
+    if (!storeskip_on() || pidx < 0 || pidx >= ST_P || slot < 0 || slot >= ST_S || !x) return 0;
+    const __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];
+    if (t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need) { g_st_skipped++; return 1; }
+    return 0;
+}
+void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   // (at the pass's end: it drew x in that slot)
+    if (!x || pidx < 0 || slot < 0 || slot >= ST_S) return;
+    x->wr_p = pidx + 1; x->wr_s = (uint8_t)slot; x->wr_skipped = (uint8_t)skipped;
+    if (pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];
+        if (t->mem != x->mem || t->fmt != fmt) { t->mem = x->mem; t->fmt = fmt; t->seen = 1; t->need = 0; } else if (t->seen < 60000) t->seen++; }
 }
 static int st_skip(int slot, const nr_img *x, uint32_t fmt) {
     if (!storeskip_on() || P.pidx >= ST_P) return 0;

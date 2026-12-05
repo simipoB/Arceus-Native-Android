@@ -55,9 +55,81 @@ static uint32_t barrier_bits(int op, uint32_t f) { return op == GRC_FLUSH ? ((f 
 static int g_dirty = 1;   // the state changed since the state hash was last taken
 static uint64_t g_sk;
 static uint64_t g_passes;   // (passes begun: the timing log's count)
+// ---------- Clears as the pass's load (nr_exec.c's pend / carry; DM_NR_NOPEND=1 / DM_NR_CARRY_CLEAR=0: off). A whole-target clear before the pass's first
+// draw was the pass's load of the target from memory followed by vkCmdClearAttachments, and a clear that no draw followed (the game sets a target, clears it,
+// then sets the targets it draws with) was a pass of its own: on a tiler, the target loaded, written back whole, then loaded again by the next pass. Now such a
+// clear waits (PD) and the pass that begins on that target clears it as it begins (LOAD_OP_CLEAR, no load); when the targets change first it is carried (CR) to
+// the next pass that draws into the same view, and anything else (a copy, a dispatch, a barrier, the submission's end) gets the waiting clears done first ----------
+static struct { p_clear_color c[8]; int cn; p_clear_ds ds; int dson; } PD;
+typedef struct { p_set_rt rt; int ds; p_clear_color c; p_clear_ds d; } carry_t;
+static carry_t CR[9]; static int g_ncr; static uint64_t g_pend_folded, g_carried, g_carry_flushed;
+static int pend_on(void) { static int v = -1; if (v < 0) v = !getenv("DM_NR_NOPEND"); return v; }
+static int carry_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_CARRY_CLEAR"); v = !(e && !strcmp(e, "0")); } return v; }
+static int tex_same(const tex_t *a, const tex_t *b) { if (!a || !b) return a == b; return a->mem == b->mem && a->d.format == b->d.format && a->d.width == b->d.width && a->d.height == b->d.height && a->d.target == b->d.target; }
+static int view_same(const view_t *a, int ha, const view_t *b, int hb) { return ha == hb && (!ha || !memcmp(a, b, sizeof *a)); }
+static void rt_size(const p_set_rt *rt, uint32_t *w, uint32_t *h) {   // (the pass's size: its smallest target, as gr_vk_pass_begin takes it)
+    *w = *h = 0xffffffffu; int n = rt->n < 8 ? rt->n : 8;
+    for (int i = 0; i <= n; i++) { const tex_t *t = i < n ? rt->color[i] : rt->depth; const view_t *v = i < n ? &rt->cview[i] : &rt->dview; int hv = i < n ? rt->has_cview[i] : rt->has_dview;
+        if (!t) continue; unsigned lv = hv && v->set_levels ? (unsigned)v->base_level : 0;
+        uint32_t tw = t->d.width >> lv ? t->d.width >> lv : 1, th = t->d.height >> lv ? t->d.height >> lv : 1; if (tw < *w) *w = tw; if (th < *h) *h = th; }
+}
+static int clear_whole(void) {   // the scissor covers the whole pass (a clear obeys it)
+    if (S.nsc < 1) return 1; uint32_t w, h; rt_size(&P.rt, &w, &h); if (w == 0xffffffffu) return 0;
+    return S.sc[0][0] <= 0 && S.sc[0][1] <= 0 && (long)S.sc[0][0] + S.sc[0][2] >= (long)w && (long)S.sc[0][1] + S.sc[0][3] >= (long)h;
+}
+static int pend_any(void) { return PD.cn || PD.dson; }
+static void pend_add(const p_clear_color *cc, const p_clear_ds *cds) {
+    if (cc) { int j; for (j = 0; j < PD.cn && PD.c[j].index != cc->index; j++); PD.c[j] = *cc; if (j == PD.cn) PD.cn++; }
+    if (cds) { if (cds->depth_mask) { PD.ds.depth = cds->depth; PD.ds.depth_mask = 1; } if (cds->stencil_mask) { PD.ds.stencil = cds->stencil; PD.ds.stencil_mask = cds->stencil_mask; } PD.dson = 1; }
+}
+static void carry_flush_(int line);
+#define carry_flush() carry_flush_(__LINE__)
+static int pass_begin_raw(const p_clear_ds *cds); static int pass_begin(const p_clear_ds *cds);
+static void pend_to_carry(void) {   // the targets change with clears waiting and no draw: carried, each target on its own
+    if (!pend_any()) return;
+    if (!carry_on()) { if (pass_begin(NULL)) pass_end(); return; }   // (DM_NR_CARRY_CLEAR=0: a pass of their own on the old targets, as before)
+    for (int i = 0; i < PD.cn; i++) { int k = PD.c[i].index; if (k < 0 || k >= P.rt.n || k >= 8 || !P.rt.color[k]) continue;
+        carry_t c; memset(&c, 0, sizeof c); c.rt.n = 1; c.rt.color[0] = P.rt.color[k]; c.rt.cview[0] = P.rt.cview[k]; c.rt.has_cview[0] = P.rt.has_cview[k]; c.c = PD.c[i]; c.c.index = 0;
+        int j; for (j = 0; j < g_ncr; j++) if (!CR[j].ds && tex_same(CR[j].rt.color[0], c.rt.color[0]) && view_same(&CR[j].rt.cview[0], CR[j].rt.has_cview[0], &c.rt.cview[0], c.rt.has_cview[0])) break;
+        if (j == g_ncr) { if (g_ncr == 9) carry_flush(), j = 0; g_ncr = j + 1; } CR[j] = c; g_carried++; }
+    if (PD.dson && P.rt.depth) { carry_t c; memset(&c, 0, sizeof c); c.ds = 1; c.rt.depth = P.rt.depth; c.rt.dview = P.rt.dview; c.rt.has_dview = P.rt.has_dview; c.d = PD.ds;
+        int j; for (j = 0; j < g_ncr; j++) if (CR[j].ds && tex_same(CR[j].rt.depth, c.rt.depth) && view_same(&CR[j].rt.dview, CR[j].rt.has_dview, &c.rt.dview, c.rt.has_dview)) break;
+        if (j < g_ncr) { if (c.d.depth_mask) { CR[j].d.depth = c.d.depth; CR[j].d.depth_mask = 1; } if (c.d.stencil_mask) { CR[j].d.stencil = c.d.stencil; CR[j].d.stencil_mask = c.d.stencil_mask; } }
+        else { if (g_ncr == 9) carry_flush(); CR[g_ncr++] = c; } g_carried++; }
+    PD.cn = 0; PD.dson = 0;
+}
+static void carry_flush_(int line) {   // the carried clears no pass took: each done as a pass of its own on its target (as before)
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg && g_ncr) LOG("[gr] %d carried clears done as passes (gr_exec.c:%d)", g_ncr, line); }
+    for (int i = 0; i < g_ncr; i++) { carry_t *c = &CR[i];
+        if (gr_vk_pass_begin(&c->rt, c->ds ? NULL : &c->c, c->ds ? 0 : 1, c->ds ? &c->d : NULL)) { g_passes++; gr_vk_pass_end(); } g_carry_flushed++; }
+    g_ncr = 0;
+}
+static int pass_begin(const p_clear_ds *cds);
+static void clears_out(void) {   // before work outside passes: the waiting clears done
+    if (!P.open && pend_any()) { if (pass_begin(NULL)) pass_end(); }
+    if (g_ncr) carry_flush();
+}
 static int pass_begin(const p_clear_ds *cds) {
     if (P.open) return 1;
-    if (!gr_vk_pass_begin(&P.rt, NULL, 0, cds)) return 0;
+    return pass_begin_raw(cds);
+}
+static int pass_begin_raw(const p_clear_ds *cds) {
+    p_clear_color cc[8]; int nc = 0; p_clear_ds dm; const p_clear_ds *d = cds;
+    for (int i = 0; i < PD.cn && nc < 8; i++) cc[nc++] = PD.c[i];
+    if (PD.dson) { dm = PD.ds; if (cds) { if (cds->depth_mask) { dm.depth = cds->depth; dm.depth_mask = 1; } if (cds->stencil_mask) { dm.stencil = cds->stencil; dm.stencil_mask = cds->stencil_mask; } } d = &dm; }
+    if (pend_any()) g_pend_folded++;
+    PD.cn = 0; PD.dson = 0;
+    if (g_ncr) {   // (clears carried from before: taken by this pass where it draws into the same view, the rest done first)
+        int n = P.rt.n < 8 ? P.rt.n : 8;
+        for (int j = 0; j < g_ncr; ) { carry_t *c = &CR[j]; int took = 0;
+            if (!c->ds) { for (int i = 0; i < n; i++) if (P.rt.color[i] && tex_same(P.rt.color[i], c->rt.color[0]) && view_same(&P.rt.cview[i], P.rt.has_cview[i], &c->rt.cview[0], c->rt.has_cview[0])) {
+                    int k; for (k = 0; k < nc && cc[k].index != i; k++); if (k == nc) { cc[nc] = c->c; cc[nc].index = i; nc++; } took = 1; break; } }   // (a clear of this pass's own wins over the carried one)
+            else if (P.rt.depth && tex_same(P.rt.depth, c->rt.depth) && view_same(&P.rt.dview, P.rt.has_dview, &c->rt.dview, c->rt.has_dview)) {
+                if (d != &dm) { if (d) dm = *d; else memset(&dm, 0, sizeof dm); d = &dm; }
+                if (c->d.depth_mask && !dm.depth_mask) { dm.depth = c->d.depth; dm.depth_mask = 1; } if (c->d.stencil_mask && !dm.stencil_mask) { dm.stencil = c->d.stencil; dm.stencil_mask = c->d.stencil_mask; } took = 1; }
+            if (took) { CR[j] = CR[--g_ncr]; } else j++; }
+        if (g_ncr) carry_flush(); }
+    if (!gr_vk_pass_begin(&P.rt, nc ? cc : NULL, nc, d)) return 0;
     g_passes++;
     P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull); g_pdraws0 = g_draws;
     return 1;
@@ -65,7 +137,9 @@ static int pass_begin(const p_clear_ds *cds) {
 static uint64_t g_rt_merged;
 static void set_rt(const p_set_rt *rt) {   // (the same targets again: the pass stays open, as nr_exec.c's, no store, barrier and load in between)
     if (P.open && P.rt_set && !memcmp(rt, &P.rt, sizeof *rt)) { g_rt_merged++; return; }
-    pass_end(); P.rt = *rt; P.rt_set = 1;
+    pass_end();
+    if (pend_any() && memcmp(rt, &P.rt, sizeof *rt)) pend_to_carry();
+    P.rt = *rt; P.rt_set = 1;
 }
 static void set_rt_views(int n, const void *const *color, const void *depth) {
     p_set_rt nrt; memset(&nrt, 0, sizeof nrt);
@@ -112,7 +186,17 @@ static void apply_vps(const uint8_t *v) {       // +0x10 viewport 0 (float x4), 
 // +0x189dba0 clear colour: the view's whole level (its layers, or the range given). Done as a pass of its own on that view whose load clears it; the targets the
 //   lists set stay as they were (nn::gfx's clear does not touch them)
 static void clear_color(const grc_clear_color *c) {
-    pass_end();
+    if (carry_on() && c->layers <= 0) {   // (the whole view: carried to the next pass that draws into it, as the pass's load)
+        const uint8_t *v = c->view; carry_t n; memset(&n, 0, sizeof n); n.rt.n = 1; n.rt.color[0] = *(const tex_t *const *)(v + 8);
+        const view_t *tv = *(const view_t *const *)(v + 0x10); if (tv) { n.rt.cview[0] = *tv; n.rt.has_cview[0] = 1; }
+        n.c = (p_clear_color){ 0, 0xf, { c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3] } };
+        if (n.rt.color[0]) {
+            pass_end();   // (the open pass ends first, as before: later draws see the cleared view)
+            for (int i = 0; i < PD.cn; ) { int k = PD.c[i].index; if (k >= 0 && k < 8 && tex_same(P.rt.color[k], n.rt.color[0]) && view_same(&P.rt.cview[k], P.rt.has_cview[k], &n.rt.cview[0], n.rt.has_cview[0])) PD.c[i] = PD.c[--PD.cn]; else i++; }   // (an older waiting clear of it: superseded)
+            int j; for (j = 0; j < g_ncr; j++) if (!CR[j].ds && tex_same(CR[j].rt.color[0], n.rt.color[0]) && view_same(&CR[j].rt.cview[0], CR[j].rt.has_cview[0], &n.rt.cview[0], n.rt.has_cview[0])) break;
+            if (j == g_ncr && g_ncr == 9) { carry_flush(); j = 0; }
+            CR[j] = n; if (j == g_ncr) g_ncr++; g_carried++; return; } }
+    pass_end(); clears_out();
     p_set_rt keep = P.rt; int keep_set = P.rt_set;
     const void *v = c->view; set_rt_views(1, &v, NULL);
     if (c->layers > 0) { P.rt.cview[0].set_layers = 1; P.rt.cview[0].min_layer = (uint16_t)c->base_layer; P.rt.cview[0].nlayers = (uint16_t)c->layers; P.rt.has_cview[0] = 1; }
@@ -211,7 +295,7 @@ static uint64_t g_splits;
 void gr_vk_drain(void) __attribute__((weak));
 static void split_check(void) {
     if (g_ntransient + g_built_sub < SPLIT_AT || !gr_vk_drain) return;
-    pass_end(); gr_vk_frame_end();
+    pass_end(); clears_out(); gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
     g_ntransient = 0; g_built_sub = 0;
     gr_vk_drain(); gr_vk_frame_begin(); g_splits++;
@@ -316,7 +400,7 @@ static int cacheable_walk(const gr_list *l) {
     }
     return 0;
 }
-static void outside_at(int line) { pass_end_at(line); }
+static void outside_at(int line) { pass_end_at(line); clears_out(); }
 #define outside() outside_at(__LINE__)
 
 // ---------- NVN records inside gr lists (GRC_NVN: what SiGfx recorded through the host NVN, until it is rewritten), and NVN command lists they call ----------
@@ -347,6 +431,7 @@ _Static_assert(sizeof(grc_program) == sizeof(p_bind_program) && sizeof(grc_tf_bi
     sizeof(grc_viewports_xywh) == sizeof(p_viewports) && sizeof(grc_scissor) == sizeof(p_scissor) && sizeof(grc_depth_range) == sizeof(p_depth_range),
     "gr state: NVN's layouts");
 static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
+    if (!P.open && pend_on() && clear_whole() && (!cc || (cc->mask & 0xf) == 0xf) && (!cds || !cds->stencil_mask || (cds->stencil_mask & 0xff) == 0xff)) { pend_add(cc, cds); return; }   // (waits: the pass's load)
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
     gr_vk_clear(P.sec, &S, cc, cds);
@@ -399,7 +484,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_CLEAR_COLOR: case OP_CLEAR_DS: if (!state_only && !into) clear_bound(h->op == OP_CLEAR_COLOR ? a : NULL, h->op == OP_CLEAR_DS ? a : NULL); break;
     case OP_RESET_COUNTER: break;   // (nothing to do, as nr_exec.c: counts read as visible; ending the pass for it split Scarlet's depth prepass by draw)
     case OP_REPORT_COUNTER: if (!state_only && !into) { if (gr_vk_report_counter) gr_vk_report_counter(a); else { outside(); gr_vk_nvn_op(h, a); } } break;   // (inside the open pass, as nr_exec.c: Scarlet reports a counter between every depth-prepass draw, and ending the pass for each split one pass into 503)
-    case OP_BARRIER: if (!state_only && !into) { uint32_t bits = (uint32_t)*(const int32_t *)a; if (bits) { if (P.open) pass_end(); else gr_vk_barrier(bits); } } break;
+    case OP_BARRIER: if (!state_only && !into) { uint32_t bits = (uint32_t)*(const int32_t *)a; if (bits) { if (P.open) pass_end(); else { clears_out(); gr_vk_barrier(bits); } } } break;
     case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
     case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
     case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
@@ -464,10 +549,10 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
         case GRC_DISPATCH: if (!state_only && !into) { const grc_dispatch *d = a; outside(); p_dispatch pd = { d->x, d->y, d->z, 0, 0 }; gr_vk_dispatch(&S, &B, &pd); } break;
         case GRC_FLUSH: case GRC_INVALIDATE: if (!state_only && !into) {   // (a barrier ends the open pass, so what follows sees its writes, as the native renderer does; outside a pass, a barrier)
             uint32_t bits = barrier_bits(h->op, ((const grc_bits *)a)->bits);
-            if (bits) { if (P.open) pass_end(); else gr_vk_barrier(bits); } } break;
+            if (bits) { if (P.open) pass_end(); else { clears_out(); gr_vk_barrier(bits); } } } break;
         case GRC_CLEAR_DS: if (!state_only && !into) { const grc_clear_ds *c = a;   // as the NVN backend: depth-only targets, a full scissor, then the clear (as the pass's load)
             set_rt_views(0, NULL, c->view); S.sc[0][0] = S.sc[0][1] = 0; S.sc[0][2] = S.sc[0][3] = 0x7fffffff; S.nsc = S.nsc < 1 ? 1 : S.nsc;
-            p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; pass_begin(&cd); } break;
+            p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; if (pend_on() && !P.open) pend_add(NULL, &cd); else pass_begin(&cd); } break;   // (waits for the pass's first draw: its load)
         case GRC_COPY_BUFFER: if (!state_only && !into) { const grc_copy_buffer *c = a; outside(); gr_vk_copy_buffer(c->dst, c->src, c->size); } break;
         case GRC_TIMESTAMP: if (!state_only && !into) { outside(); gr_vk_timestamp(((const grc_timestamp *)a)->addr); } break;
         case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
@@ -556,9 +641,9 @@ static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr lis
       if (pool_went) { for (int i = 0; i < CH; i++) { cache_ent *e = g_cache[i]; while (e) { cache_ent *nx = e->next; gr_vk_secondary_free(e->cb); free(e); e = nx; } g_cache[i] = NULL; } g_ncache = 0; g_cache_drops++; } }
     if (!(++g_sub_no & 31) || g_ncache > CACHE_MAX) cache_evict();
     g_built_sub = 0;
-    P.open = 0; P.sec = NULL; P.sec_draws = 0;
+    P.open = 0; P.sec = NULL; P.sec_draws = 0; PD.cn = PD.dson = 0; g_ncr = 0;
     if (l) walk(l, 0, NULL, 0); else walk_nvn(nvn, 0, NULL, 0);
-    pass_end();
+    pass_end(); clears_out();
     gr_vk_frame_end();
     for (int i = 0; i < g_ntransient; i++) gr_vk_secondary_free(g_transient[i]);
     g_ntransient = 0;
@@ -572,14 +657,14 @@ void gr_exec_nvn_begin(void);
 static struct timespec g_nvn_t0;   // (the PC player's submissions: gr's own time for each, begin to the end of recording, logged every 60 as the phone's)
 void gr_exec_nvn_begin(void) {
     static int init; if (!init++) state_reset();
-    gr_vk_frame_begin(); P.open = 0; P.sec = NULL; P.sec_draws = 0; g_dirty = 1;
+    gr_vk_frame_begin(); P.open = 0; P.sec = NULL; P.sec_draws = 0; g_dirty = 1; PD.cn = PD.dson = 0; g_ncr = 0;
     clock_gettime(CLOCK_MONOTONIC, &g_nvn_t0);
 }
 void gr_exec_nvn(const uint8_t *handle);
 void gr_exec_nvn(const uint8_t *handle) { if (handle) walk_nvn(handle, 0, NULL, 0); }
 void gr_exec_nvn_end(void);
 void gr_exec_nvn_end(void) {
-    pass_end();
+    pass_end(); clears_out();
     { struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1); static double acc, mx; static uint64_t d0; static int k; double ms = (t1.tv_sec - g_nvn_t0.tv_sec) * 1e3 + (t1.tv_nsec - g_nvn_t0.tv_nsec) / 1e6; acc += ms; if (ms > mx) mx = ms;
       if (++k == 60) { LOG("[gr] last 60 submissions: %.2f ms each in gr (longest %.1f), %llu draws each", acc / 60, mx, (unsigned long long)((g_draws - d0) / 60)); k = 0; acc = mx = 0; d0 = g_draws; } }
     gr_vk_frame_end();
@@ -587,6 +672,7 @@ void gr_exec_nvn_end(void) {
     g_ntransient = 0;
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",
         (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
+    if (getenv("DM_GR_STATS")) LOG("[gr] clears: %llu passes began with waiting clears as their load, %llu carried, %llu done as passes of their own; %llu passes", (unsigned long long)g_pend_folded, (unsigned long long)g_carried, (unsigned long long)g_carry_flushed, (unsigned long long)g_passes);
 }
 void gr_exec_submit_nvn(const uint8_t *handle) {
     if (!gr_vk_frame_begin || !gr_vk_draw || !handle) return;
