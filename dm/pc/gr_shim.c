@@ -14,6 +14,9 @@ uint8_t *g_gr_main; int g_gr_game;
 int gr_stage2(void); void *hle_nvn_impl(const char *name);
 int gr_stage2(void) { return 0; }                              // (the PC player has no game: gr_exec's NVNCALL_GOT goes the GR_NVN way, as before)
 void *hle_nvn_impl(const char *name) { (void)name; return NULL; }
+void *gr_impl(const char *name); int gr_nvn_mode(void);
+void *gr_impl(const char *name) { (void)name; return NULL; }  // (gr_nvn.c is not in the PC player: no game, GR_HLE finds nothing, as hle_nvn_impl)
+int gr_nvn_mode(void) { return 0; }
 
 void mtl_init(void) { nr_init(); }
 void mtl_set_origin_lower_left(int on) { nr_set_origin_lower_left(on); }

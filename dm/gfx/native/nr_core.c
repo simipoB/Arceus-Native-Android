@@ -259,11 +259,16 @@ static void bc_layer_setup(void) {
 typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd; } pool_ent;   // fd: backed by nr_pool_fd.c   // shift: base - the imported range's start
 static pool_ent *g_pools; static int g_npools, g_cpools;
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
+// Each thread keeps the pool its last lookup hit: draws mostly read the same pool again, and then no lock or search is needed. g_pgen moves on every add or
+// delete (under g_pmu), which voids every thread's cached entry
+static uint64_t g_pgen = 1;   // (plain: read and moved with __atomic_*)
+static __thread struct { uint64_t gen, base, size; VkBuffer buf; VkDeviceSize shift; } t_plast;
 static void pool_put(const void *mem, uint64_t size, VkBuffer b, VkDeviceMemory dm, VkDeviceSize shift, int fd) {
     pthread_mutex_lock(&g_pmu);
     if (g_npools == g_cpools) { g_cpools = g_cpools ? 2 * g_cpools : 64; g_pools = realloc(g_pools, g_cpools * sizeof *g_pools); }
     int i = g_npools; while (i > 0 && g_pools[i - 1].base > (const uint8_t *)mem) { g_pools[i] = g_pools[i - 1]; i--; }
     g_pools[i] = (pool_ent){ mem, size, b, dm, shift, fd }; g_npools++;
+    __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pmu);
 }
 void nr_pool_add(const void *mem, uint64_t size) {
@@ -290,6 +295,7 @@ void nr_pool_add(const void *mem, uint64_t size) {
 void nr_pool_del(const void *mem) {
     pthread_mutex_lock(&g_pmu);
     for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) {
+        __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
         nr_finish();   // (the GPU may still read it)
         if (g_pools[i].fd) nr_pool_fd_del(g_pools[i].base, g_pools[i].size, g_pools[i].buf, g_pools[i].mem);   // (the game's pages back first)
         else { nrv.vkDestroyBuffer(N.dev, g_pools[i].buf, NULL); nrv.vkFreeMemory(N.dev, g_pools[i].mem, NULL); }
@@ -297,11 +303,14 @@ void nr_pool_del(const void *mem) {
     pthread_mutex_unlock(&g_pmu);
 }
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left) {
-    pthread_mutex_lock(&g_pmu);
+    uint64_t gen = __atomic_load_n(&g_pgen, __ATOMIC_ACQUIRE);
+    if (t_plast.gen == gen && addr - t_plast.base < t_plast.size) { uint64_t o = addr - t_plast.base; *b = t_plast.buf; *off = t_plast.shift + o; if (left) *left = t_plast.size - o; return 1; }
+    pthread_mutex_lock(&g_pmu); gen = __atomic_load_n(&g_pgen, __ATOMIC_ACQUIRE);
     int lo = 0, hi = g_npools - 1, hit = -1;
     while (lo <= hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pools[m].base <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
     int ok = hit >= 0 && addr < (uint64_t)(uintptr_t)g_pools[hit].base + g_pools[hit].size;
-    if (ok) { const pool_ent *p = &g_pools[hit]; uint64_t o = addr - (uint64_t)(uintptr_t)p->base; *b = p->buf; *off = p->shift + o; if (left) *left = p->size - o; }
+    if (ok) { const pool_ent *p = &g_pools[hit]; uint64_t o = addr - (uint64_t)(uintptr_t)p->base; *b = p->buf; *off = p->shift + o; if (left) *left = p->size - o;
+        t_plast.gen = gen; t_plast.base = (uint64_t)(uintptr_t)p->base; t_plast.size = p->size; t_plast.buf = p->buf; t_plast.shift = p->shift; }
     pthread_mutex_unlock(&g_pmu);
     return ok;
 }
