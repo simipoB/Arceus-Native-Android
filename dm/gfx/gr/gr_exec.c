@@ -139,25 +139,40 @@ static int pass_begin_raw(const p_clear_ds *cds) {
 // what it held from the frame before; only a map drawn in the frame just before is skipped, so it is never two frames old and a new map (a scene change) is
 // drawn at once. Its clears waiting or carried are dropped with it (done later, they would empty the old map) ----------
 static int g_rt_skip; static uint64_t g_shadow_skipped, g_shadow_drawn;
-static struct { const void *mem; uint64_t drawn, decided; int skip; } g_sm[8];
+static struct { const void *mem; uint64_t drawn, decided; int skip; } g_sm[16];
 static int shadow_target(const p_set_rt *rt) {   // (a depth-only format, as shadow maps use: the scene's depth targets carry stencil (D24S8); colour targets only of the map's size)
     const tex_t *d = rt->depth; if (!d || (d->d.target != NVN_TEXTURE_TARGET_2D && d->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) || d->d.width != d->d.height || d->d.width < 512) return 0;
     if (d->d.format != NVN_FORMAT_DEPTH16 && d->d.format != NVN_FORMAT_DEPTH24 && d->d.format != NVN_FORMAT_DEPTH32F) return 0;
     for (int i = 0; i < rt->n && i < 8; i++) if (rt->color[i] && (rt->color[i]->d.width != d->d.width || rt->color[i]->d.height != d->d.height)) return 0;   // (Scarlet sets one beside its map)
     return !(rt->has_dview && rt->dview.set_levels && rt->dview.base_level);   // (its top level)
 }
-int gr_rt_is_shadow(const p_set_rt *rt) { return rt && shadow_target(rt); }   // (gr_vk.c: a shadow map's passes take no place in the stores-left-out table, drawn or skipped, so the others keep theirs)
+// A reflection cube (Sword / Shield: two 128 x 128 cubes, each face's 8 levels filtered in a pass each, and two small ones, 108 of route 4's 185 target sets a
+//   frame; Legends: Arceus a 64 x 64 one, its six faces at once with 46 draws): every colour target the same square 2D array or cube texture of six layers (a
+//   multiple), 256 or under, any depth of its size. Skipped with the shadow maps (DM_GR_PROBE_HALF=0: never); its key is its texture
+static int probe_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_GR_PROBE_HALF"); m = !(e && !strcmp(e, "0")); } return m; }
+static const void *probe_target(const p_set_rt *rt) {
+    const tex_t *t = NULL; if (!probe_mode() || rt->n <= 0) return NULL;
+    for (int i = 0; i < rt->n && i < 8; i++) { const tex_t *c = rt->color[i]; if (!c) continue;
+        if (t ? c->mem != t->mem : (c->d.target != NVN_TEXTURE_TARGET_2D_ARRAY && c->d.target != NVN_TEXTURE_TARGET_CUBEMAP && c->d.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) ||
+            c->d.width != c->d.height || c->d.width > 256 || c->d.depth < 6 || c->d.depth % 6) return NULL;
+        t = c; }
+    if (!t || (rt->depth && (rt->depth->d.width != t->d.width || rt->depth->d.height != t->d.height))) return NULL;
+    return t->mem;
+}
+int gr_rt_is_shadow(const p_set_rt *rt) { return rt && (shadow_target(rt) || probe_target(rt)); }   // (gr_vk.c: a shadow map's passes take no place in the stores-left-out table, drawn or skipped, so the others keep theirs)
 static int shadow_skip(const p_set_rt *rt) {
     extern int nr_shadow_half(void) __attribute__((weak)); extern uint64_t nr_present_count(void) __attribute__((weak));
-    if (!nr_shadow_half || !nr_present_count || !shadow_target(rt)) return 0;
-    uint64_t f = nr_present_count() + 1; const void *mem = rt->depth->mem; int i, old = 0;
-    for (i = 0; i < 8 && g_sm[i].mem != mem; i++) if (g_sm[i].decided < g_sm[old].decided) old = i;
-    if (i == 8) { i = old; g_sm[i].mem = mem; g_sm[i].drawn = 0; g_sm[i].decided = (uint64_t)-1; }
+    if (!nr_shadow_half || !nr_present_count) return 0;
+    const void *mem = shadow_target(rt) ? rt->depth->mem : probe_target(rt); if (!mem) return 0;
+    int probe = mem != (rt->depth ? rt->depth->mem : NULL);
+    uint64_t f = nr_present_count() + 1; int i, old = 0;
+    for (i = 0; i < 16 && g_sm[i].mem != mem; i++) if (g_sm[i].decided < g_sm[old].decided) old = i;
+    if (i == 16) { i = old; g_sm[i].mem = mem; g_sm[i].drawn = 0; g_sm[i].decided = (uint64_t)-1; }
     if (g_sm[i].decided != f) { g_sm[i].decided = f; g_sm[i].skip = nr_shadow_half() && g_sm[i].drawn && g_sm[i].drawn + 1 == f;   // (drawn 0: never drawn yet)
         if (!g_sm[i].skip) g_sm[i].drawn = f;
         if (g_sm[i].skip) g_shadow_skipped++; else g_shadow_drawn++;
-        if (g_shadow_skipped == 1 && g_sm[i].skip) LOG("[gr] shadow map %ux%u drawn every other frame (the GPU over its budget: nr_shadow_half)", rt->depth->d.width, rt->depth->d.height); }
-    if (g_sm[i].skip) for (int j = 0; j < g_ncr; ) { if (CR[j].ds && CR[j].rt.depth && CR[j].rt.depth->mem == mem) CR[j] = CR[--g_ncr]; else j++; }   // (its carried clears go too)
+        if (g_sm[i].skip) { static int said[2]; if (!said[probe]++) LOG("[gr] %s drawn every other frame (the GPU over its budget: nr_shadow_half)", probe ? "reflection cubes" : "shadow maps"); } }
+    if (g_sm[i].skip) for (int j = 0; j < g_ncr; ) { if (CR[j].ds ? CR[j].rt.depth && CR[j].rt.depth->mem == mem : CR[j].rt.color[0] && CR[j].rt.color[0]->mem == mem) CR[j] = CR[--g_ncr]; else j++; }   // (its carried clears go too)
     return g_sm[i].skip;
 }
 static uint64_t g_rt_merged;
