@@ -191,6 +191,7 @@ int nr_st_skip_at(int pidx, int slot, const nr_img *x, uint32_t fmt) {
     return 0;
 }
 void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   // (at the pass's end: it drew x in that slot)
+    if (x && pidx < 0) { x->wr_p = 0; x->wr_skipped = 0; return; }   // (a pass with no place (gr: a shadow map): nothing of its drawing tracked)
     if (!x || pidx < 0 || slot < 0 || slot >= ST_S) return;
     x->wr_p = pidx + 1; x->wr_s = (uint8_t)slot; x->wr_skipped = (uint8_t)skipped;
     if (pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];

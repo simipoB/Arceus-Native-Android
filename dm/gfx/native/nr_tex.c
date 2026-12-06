@@ -756,18 +756,18 @@ static void grave_tick(void) {
     g_ngrave = k;
 }
 void nr_rp_drop_view_fbs(void);   // nr_rp.c: framebuffers holding views, to the graveyard (views are about to change)
-static int res_remake(nr_img *x, float f) {   // x made again at scale f, its content blitted over (level by level); 1 changed
+static int res_remake(nr_img *x, float f, VkCommandBuffer cb) {   // x made again at scale f, its content blitted over (level by level), recorded into cb (res_apply: one submission for all); 1 changed
     uint32_t nw = f < 1 ? (uint32_t)(x->lw * f + 0.5f) : x->lw, nh = f < 1 ? (uint32_t)(x->lh * f + 0.5f) : x->lh; if (!nw) nw = 1; if (!nh) nh = 1;
     if (nw == x->w && nh == x->h) return 0;
     tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem;
-    nr_img *n = img_make_ex(&tt, f, NULL); if (!n) return 0;   // (made outside any submission: its clear is done by now)
-    VkCommandBuffer cb = nr_once_begin(); nr_barrier_all(cb);
+    nr_img *n = img_make_ex(&tt, f, cb); if (!n) return 0;   // (its first layout and clear into cb, a barrier after them)
+    nr_barrier_all(cb);
     if (x->samples == 1) for (uint32_t l = 0; l < x->levels && l < n->levels; l++) {
         uint32_t sw = x->w >> l ? x->w >> l : 1, sh = x->h >> l ? x->h >> l : 1, dw = n->w >> l ? n->w >> l : 1, dh = n->h >> l ? n->h >> l : 1;
         VkImageBlit b = { { x->aspect, l, 0, x->layers }, { { 0, 0, 0 }, { (int32_t)sw, (int32_t)sh, 1 } }, { x->aspect, l, 0, x->layers }, { { 0, 0, 0 }, { (int32_t)dw, (int32_t)dh, 1 } } };
         VkFilter fl = x->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !nr_fmt_is_int(x->fmt) && fmt_linear(x->fmt) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, n->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, fl); }
-    nr_barrier_all(cb); nr_once_end(cb);
+    nr_barrier_all(cb);
     pthread_mutex_lock(&g_tmu);
     nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
     for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
@@ -800,7 +800,10 @@ void nr_img_undrop(nr_img *x) {
 }
 static void res_apply(float f) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    int n = 0; for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->elig && x->img) n += res_remake(x, f);
+    // one command buffer and one wait for every target (12-06: a submission and a wait each made Sword / Shield's 78 targets a 190-330 ms stall on the S25+)
+    VkCommandBuffer cb = nr_once_begin();
+    int n = 0; for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->elig && x->img) n += res_remake(x, f, cb);
+    nr_once_end(cb);
     if (n) nr_rp_drop_view_fbs();
     clock_gettime(CLOCK_MONOTONIC, &b);
     NLOG("resolution scale: now %d %% (%d targets made again in %.1f ms)", (int)(f * 100 + 0.5f), n, (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);

@@ -146,6 +146,7 @@ static int shadow_target(const p_set_rt *rt) {   // (a depth-only format, as sha
     for (int i = 0; i < rt->n && i < 8; i++) if (rt->color[i] && (rt->color[i]->d.width != d->d.width || rt->color[i]->d.height != d->d.height)) return 0;   // (Scarlet sets one beside its map)
     return !(rt->has_dview && rt->dview.set_levels && rt->dview.base_level);   // (its top level)
 }
+int gr_rt_is_shadow(const p_set_rt *rt) { return rt && shadow_target(rt); }   // (gr_vk.c: a shadow map's passes take no place in the stores-left-out table, drawn or skipped, so the others keep theirs)
 static int shadow_skip(const p_set_rt *rt) {
     extern int nr_shadow_half(void) __attribute__((weak)); extern uint64_t nr_present_count(void) __attribute__((weak));
     if (!nr_shadow_half || !nr_present_count || !shadow_target(rt)) return 0;
