@@ -46,6 +46,9 @@ static int qt_settings(int game, int tier, struct qt_set *out) {
     out[n++] = (struct qt_set){ "DM_NR_ANISO_MIN", tier == QT_TOP ? "8" : tier == QT_MID ? "4" : "2" };
     // the native renderer records the frame's commands on 2 worker threads (nr_mt.c DM_NR_MT): S25+ 12-06, Scarlet field 207 -> 298 frames in 10 s, GPU 28.4 -> 23.8 ms
     out[n++] = (struct qt_set){ "DM_NR_MT", "2" };
+    // Scarlet / Violet: the game's fence waits end a submission early (hle_nvn.c DM_NVN_SYNC_LAG), so it builds the next frame while the GPU draws this one:
+    //   S25+ 12-06, field 0/18 -> 18/18 windows locked at 30; walking and turning the camera showed nothing wrong. Battles not checked yet
+    if (game == QT_PALDEA) out[n++] = (struct qt_set){ "DM_NVN_SYNC_LAG", "1" };
     if (tier == QT_TOP) return n;
     int low = tier == QT_LOW;
     switch (game) {
