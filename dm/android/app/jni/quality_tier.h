@@ -1,20 +1,7 @@
-// Quality tier at start: the game-side quality settings (the loader's start-up patches) chosen by the phone's tier, so a mid or low phone gets the lighter
-// shadows / reflections / draw distance without anyone picking Lowest. Before, they were set only by hand (env.txt, Settings -> Graphics) or by the fps guard
-// after a phone had already missed 30 (android_main.c lock30_lite).
-//   The tier: the chip's profile (android_main.c profile_of: sd8 top; sd8old, sd7, high, mid: mid; sd6, low: low; an unknown chip top, as before), the memory
-//   (under 5.5 GB: low, under 7.5 GB: at least mid, the same steps as device_profile) and the Graphics level (Lowest: low; Low: at least mid; High: top).
-//   What each tier sets, per game (phone figures, Sword / Shield field on an S25+ 11-25: 16.4 ms of GPU a frame, of it the 1024 x 1024 shadow map 1.7 ms):
-//     Sword / Shield     mid: shadows low (512 x 512 maps), draw distance 85 %     low: shadows lowest (512, the near cascade only), draw distance 75 %
-//     Legends: Arceus    mid: screen-space reflections off                         low: also one shadow cascade and 512 shadow maps
-//     Scarlet / Violet   mid: one shadow cascade                                   low: also the game's dynamic resolution down to 0.5 x 0.5
-//     every game         mid: large packaged textures (long side 1024+) from their second mip level (DM_NR_TEX_LOD, nr: a quarter of their memory and reads)
-//                        low: the same from 512 up
-//   Each only where the setting is unset (the player's own value, from env.txt, wins; the Galar menu's Normal is written as "normal" for that reason), or, on the low
-//   tier, where the fps guard set it (DM_LITE_AUTO=1). DM_QUALITY_TIER=0 turns this off; =top / mid / low forces a tier.
-//   every tier: anisotropic filtering of at least 8x (top) / 4x (mid) / 2x (low) on mip-mapped textures (DM_NR_ANISO_MIN), and command recording on 2 worker
-//   threads (DM_NR_MT=2)
-//   The S25+ (SM8750, 12 GB) is top: no game-side setting changes there; only the anisotropy floor, the recording threads and the automatic resolution (qt_res_settings), which stays at 100 % while the GPU keeps up.
-// Test: tests/t_quality_tier.c
+// Quality tier at start: game-side quality settings chosen by the phone's tier (chip profile, memory, Graphics level), each only where the player left it unset.
+//   mid / low: lighter shadows, reflections, draw distance and textures per game; every tier: an anisotropy floor and the automatic resolution.
+//   Measured only on the S25+ (sd8): the recording threads and Scarlet / Violet's fence lag, so they go on there and nowhere else for now.
+//   DM_QUALITY_TIER=0 turns this off; =top / mid / low forces a tier. Test: tests/t_quality_tier.c
 #ifndef QUALITY_TIER_H
 #define QUALITY_TIER_H
 #include <string.h>
@@ -39,16 +26,16 @@ static int qt_force(const char *e) {
     return -2;
 }
 struct qt_set { const char *env, *val; };
-// The settings for a game at a tier, into out (at most 8); returns how many
-static int qt_settings(int game, int tier, struct qt_set *out) {
+// The settings for a game at a tier, into out (at most 8); returns how many. sd8: the chip's profile is sd8 (the only one the two measured settings ran on)
+static int qt_settings(int game, int tier, int sd8, struct qt_set *out) {
     int n = 0;
     // anisotropic filtering at least 8x on top, 4x on mid, 2x on low (nr_tex.c DM_NR_ANISO_MIN: the games ask for little; distant ground and paths stay sharp)
     out[n++] = (struct qt_set){ "DM_NR_ANISO_MIN", tier == QT_TOP ? "8" : tier == QT_MID ? "4" : "2" };
-    // the native renderer records the frame's commands on 2 worker threads (nr_mt.c DM_NR_MT): S25+ 12-06, Scarlet field 207 -> 298 frames in 10 s, GPU 28.4 -> 23.8 ms
-    out[n++] = (struct qt_set){ "DM_NR_MT", "2" };
-    // Scarlet / Violet: the game's fence waits end a submission early (hle_nvn.c DM_NVN_SYNC_LAG), so it builds the next frame while the GPU draws this one:
-    //   S25+ 12-06, field 0/18 -> 18/18 windows locked at 30; walking and turning the camera showed nothing wrong. Battles not checked yet
-    if (game == QT_PALDEA) out[n++] = (struct qt_set){ "DM_NVN_SYNC_LAG", "1" };
+    // S25+ only so far: 2 recording threads (nr_mt.c DM_NR_MT) and, in Scarlet / Violet, the fence lag (hle_nvn.c DM_NVN_SYNC_LAG; battles not checked yet)
+    if (sd8 && tier == QT_TOP) {
+        out[n++] = (struct qt_set){ "DM_NR_MT", "2" };
+        if (game == QT_PALDEA) out[n++] = (struct qt_set){ "DM_NVN_SYNC_LAG", "1" };
+    }
     if (tier == QT_TOP) return n;
     int low = tier == QT_LOW;
     switch (game) {

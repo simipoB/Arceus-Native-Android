@@ -7,7 +7,7 @@ static int checks, fails;
 #define CHECK(c, s) do { checks++; int ok_ = !!(c); fails += !ok_; printf("%s %s\n", ok_ ? "✓" : "✗", s); } while (0)
 
 static int has(int game, int tier, const char *env, const char *val) {
-    struct qt_set s[8]; int n = qt_settings(game, tier, s);
+    struct qt_set s[8]; int n = qt_settings(game, tier, 1, s);
     for (int i = 0; i < n; i++) if (!strcmp(s[i].env, env)) return !strcmp(s[i].val, val);
     return 0;
 }
@@ -35,19 +35,20 @@ int main(void) {
     CHECK(qt_force("top") == QT_TOP && qt_force("mid") == QT_MID && qt_force("low") == QT_LOW, "forced tiers");
     // settings
     struct qt_set s[8];
-    CHECK(qt_settings(QT_GALAR, QT_TOP, s) == 2 && qt_settings(QT_ARCEUS, QT_TOP, s) == 2 && qt_settings(QT_PALDEA, QT_TOP, s) == 3, "top: the anisotropy floor and the recording threads, every game (and the fence lag in Scarlet / Violet)");
+    CHECK(qt_settings(QT_GALAR, QT_TOP, 1, s) == 2 && qt_settings(QT_ARCEUS, QT_TOP, 1, s) == 2 && qt_settings(QT_PALDEA, QT_TOP, 1, s) == 3, "top sd8: the anisotropy floor and the recording threads (and the fence lag in Scarlet / Violet)");
+    CHECK(qt_settings(QT_GALAR, QT_TOP, 0, s) == 1 && qt_settings(QT_ARCEUS, QT_TOP, 0, s) == 1 && qt_settings(QT_PALDEA, QT_TOP, 0, s) == 1, "top, other chip: only the anisotropy floor");
     for (int g = QT_GALAR; g <= QT_PALDEA; g++) CHECK(has(g, QT_TOP, "DM_NR_ANISO_MIN", "8") && has(g, QT_MID, "DM_NR_ANISO_MIN", "4") && has(g, QT_LOW, "DM_NR_ANISO_MIN", "2"), "anisotropy floor: top 8, mid 4, low 2");
-    for (int g = QT_GALAR; g <= QT_PALDEA; g++) for (int t = QT_TOP; t <= QT_LOW; t++) CHECK(has(g, t, "DM_NR_MT", "2"), "recording threads: 2 on every tier");
-    for (int t = QT_TOP; t <= QT_LOW; t++) CHECK(has(QT_PALDEA, t, "DM_NVN_SYNC_LAG", "1") && !has(QT_GALAR, t, "DM_NVN_SYNC_LAG", "1") && !has(QT_ARCEUS, t, "DM_NVN_SYNC_LAG", "1"), "fence lag: Scarlet / Violet only, every tier");
+    for (int g = QT_GALAR; g <= QT_PALDEA; g++) CHECK(has(g, QT_TOP, "DM_NR_MT", "2") && !has(g, QT_MID, "DM_NR_MT", "2") && !has(g, QT_LOW, "DM_NR_MT", "2"), "recording threads: top sd8 only");
+    CHECK(has(QT_PALDEA, QT_TOP, "DM_NVN_SYNC_LAG", "1") && !has(QT_PALDEA, QT_MID, "DM_NVN_SYNC_LAG", "1") && !has(QT_PALDEA, QT_LOW, "DM_NVN_SYNC_LAG", "1") && !has(QT_GALAR, QT_TOP, "DM_NVN_SYNC_LAG", "1") && !has(QT_ARCEUS, QT_TOP, "DM_NVN_SYNC_LAG", "1"), "fence lag: Scarlet / Violet, top sd8 only");
     CHECK(has(QT_GALAR, QT_MID, "DM_SHADOWS", "low") && has(QT_GALAR, QT_MID, "DM_DRAW_DIST", "85"), "Sword / Shield mid: shadows low, draw 85 %");
     CHECK(has(QT_GALAR, QT_LOW, "DM_SHADOWS", "lowest") && has(QT_GALAR, QT_LOW, "DM_DRAW_DIST", "75"), "Sword / Shield low: shadows lowest, draw 75 %");
-    CHECK(qt_settings(QT_ARCEUS, QT_MID, s) == 5 && has(QT_ARCEUS, QT_MID, "DM_ARC_SSR", "0") && !has(QT_ARCEUS, QT_MID, "DM_ARC_CASCADES", "1"), "Arceus mid: SSR off (and the textures)");
+    CHECK(qt_settings(QT_ARCEUS, QT_MID, 1, s) == 4 && has(QT_ARCEUS, QT_MID, "DM_ARC_SSR", "0") && !has(QT_ARCEUS, QT_MID, "DM_ARC_CASCADES", "1"), "Arceus mid: SSR off (and the textures)");
     CHECK(has(QT_ARCEUS, QT_LOW, "DM_ARC_SSR", "0") && has(QT_ARCEUS, QT_LOW, "DM_ARC_CASCADES", "1") && has(QT_ARCEUS, QT_LOW, "DM_ARC_SHADOW", "512"), "Arceus low: SSR off, 1 cascade, 512");
-    CHECK(qt_settings(QT_PALDEA, QT_MID, s) == 6 && has(QT_PALDEA, QT_MID, "DM_PAL_CASCADES", "1"), "Scarlet / Violet mid: one cascade (and the textures)");
+    CHECK(qt_settings(QT_PALDEA, QT_MID, 1, s) == 4 && has(QT_PALDEA, QT_MID, "DM_PAL_CASCADES", "1"), "Scarlet / Violet mid: one cascade (and the textures)");
     for (int g = QT_GALAR; g <= QT_PALDEA; g++) {
         CHECK(has(g, QT_MID, "DM_NR_TEX_LOD", "1") && has(g, QT_MID, "DM_NR_TEX_LOD_MIN", "1024"), "mid: textures from the second level, 1024 up");
         CHECK(has(g, QT_LOW, "DM_NR_TEX_LOD", "1") && has(g, QT_LOW, "DM_NR_TEX_LOD_MIN", "512"), "low: textures from the second level, 512 up");
-        CHECK(qt_settings(g, QT_LOW, s) <= 8, "at most 8 settings"); }
+        CHECK(qt_settings(g, QT_LOW, 1, s) <= 8, "at most 8 settings"); }
     CHECK(has(QT_PALDEA, QT_LOW, "DM_PAL_CASCADES", "1") && has(QT_PALDEA, QT_LOW, "DM_PAL_DYNRES_MIN", "0.5"), "Scarlet / Violet low: one cascade, dynres 0.5");
     // automatic resolution
     { struct qt_set r[4]; int k;
