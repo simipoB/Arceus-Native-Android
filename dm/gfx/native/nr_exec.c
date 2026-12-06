@@ -475,8 +475,10 @@ static int desc_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, nr_prog *pr) {
         if (gfx) { D.ph = h; D.pl = pr->pl; D.ok |= D_PH; D.set = VK_NULL_HANDLE; }
         return 1;
     }
+    uint32_t offs[64]; int nd = 0;
+    if (pr->dyn && (nd = nr_dyn_fix(pr, WR.w, WR.n, offs)) < 0) { NRED_ONCE(216, "a program's uniform buffers do not match its dynamic layout: left out"); WR.n = 0; return 0; }   // (DM_NR_DYNUBO)
     VkDescriptorSet set = desc_commit(pr->dsl); if (!set) return 0;
-    if (!gfx || set != D.set || pr->pl != D.pl) { nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, 0, NULL); if (gfx) { D.set = set; D.pl = pr->pl; D.ok &= ~(uint32_t)D_PH; } }
+    if (!gfx || nd || set != D.set || pr->pl != D.pl) { nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, (uint32_t)nd, offs); if (gfx) { D.set = set; D.pl = pr->pl; D.ok &= ~(uint32_t)D_PH; } }
     return 1;
 }
 

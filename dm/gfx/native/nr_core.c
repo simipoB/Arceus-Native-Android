@@ -465,8 +465,8 @@ VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l) {
         if (s->ndp == 64) { NRED_ONCE(2, "descriptor pools full in one submission"); return VK_NULL_HANDLE; }
         VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768 },
             { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 4096 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096 },
-            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 2048 } };
-        VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = sizeof ps / sizeof *ps, .pPoolSizes = ps };
+            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 2048 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 } };
+        VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = sizeof ps / sizeof *ps - (nr_dynubo_on() ? 0 : 1), .pPoolSizes = ps };
         if (nrv.vkCreateDescriptorPool(N.dev, &pci, NULL, &s->dp[s->ndp])) return VK_NULL_HANDLE;
         s->ndp++;
     }

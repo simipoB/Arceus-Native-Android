@@ -48,8 +48,8 @@ static PFN_vkResetDescriptorPool p_vkResetDescriptorPool;
 static int dpool_new(void) {
     VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 * 16 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 * 8 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096 * 24 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 * 4 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096 * 4 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 4096 * 2 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096 * 2 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4096 * 2 } };
-    VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = sizeof ps / sizeof ps[0], .pPoolSizes = ps };
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096 * 2 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4096 * 2 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096 * 16 } };
+    VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096, .poolSizeCount = sizeof ps / sizeof ps[0] - (nr_dynubo_on() ? 0 : 1), .pPoolSizes = ps };
     if (g_ndpool == 256) { NRED_ONCE(208, "DM_GR=2: 256 descriptor pools, all in use"); return -1; }
     VkDescriptorPool p = VK_NULL_HANDLE;
     if (nrv.vkCreateDescriptorPool(N.dev, &ci, NULL, &p) != VK_SUCCESS) return -1;
@@ -186,7 +186,7 @@ static VkCommandBuffer PRI(void) { return g_nr_sub ? g_nr_sub->cb : VK_NULL_HAND
 int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
-static struct { int open, rp, pidx, stw, narrow; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
+static struct { int open, rp, pidx, stw, narrow, dsw, dsr; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
                 float scx, scy; int scaled; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -274,6 +274,7 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     if (cds && cds->depth_mask) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
     if (cds && cds->stencil_mask) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = (VkClearDepthStencilValue){ cds->depth, (uint32_t)cds->stencil }; }
     if (P.ax[8] && ((P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))) nr_img_read(P.ax[8]);
+    P.dsw = (P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR); P.dsr = 0;   // (gr_vk_hazard: depth / stencil written in this pass, sampled in it)
     if (P.ax[8] && nr_st_skip_at(P.pidx, 8, P.ax[8], P.dfmt)) { da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[8] = 1; }
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = gr_vk_inline() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
@@ -297,9 +298,10 @@ void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8);
 int gr_vk_inline(void);
 int gr_vk_inline(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_INLINE"); v = !(e && !strcmp(e, "0")) && !getenv("DM_GR_CACHE") && !getenv("DM_GR_NVN_CACHE");
     NLOG("[gr] passes: %s", v ? "draws recorded inline into the primary (DM_GR_INLINE=0: a secondary per pass)" : "a secondary per pass"); } return v; }
+static uint32_t g_c_epoch;   // (each pass's gr_vk_cb: its sets are its own, so wg_draw's set table holds the current one's only)
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
-    dc_forget();
+    dc_forget(); g_c_epoch++;
     if (gr_vk_inline()) { gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
         c->cb = PRI(); c->prim = 1; gr_vk_live++; return c; }
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
@@ -350,8 +352,10 @@ void gr_crash_note(void) {
 enum { WGMAX = 320 };
 static struct { VkWriteDescriptorSet w[WGMAX]; VkDescriptorBufferInfo bi[WGMAX]; VkDescriptorImageInfo ii[WGMAX]; VkBufferView bv[WGMAX]; uint32_t n; } WG;
 static void wg_commit(VkCommandBuffer cb, VkPipelineBindPoint bp, nr_prog *pr, VkDescriptorSet set) {
+    uint32_t offs[64]; int nd = 0;
+    if (pr->dyn && (nd = nr_dyn_fix(pr, WG.w, WG.n, offs)) < 0) { NRED_ONCE(215, "DM_GR=2: a program's uniform buffers do not match its dynamic layout: left out"); WG.n = 0; return; }
     if (pr->push) { if (WG.n) nrv.vkCmdPushDescriptorSetKHR(cb, bp, pr->pl, 0, WG.n, WG.w); }
-    else { if (WG.n) nrv.vkUpdateDescriptorSets(N.dev, WG.n, WG.w, 0, NULL); nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, 0, NULL); }
+    else { if (WG.n) nrv.vkUpdateDescriptorSets(N.dev, WG.n, WG.w, 0, NULL); nrv.vkCmdBindDescriptorSets(cb, bp, pr->pl, 0, 1, &set, (uint32_t)nd, offs); }
     WG.n = 0;
 }
 // ---------- A draw whose shaders write a storage buffer at an offset the device cannot bind (64-byte alignment on stock Adreno): before, bound to zeros under gr (the
@@ -541,20 +545,37 @@ int gr_vk_sgsr(const p_set_rt *rt, const gr_draw_state *S, const gr_bindings *B,
 //   Scarlet's field lighting reads targets of the pass it draws in; without the pass ending (its stores, a barrier, the next pass loading them) the read saw
 //   nothing written yet on the S25+ and the 3D world came out black under gr while the native renderer drew it. 1: the caller ends the pass before the draw ----------
 static uint64_t g_hazards;
+// A draw that samples the open pass's own depth / stencil target and writes neither, in a pass where nothing has written them (loaded, not cleared, no draw or clear
+//   wrote them): the pass stays open (Vulkan: a feedback loop is valid while no command of the pass writes that subresource, VUID-vkCmdDraw-None-06538 / 06539; the
+//   targets are GENERAL; memory holds what the last pass stored). Once one has, a later draw or clear that writes them ends the pass first. Scarlet's decals
+//   (fs bcb66d87: texelFetch of depth and stencil at gl_FragCoord) ended a pass each, 26 of 29 hazard ends in the field. DM_GR_DSREAD=0: always ends, as before
+static int dsread_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_DSREAD"); v = !(e && !strcmp(e, "0")); } return v; }
+static int draw_writes_ds(const gr_draw_state *S) {
+    if (P.hd && S->ds.dt && S->ds.dw) return 1;
+    if (P.hs && S->ds.st) { const unsigned op[2][3] = { { S->ds.fail_f, S->ds.zfail_f, S->ds.zpass_f }, { S->ds.fail_b, S->ds.zfail_b, S->ds.zpass_b } };
+        for (int f = 0; f < 2; f++) if (S->st_wmask[f] & 0xff) for (int j = 0; j < 3; j++) if (op[f][j] != NVN_STENCIL_OP_KEEP) return 1; }
+    return 0;
+}
+void gr_vk_ds_wrote(const gr_draw_state *S) { if (P.open && draw_writes_ds(S)) P.dsw = 1; }   // (gr_vk_draw: after the draw is in)
+int gr_vk_ds_sampled(void) { return P.open && P.dsr; }   // (gr_exec.c: a depth / stencil clear must end the pass first)
+uint64_t g_gr_dsread_kept;
 int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
     static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; }
     if (!P.open || !m) return 0;
+    if (P.dsr && draw_writes_ds(S) && m == 2) return 1;   // (the pass samples its depth / stencil: this draw writes them, so it ends first)
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
     nr_prog *pr = nr_prog_get(g); if (!pr) return 0;
-    static gr_vk_cb scratch;
+    static gr_vk_cb scratch; int dsr = 0;
     for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
         for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i];
             if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
             int tid = res_tid_gr(&scratch, B, st, r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL; if (!x) continue;
             for (int k = 0; k < 9; k++) if (P.ax[k] && (P.ax[k] == x || P.ax[k]->mem == x->mem)) {
+                if (k == 8 && m == 2 && dsread_on() && !P.dsw && !draw_writes_ds(S)) { dsr = 1; continue; }   // (read only: the pass stays open, above)
                 { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) NLOG("[gr] hazard %llu: slot %d, %s", (unsigned long long)g_hazards + 1, k, r->name); }
                 if (!g_hazards++) NLOG("[gr] a draw reads an image the open pass draws into (slot %d, %s): %s", k, r->name, m == 2 ? "the pass ends first" : "left as it is (DM_NR_HAZARD=log)");
                 return m == 2; } } }
+    if (dsr) { P.dsr = 1; g_gr_dsread_kept++; }
     return 0;
 }
 
@@ -596,11 +617,49 @@ static VkRect2D scissor_rect(const gr_draw_state *S) {
 static struct { VkCommandBuffer cb; uint32_t gen; VkPipeline pipe; VkViewport v; VkRect2D sc; float bias[3], bc[4]; uint32_t st[6]; int st_ok, v_ok, sc_ok, bb_ok;
                 VkBuffer vb[17]; VkDeviceSize vo[17]; uint32_t vb_ok; VkBuffer ib; VkDeviceSize io; int it; uint64_t skipped, sent; } DC;
 static int dedup_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_DEDUP"); v = !(e && !strcmp(e, "0")); } return v; }
-static void dc_forget(void) { DC.cb = VK_NULL_HANDLE; }
+// A draw's descriptors (WG) the same as the draw before's, with the same layout, in the same command buffer: not pushed again, or the set the last draw bound kept
+//   (no set allocated, written or bound). Most of Scarlet's draws push the same few buffers and textures as the one before; push descriptors were the Adreno
+//   driver's own largest named entry in the S25+ profile, and its allocations under them a large part of libc's 18 %. Forgotten with DC (pass begin / end, secondary)
+typedef struct { uint32_t b, t; uint64_t x, y, z; } wg_key;
+static struct { int ok, push, nd; VkPipelineLayout pl; VkDescriptorSet set; uint32_t n, offs[64]; wg_key k[2][WGMAX]; int cur; uint64_t skipped, sent, rebound, cached; } WM;
+static void dc_forget(void) { DC.cb = VK_NULL_HANDLE; WM.ok = 0; }
 static void dc_take(VkCommandBuffer cb) {   // (a new command buffer or pass: nothing known)
     if (DC.cb == cb && DC.gen == g_nr_cbgen && dedup_on()) return;
-    uint64_t sk = DC.skipped, se = DC.sent; memset(&DC, 0, sizeof DC); DC.skipped = sk; DC.sent = se; DC.cb = cb; DC.gen = g_nr_cbgen;
+    uint64_t sk = DC.skipped, se = DC.sent; memset(&DC, 0, sizeof DC); DC.skipped = sk; DC.sent = se; DC.cb = cb; DC.gen = g_nr_cbgen; WM.ok = 0;
 }
+// the draw's writes (made with no set) committed: 1 bound, 0 no set could be had
+static int wg_draw(gr_vk_cb *c, VkCommandBuffer cb, nr_prog *pr) {
+    int nk = WM.cur ^ 1; wg_key *k = WM.k[nk]; uint32_t n = WG.n, offs[64]; int nd = 0;
+    if (pr->dyn && (nd = nr_dyn_fix(pr, WG.w, n, offs)) < 0) { NRED_ONCE(215, "DM_GR=2: a program's uniform buffers do not match its dynamic layout: left out"); WG.n = 0; return 0; }
+    for (uint32_t i = 0; i < n; i++) { const VkWriteDescriptorSet *w = &WG.w[i]; wg_key e = { w->dstBinding, (uint32_t)w->descriptorType, 0, 0, 0 };
+        if (w->pBufferInfo) { e.x = (uint64_t)(uintptr_t)w->pBufferInfo->buffer; e.y = w->pBufferInfo->offset; e.z = w->pBufferInfo->range; }
+        else if (w->pImageInfo) { e.x = (uint64_t)(uintptr_t)w->pImageInfo->sampler; e.y = (uint64_t)(uintptr_t)w->pImageInfo->imageView; e.z = (uint64_t)w->pImageInfo->imageLayout; }
+        else if (w->pTexelBufferView) e.x = (uint64_t)(uintptr_t)*w->pTexelBufferView;
+        k[i] = e; }
+    WG.n = 0;
+    if (WM.ok && dedup_on() && WM.pl == pr->pl && WM.push == pr->push && WM.n == n && !memcmp(WM.k[WM.cur], k, n * sizeof *k)) {
+        if (nd && (WM.nd != nd || memcmp(WM.offs, offs, (size_t)nd * 4))) {   // (the same descriptors, other offsets: the set bound again with them)
+            nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &WM.set, (uint32_t)nd, offs); memcpy(WM.offs, offs, (size_t)nd * 4); WM.nd = nd; WM.rebound++; DC.sent++; }
+        else { WM.skipped++; DC.skipped++; }
+        return 1; }
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!pr->push) {   // (a set this pass made already with these descriptors: bound again, not made; DM_GR_DEDUP=0: always made)
+        static struct { uint64_t h; uint32_t epoch, n; VkDescriptorSetLayout dsl; VkDescriptorSet set; } T[1024];
+        uint64_t h = 1469598103934665603ull ^ (uint64_t)(uintptr_t)pr->dsl; const uint64_t *q = (const uint64_t *)k;
+        for (size_t i = 0; i < n * sizeof *k / 8; i++) { h = (h ^ q[i]) * 1099511628211ull; h ^= h >> 29; }
+        unsigned t = (unsigned)(h ^ h >> 32) & 1023;
+        if (dedup_on() && T[t].set && T[t].epoch == g_c_epoch && T[t].h == h && T[t].n == n && T[t].dsl == pr->dsl) { set = T[t].set; WM.cached++; }
+        else { if (!(set = cb_set(c, pr->dsl))) { WM.ok = 0; return 0; } for (uint32_t i = 0; i < n; i++) WG.w[i].dstSet = set;
+               if (n) nrv.vkUpdateDescriptorSets(N.dev, n, WG.w, 0, NULL); T[t].h = h; T[t].epoch = g_c_epoch; T[t].n = n; T[t].dsl = pr->dsl; T[t].set = set; }
+        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, 1, &set, (uint32_t)nd, offs); }
+    else if (n) nrv.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->pl, 0, n, WG.w);
+    WM.cur = nk; WM.n = n; WM.pl = pr->pl; WM.push = pr->push; WM.set = set; WM.ok = 1; WM.nd = nd; if (nd) memcpy(WM.offs, offs, (size_t)nd * 4); WM.sent++; DC.sent++;
+    return 1;
+}
+uint64_t gr_vk_desc_skipped(void); uint64_t gr_vk_desc_skipped(void) { return WM.skipped; }
+uint64_t gr_vk_desc_sent(void); uint64_t gr_vk_desc_sent(void) { return WM.sent; }
+uint64_t gr_vk_desc_rebound(void); uint64_t gr_vk_desc_rebound(void) { return WM.rebound; }
+uint64_t gr_vk_desc_cached(void); uint64_t gr_vk_desc_cached(void) { return WM.cached; }
 uint64_t gr_vk_dedup_skipped(void); uint64_t gr_vk_dedup_skipped(void) { return DC.skipped; }
 uint64_t gr_vk_dedup_sent(void); uint64_t gr_vk_dedup_sent(void) { return DC.sent; }
 static long g_dn, g_why_lo = -2, g_why_hi;   // (DM_GR_DRAWWHY=lo-hi, diagnosis: for those draws (counted from 1), the gr_vk.c line that left each out)
@@ -666,11 +725,10 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
           .nsets = (uint32_t)c->nsets, .ibuf = di ? di->ibuf : 0, .stage = 1 }; }
     VkCommandBuffer cb = c->cb; dc_take(cb);
     if (DC.pipe != pipe) { nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); DC.pipe = pipe; DC.sent++; } else DC.skipped++;
-    VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : cb_set(c, pr->dsl);
-    if (!set && !pr->push) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); GRET0; }
     g_nr_sgsr_bind = !P.scaled && nr_sgsr_on && nr_sgsr_on() && nr_res_on();   // (DM_NR_SGSR: scaled images read through their upscaled twins, gr_vk_sgsr)
     gr_sup(c, B, pr, 0);
-    WG.n = 0; for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, set); g_gsup_b = VK_NULL_HANDLE; g_nr_sgsr_bind = 0; wg_commit(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr, set);
+    WG.n = 0; for (int st = 0; st < 5; st++) stage_writes(c, B, pr->sh[st], st, VK_NULL_HANDLE); g_gsup_b = VK_NULL_HANDLE; g_nr_sgsr_bind = 0;   // (the set, when one is needed: wg_draw)
+    if (!wg_draw(c, cb, pr)) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); GRET0; }
     float vx = 0, vy = 0, vw = (float)P.w, vh = (float)P.h; if (S->nvp > 0) { vx = S->vp[0][0]; vy = S->vp[0][1]; vw = S->vp[0][2]; vh = S->vp[0][3]; if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; } }
     float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
@@ -736,6 +794,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
+    gr_vk_ds_wrote(S);
     return 1;
 }
 void gr_vk_clear(gr_vk_cb *c, const gr_draw_state *S, const p_clear_color *cc, const p_clear_ds *cd) {
@@ -744,7 +803,7 @@ void gr_vk_clear(gr_vk_cb *c, const gr_draw_state *S, const p_clear_color *cc, c
     VkClearAttachment a; memset(&a, 0, sizeof a);
     if (cc) { if (cc->index < 0 || cc->index >= P.ncolor || !P.cfmt[cc->index]) return; a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; a.colorAttachment = (uint32_t)cc->index; a.clearValue.color = clear_color(P.cfmt[cc->index], cc->rgba); }
     else if (cd) { VkImageAspectFlags asp = (cd->depth_mask && P.hd ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (cd->stencil_mask && P.hs ? VK_IMAGE_ASPECT_STENCIL_BIT : 0); if (!asp) return;
-        a.aspectMask = asp; a.clearValue.depthStencil = (VkClearDepthStencilValue){ cd->depth, (uint32_t)cd->stencil }; }
+        a.aspectMask = asp; a.clearValue.depthStencil = (VkClearDepthStencilValue){ cd->depth, (uint32_t)cd->stencil }; P.dsw = 1; }
     else return;
     VkClearRect cr = { rc, 0, P.layers };
     nrv.vkCmdClearAttachments(c->cb, 1, &a, 1, &cr);

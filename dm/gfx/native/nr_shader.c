@@ -245,6 +245,50 @@ static VkDescriptorType desc_type(int kind) {
     return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 }
 static nr_prog *g_progs[1024];
+static int dynubo_on(void);
+// Programs whose set has the same bindings (and push flag, capture constants) share one set layout and pipeline layout: their sets are then compatible, so a draw
+//   of another program with the same kinds of resources can keep the set the draw before bound (gr_vk.c wg_draw). Layouts are never destroyed (programs are not)
+typedef struct lay_ent { uint64_t h; uint32_t n; int push, tf, dyn; VkDescriptorSetLayoutBinding *b; VkDescriptorSetLayout dsl; VkPipelineLayout pl; struct lay_ent *next; } lay_ent;
+static lay_ent *g_lay[512]; static pthread_mutex_t g_lay_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t lay_hash(const VkDescriptorSetLayoutBinding *b, uint32_t n, const nr_prog *o) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)(o->push * 3 + o->tf * 5 + o->dyn * 7);
+    for (uint32_t i = 0; i < n; i++) { uint64_t v = (uint64_t)b[i].binding | (uint64_t)b[i].descriptorType << 16 | (uint64_t)b[i].descriptorCount << 32 | (uint64_t)b[i].stageFlags << 48; h = (h ^ v) * 1099511628211ull; h ^= h >> 31; }
+    return h;
+}
+static int lay_same(const lay_ent *e, const VkDescriptorSetLayoutBinding *b, uint32_t n, const nr_prog *o) {
+    if (e->n != n || e->push != o->push || e->tf != o->tf || e->dyn != o->dyn) return 0;
+    for (uint32_t i = 0; i < n; i++) if (e->b[i].binding != b[i].binding || e->b[i].descriptorType != b[i].descriptorType || e->b[i].descriptorCount != b[i].descriptorCount || e->b[i].stageFlags != b[i].stageFlags) return 0;
+    return 1;
+}
+static int share_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_LAYSHARE"); v = !(e && !strcmp(e, "0")); } return v; }
+static int layout_shared(const VkDescriptorSetLayoutBinding *b, uint32_t n, nr_prog *o) {
+    if (!share_on()) return 0;
+    uint64_t h = lay_hash(b, n, o); int got = 0;
+    pthread_mutex_lock(&g_lay_mu);
+    for (lay_ent *e = g_lay[h & 511]; e; e = e->next) if (e->h == h && lay_same(e, b, n, o)) { o->dsl = e->dsl; o->pl = e->pl; got = 1; break; }
+    pthread_mutex_unlock(&g_lay_mu); return got;
+}
+static void layout_keep(const VkDescriptorSetLayoutBinding *b, uint32_t n, nr_prog *o) {
+    if (!share_on() || !o->dsl || !o->pl) return;
+    lay_ent *e = calloc(1, sizeof *e); if (!e) return; e->b = malloc((n ? n : 1) * sizeof *b); if (!e->b) { free(e); return; }
+    memcpy(e->b, b, n * sizeof *b); e->n = n; e->push = o->push; e->tf = o->tf; e->dyn = o->dyn; e->h = lay_hash(b, n, o); e->dsl = o->dsl; e->pl = o->pl;
+    pthread_mutex_lock(&g_lay_mu);
+    for (lay_ent *x = g_lay[e->h & 511]; x; x = x->next) if (x->h == e->h && lay_same(x, b, n, o)) { pthread_mutex_unlock(&g_lay_mu);   // (another thread's came first: ours stays private)
+        free(e->b); free(e); return; }
+    e->next = g_lay[e->h & 511]; g_lay[e->h & 511] = e; pthread_mutex_unlock(&g_lay_mu);
+}
+int nr_dynubo_on(void) { return dynubo_on(); }
+static int dynubo_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_DYNUBO"); v = e && atoi(e) > 0; } return v; }
+int nr_dyn_fix(const nr_prog *pr, VkWriteDescriptorSet *w, uint32_t n, uint32_t *offs) {
+    if (!pr->dyn) return 0;
+    for (int j = 0; j < pr->dyn; j++) offs[j] = 0;
+    for (uint32_t i = 0; i < n; i++) { if (w[i].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || !w[i].pBufferInfo) continue;
+        int lo = 0, hi = pr->dyn - 1, j = -1; while (lo <= hi) { int md = (lo + hi) / 2; if (pr->dynb[md] == w[i].dstBinding) { j = md; break; } if (pr->dynb[md] < w[i].dstBinding) lo = md + 1; else hi = md - 1; }
+        VkDescriptorBufferInfo *bi = (VkDescriptorBufferInfo *)w[i].pBufferInfo;   // (the caller's own array)
+        if (j < 0 || w[i].descriptorCount != 1 || bi->offset > 0xffffffffull) return -1;
+        offs[j] = (uint32_t)bi->offset; bi->offset = 0; w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; }
+    return pr->dyn;
+}
 // the program a draw runs: the shaders of the programs bound per stage (NVN binds programs to some stages only: a draw may combine several), made once per combination
 static nr_prog *prog_make(const prog_t *const bst[6]);
 static nr_prog *prog_for(nr_shader *const shin[6]);
@@ -290,15 +334,23 @@ static nr_prog *prog_for(nr_shader *const shin[6]) {
     o->tf = o->sh[0] && (o->sh[0]->tfmod || o->sh[0]->ptsmod);
     if (o->tf) for (int k = 0; k < 4 && n < 384; k++) if (o->sh[0]->tf_stride[k]) b[n++] = (VkDescriptorSetLayoutBinding){ NR_TF_BIND + (uint32_t)k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
     uint32_t nd = 0; for (uint32_t i = 0; i < n; i++) nd += b[i].descriptorCount;
-    o->push = N.maxpush && nd <= N.maxpush;   // (its descriptors pushed into the command buffer, no set: nr_exec.c desc_bind)
+    // DM_NR_DYNUBO=1: uniform buffers as dynamic ones. A draw then binds the set the draw before made (most of a frame's draws differ only in where their constants
+    //   are) with its offsets, rather than pushing or writing every descriptor again (gr_vk.c wg_commit, nr_exec.c desc_bind). Programs with more than the device's
+    //   limit of them stay as before
+    { uint32_t nu = 0; for (uint32_t i = 0; i < n; i++) if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) nu += b[i].descriptorCount;
+      int ones = 1; for (uint32_t i = 0; i < n; i++) if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && (b[i].descriptorCount != 1 || b[i].binding > 0xffff)) ones = 0;
+      if (nu && ones && nu <= 64 && dynubo_on() && nu <= N.props.limits.maxDescriptorSetUniformBuffersDynamic) {
+          for (uint32_t i = 0; i < n; i++) if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) { b[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; o->dynb[o->dyn++] = (uint16_t)b[i].binding; }
+          for (int i = 1; i < o->dyn; i++) { uint16_t t = o->dynb[i]; int j = i; while (j > 0 && o->dynb[j - 1] > t) { o->dynb[j] = o->dynb[j - 1]; j--; } o->dynb[j] = t; } } }
+    o->push = N.maxpush && nd <= N.maxpush && !o->dyn;   // (its descriptors pushed into the command buffer, no set: nr_exec.c desc_bind; a layout with dynamic ones cannot be pushed)
+    for (uint32_t i = 1; i < n; i++) { VkDescriptorSetLayoutBinding t = b[i]; uint32_t j = i; while (j > 0 && b[j - 1].binding > t.binding) { b[j] = b[j - 1]; j--; } b[j] = t; }   // (binding order: one layout per kind of set)
     VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = o->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = n, .pBindings = b };
-    nrv.vkCreateDescriptorSetLayout(N.dev, &dci, NULL, &o->dsl);
     VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 20 };   // (a capture: the first vertex and each buffer's starting word)
     VkPipelineLayoutCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &o->dsl, .pushConstantRangeCount = o->tf ? 1u : 0u, .pPushConstantRanges = &pcr };
-    nrv.vkCreatePipelineLayout(N.dev, &pci, NULL, &o->pl);
+    if (!layout_shared(b, n, o)) { nrv.vkCreateDescriptorSetLayout(N.dev, &dci, NULL, &o->dsl); nrv.vkCreatePipelineLayout(N.dev, &pci, NULL, &o->pl); layout_keep(b, n, o); }
     pthread_mutex_lock(&g_shmu);
-    for (nr_prog *e = g_progs[h]; e; e = e->next) if (!memcmp(e->sh, sh, sizeof sh)) {   // (made meanwhile by another thread: that one, ours dropped)
-        pthread_mutex_unlock(&g_shmu); nrv.vkDestroyPipelineLayout(N.dev, o->pl, NULL); nrv.vkDestroyDescriptorSetLayout(N.dev, o->dsl, NULL); free(o); return e; }
+    for (nr_prog *e = g_progs[h]; e; e = e->next) if (!memcmp(e->sh, sh, sizeof sh)) {   // (made meanwhile by another thread: that one, ours dropped; its layouts stay, shared)
+        pthread_mutex_unlock(&g_shmu); free(o); return e; }
     o->next = g_progs[h]; g_progs[h] = o; pthread_mutex_unlock(&g_shmu);
     return o;
 }

@@ -245,11 +245,17 @@ typedef struct nr_shader {
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute, tf, push, stw;   // (stw: nr_exec.c prog_stw)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    nr_shader *sh[6]; int compute, tf, push, stw, dyn;   // dyn: its uniform buffers are dynamic ones (DM_NR_DYNUBO, nr_dyn_fix): that many, at bindings dynb (in order)
+    uint16_t dynb[64];   // (stw: nr_exec.c prog_stw)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;
 } nr_prog;
+// A dynamic-uniform-buffer program's writes (pr->dyn): each uniform buffer's offset taken out into offs (in binding order, as vkCmdBindDescriptorSets wants them)
+//   and its descriptor made dynamic at offset 0; a binding the draw does not write (a capture writes the vertex stage's only) gets offset 0. Returns pr->dyn, the count
+//   of offsets; -1 when a write is not in the layout (then nothing may be bound)
+int nr_dynubo_on(void);   // (DM_NR_DYNUBO=1: descriptor pools hold dynamic uniform buffers too)
+int nr_dyn_fix(const nr_prog *pr, VkWriteDescriptorSet *w, uint32_t n, uint32_t *offs);
 nr_prog *nr_prog_get(const prog_t *const bst[6]);   // the programs bound per stage (NULL where none)
 nr_prog *nr_prog_of_vs(nr_shader *vs);              // a transform feedback capture's program: the vertex stage alone
 // A graphics pipeline's whole state (zeroed, then filled: it is hashed as bytes)

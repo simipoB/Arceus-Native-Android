@@ -627,6 +627,11 @@ static VkSampler samp_make(const samp_par *p, int nearest) {
     // anisotropic filtering capped at 8x (DM_VK_MAX_ANISO, as the older engine): past 8x the texture units fetch far more at glancing angles for little to see
     { static float cap = -1; if (cap < 0) { const char *e = getenv("DM_VK_MAX_ANISO"); cap = e ? (float)atof(e) : 8.0f; if (cap < 1) cap = 1; }
       float want = p->aniso > cap ? cap : p->aniso;
+      // DM_NR_ANISO_MIN=<n> (quality tier: high 8, mid 4): mip-mapped linear textures get at least n x anisotropic filtering. The Switch games ask for little or none,
+      //   so ground, paths and walls blur a few metres out at the phone's higher resolution; a tile GPU's texture units do this for little cost. Not for shadow
+      //   (compare) samplers, min/max reductions or textures without mip levels
+      { static float mn = -1; if (mn < 0) { const char *e = getenv("DM_NR_ANISO_MIN"); mn = e ? (float)atof(e) : 0; }
+        if (mn > want && p->minf >= 4 && ci.minFilter == VK_FILTER_LINEAR && !p->cmp_mode && !p->reduction && ci.maxLod > 0.5f) want = mn > cap ? cap : mn; }
       if (want > 1 && N.aniso && !nearest) { ci.anisotropyEnable = VK_TRUE; ci.maxAnisotropy = want > N.props.limits.maxSamplerAnisotropy ? N.props.limits.maxSamplerAnisotropy : want; } }
     if (p->cmp_mode) { ci.compareEnable = VK_TRUE; ci.compareOp = (VkCompareOp)(p->cmp_func - 1); }
     VkSamplerReductionModeCreateInfo rd = { .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, .reductionMode = p->reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX };

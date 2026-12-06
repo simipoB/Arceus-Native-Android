@@ -433,6 +433,7 @@ _Static_assert(sizeof(grc_program) == sizeof(p_bind_program) && sizeof(grc_tf_bi
     "gr state: NVN's layouts");
 static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
     if (!P.open && pend_on() && clear_whole() && (!cc || (cc->mask & 0xf) == 0xf) && (!cds || !cds->stencil_mask || (cds->stencil_mask & 0xff) == 0xff)) { pend_add(cc, cds); return; }   // (waits: the pass's load)
+    if (cds && P.open && gr_vk_ds_sampled && gr_vk_ds_sampled()) pass_end();   // (the pass samples its depth / stencil: a clear of them ends it first, gr_vk_hazard)
     if (!P.open && !pass_begin(NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
     gr_vk_clear(P.sec, &S, cc, cds);
@@ -676,7 +677,11 @@ void gr_exec_nvn_end(void) {
     g_ntransient = 0;
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",
         (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
-    if (getenv("DM_GR_STATS")) { extern uint64_t gr_vk_dedup_skipped(void), gr_vk_dedup_sent(void); { extern void nr_mt_stats(void); nr_mt_stats(); } LOG("[gr] draw state: %llu driver calls made, %llu left out as the same as the draw before (DM_GR_DEDUP=0: none)", (unsigned long long)gr_vk_dedup_sent(), (unsigned long long)gr_vk_dedup_skipped()); }
+    if (getenv("DM_GR_STATS")) { extern uint64_t gr_vk_dedup_skipped(void), gr_vk_dedup_sent(void); { extern void nr_mt_stats(void); nr_mt_stats(); } LOG("[gr] draw state: %llu driver calls made, %llu left out as the same as the draw before (DM_GR_DEDUP=0: none)", (unsigned long long)gr_vk_dedup_sent(), (unsigned long long)gr_vk_dedup_skipped());
+      extern uint64_t gr_vk_desc_skipped(void), gr_vk_desc_sent(void), gr_vk_desc_rebound(void), gr_vk_desc_cached(void);
+      LOG("[gr] descriptors: %llu draws pushed or bound a set (%llu of them a set the pass had made already), %llu bound the draw before's set with other offsets, %llu kept the draw before's as it was",
+          (unsigned long long)gr_vk_desc_sent(), (unsigned long long)gr_vk_desc_cached(), (unsigned long long)gr_vk_desc_rebound(), (unsigned long long)gr_vk_desc_skipped());
+      extern uint64_t g_gr_dsread_kept; LOG("[gr] depth / stencil sampled by its own pass, kept open: %llu draws (DM_GR_DSREAD=0: none)", (unsigned long long)g_gr_dsread_kept); }
     if (getenv("DM_GR_STATS")) LOG("[gr] clears: %llu passes began with waiting clears as their load, %llu carried, %llu done as passes of their own; %llu passes", (unsigned long long)g_pend_folded, (unsigned long long)g_carried, (unsigned long long)g_carry_flushed, (unsigned long long)g_passes);
 }
 void gr_exec_submit_nvn(const uint8_t *handle) {

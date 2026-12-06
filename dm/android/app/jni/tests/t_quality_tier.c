@@ -35,16 +35,17 @@ int main(void) {
     CHECK(qt_force("top") == QT_TOP && qt_force("mid") == QT_MID && qt_force("low") == QT_LOW, "forced tiers");
     // settings
     struct qt_set s[8];
-    CHECK(qt_settings(QT_GALAR, QT_TOP, s) == 0 && qt_settings(QT_ARCEUS, QT_TOP, s) == 0 && qt_settings(QT_PALDEA, QT_TOP, s) == 0, "top: nothing, every game");
+    CHECK(qt_settings(QT_GALAR, QT_TOP, s) == 1 && qt_settings(QT_ARCEUS, QT_TOP, s) == 1 && qt_settings(QT_PALDEA, QT_TOP, s) == 1, "top: only the anisotropy floor, every game");
+    for (int g = QT_GALAR; g <= QT_PALDEA; g++) CHECK(has(g, QT_TOP, "DM_NR_ANISO_MIN", "8") && has(g, QT_MID, "DM_NR_ANISO_MIN", "4") && has(g, QT_LOW, "DM_NR_ANISO_MIN", "2"), "anisotropy floor: top 8, mid 4, low 2");
     CHECK(has(QT_GALAR, QT_MID, "DM_SHADOWS", "low") && has(QT_GALAR, QT_MID, "DM_DRAW_DIST", "85"), "Sword / Shield mid: shadows low, draw 85 %");
     CHECK(has(QT_GALAR, QT_LOW, "DM_SHADOWS", "lowest") && has(QT_GALAR, QT_LOW, "DM_DRAW_DIST", "75"), "Sword / Shield low: shadows lowest, draw 75 %");
-    CHECK(qt_settings(QT_ARCEUS, QT_MID, s) == 3 && has(QT_ARCEUS, QT_MID, "DM_ARC_SSR", "0") && !has(QT_ARCEUS, QT_MID, "DM_ARC_CASCADES", "1"), "Arceus mid: SSR off (and the textures)");
+    CHECK(qt_settings(QT_ARCEUS, QT_MID, s) == 4 && has(QT_ARCEUS, QT_MID, "DM_ARC_SSR", "0") && !has(QT_ARCEUS, QT_MID, "DM_ARC_CASCADES", "1"), "Arceus mid: SSR off (and the textures)");
     CHECK(has(QT_ARCEUS, QT_LOW, "DM_ARC_SSR", "0") && has(QT_ARCEUS, QT_LOW, "DM_ARC_CASCADES", "1") && has(QT_ARCEUS, QT_LOW, "DM_ARC_SHADOW", "512"), "Arceus low: SSR off, 1 cascade, 512");
-    CHECK(qt_settings(QT_PALDEA, QT_MID, s) == 3 && has(QT_PALDEA, QT_MID, "DM_PAL_CASCADES", "1"), "Scarlet / Violet mid: one cascade (and the textures)");
+    CHECK(qt_settings(QT_PALDEA, QT_MID, s) == 4 && has(QT_PALDEA, QT_MID, "DM_PAL_CASCADES", "1"), "Scarlet / Violet mid: one cascade (and the textures)");
     for (int g = QT_GALAR; g <= QT_PALDEA; g++) {
         CHECK(has(g, QT_MID, "DM_NR_TEX_LOD", "1") && has(g, QT_MID, "DM_NR_TEX_LOD_MIN", "1024"), "mid: textures from the second level, 1024 up");
         CHECK(has(g, QT_LOW, "DM_NR_TEX_LOD", "1") && has(g, QT_LOW, "DM_NR_TEX_LOD_MIN", "512"), "low: textures from the second level, 512 up");
-        CHECK(qt_settings(g, QT_LOW, s) <= 5, "at most 5 settings"); }
+        CHECK(qt_settings(g, QT_LOW, s) <= 8, "at most 8 settings"); }
     CHECK(has(QT_PALDEA, QT_LOW, "DM_PAL_CASCADES", "1") && has(QT_PALDEA, QT_LOW, "DM_PAL_DYNRES_MIN", "0.5"), "Scarlet / Violet low: one cascade, dynres 0.5");
     // automatic resolution
     { struct qt_set r[4]; int k;

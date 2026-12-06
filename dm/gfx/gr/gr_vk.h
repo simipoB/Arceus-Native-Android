@@ -51,6 +51,7 @@ __attribute__((weak)) int  gr_vk_sgsr(const p_set_rt *rt, const gr_draw_state *s
 __attribute__((weak)) void gr_vk_report_counter(const void *rec);   // an NVN counter report record (OP_REPORT_COUNTER), inside or outside the open pass (nr_report_counter)
 __attribute__((weak)) int  gr_vk_bounce_prepare(const gr_draw_state *st, const gr_bindings *b, int dry);   // misaligned writable storage buffers: count (dry), or copied to aligned slots outside the pass
 __attribute__((weak)) void gr_vk_bounce_finish(void);   // after such a draw, the pass ended: the slots copied back
+__attribute__((weak)) int  gr_vk_ds_sampled(void);   // 1: a draw of the open pass sampled its depth / stencil target (gr_vk_hazard kept it open)
 __attribute__((weak)) int  gr_vk_hazard(const gr_draw_state *st, const gr_bindings *b);   // 1: the draw samples an image the open pass draws into (DM_NR_HAZARD): the pass ends first
 __attribute__((weak)) void gr_vk_dispatch(const gr_draw_state *st, const gr_bindings *b, const p_dispatch *d);
 __attribute__((weak)) void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t size);
