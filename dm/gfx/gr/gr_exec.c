@@ -673,6 +673,7 @@ void gr_exec_nvn_end(void) {
     g_ntransient = 0;
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",
         (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
+    if (getenv("DM_GR_STATS")) { extern uint64_t gr_vk_dedup_skipped(void), gr_vk_dedup_sent(void); LOG("[gr] draw state: %llu driver calls made, %llu left out as the same as the draw before (DM_GR_DEDUP=0: none)", (unsigned long long)gr_vk_dedup_sent(), (unsigned long long)gr_vk_dedup_skipped()); }
     if (getenv("DM_GR_STATS")) LOG("[gr] clears: %llu passes began with waiting clears as their load, %llu carried, %llu done as passes of their own; %llu passes", (unsigned long long)g_pend_folded, (unsigned long long)g_carried, (unsigned long long)g_carry_flushed, (unsigned long long)g_passes);
 }
 void gr_exec_submit_nvn(const uint8_t *handle) {

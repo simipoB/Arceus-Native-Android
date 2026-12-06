@@ -239,6 +239,7 @@ int gr_vk_narrow_check(const gr_draw_state *S, const gr_bindings *B) {
 }
 static void gbar_due_out(void) { if (g_gbar && PRI()) gbar_full(PRI()); }   // (the submission's end: what is due, as a full one)
 void gr_vk_want_full(void) { if (gnarrow_on()) g_gbar = 1; }   // (after gr_vk_narrow_check said so and the pass ended)
+static void dc_forget(void);   // (the draw state cache, below gr_vk_draw)
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
     P.stw = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
@@ -281,10 +282,10 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
     if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1);
-    P.open = 1;
+    P.open = 1; dc_forget();
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI());
+void gr_vk_pass_end(void) { if (!P.open) return; dc_forget(); if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI());
     if (gnarrow_on() && !P.stw) { g_gbar = 2; for (int k = 0; k < 9; k++) if (P.ax[k]) P.ax[k]->att_gen = g_gfull; } else gbar_full(PRI());
     P.open = 0;
     for (int k = 0; k < 9; k++) if (P.ax[k]) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out)   // (nr_report_flush: the timestamps of the counter reports recorded in it)
@@ -298,6 +299,7 @@ int gr_vk_inline(void) { static int v = -1; if (v < 0) { const char *e = getenv(
     NLOG("[gr] passes: %s", v ? "draws recorded inline into the primary (DM_GR_INLINE=0: a secondary per pass)" : "a secondary per pass"); } return v; }
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
+    dc_forget();
     if (gr_vk_inline()) { gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
         c->cb = PRI(); c->prim = 1; gr_vk_live++; return c; }
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
@@ -318,7 +320,7 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     return c;
 }
 void gr_vk_secondary_end(gr_vk_cb *c) { if (c && !c->prim) nrv.vkEndCommandBuffer(c->cb); }
-void gr_vk_execute(gr_vk_cb *c) { if (c && !c->prim && P.open) p_vkCmdExecuteCommands(PRI(), 1, &c->cb); }
+void gr_vk_execute(gr_vk_cb *c) { if (c && !c->prim && P.open) { p_vkCmdExecuteCommands(PRI(), 1, &c->cb); dc_forget(); } }   // (the primary's state is undefined after it)
 void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; gr_vk_dead_n++; }
 
 // ---------- Descriptors (nr_exec.c's stage_writes, on gr's bindings and the secondary's own sets and memory) ----------
@@ -587,6 +589,20 @@ static VkRect2D scissor_rect(const gr_draw_state *S) {
         sc = (VkRect2D){ { (int32_t)x0, (int32_t)y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } }; }
     return sc;
 }
+// ---------- Redundant state left out (DM_GR_DEDUP=0: every draw sets all, as before): a draw re-set the pipeline, viewport, scissor, depth bias, blend constants,
+//   six stencil values, each vertex buffer and the index buffer, ~15 driver calls a draw, most the same as the draw before (Scarlet ~1375 draws a frame; the
+//   Adreno driver was 48 % of the replay thread, S25+ profile). What the last draw set is kept for the command buffer it went into and forgotten at every pass
+//   begin / end and secondary begun (gr_vk.c's other work and nr's own pipelines bind only outside gr's passes; nr_shader.c's pipelines all have the 7 states dynamic) ----------
+static struct { VkCommandBuffer cb; uint32_t gen; VkPipeline pipe; VkViewport v; VkRect2D sc; float bias[3], bc[4]; uint32_t st[6]; int st_ok, v_ok, sc_ok, bb_ok;
+                VkBuffer vb[17]; VkDeviceSize vo[17]; uint32_t vb_ok; VkBuffer ib; VkDeviceSize io; int it; uint64_t skipped, sent; } DC;
+static int dedup_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_DEDUP"); v = !(e && !strcmp(e, "0")); } return v; }
+static void dc_forget(void) { DC.cb = VK_NULL_HANDLE; }
+static void dc_take(VkCommandBuffer cb) {   // (a new command buffer or pass: nothing known)
+    if (DC.cb == cb && DC.gen == g_nr_cbgen && dedup_on()) return;
+    uint64_t sk = DC.skipped, se = DC.sent; memset(&DC, 0, sizeof DC); DC.skipped = sk; DC.sent = se; DC.cb = cb; DC.gen = g_nr_cbgen;
+}
+uint64_t gr_vk_dedup_skipped(void); uint64_t gr_vk_dedup_skipped(void) { return DC.skipped; }
+uint64_t gr_vk_dedup_sent(void); uint64_t gr_vk_dedup_sent(void) { return DC.sent; }
 static long g_dn, g_why_lo = -2, g_why_hi;   // (DM_GR_DRAWWHY=lo-hi, diagnosis: for those draws (counted from 1), the gr_vk.c line that left each out)
 #define GRET0 do { if (g_why_lo >= 0 && g_dn >= g_why_lo && g_dn <= g_why_hi) NLOG("[gr] draw %ld left out at gr_vk.c:%d", g_dn, __LINE__); return 0; } while (0)
 int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {
@@ -648,8 +664,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
       *re = (gr_ring_ent){ .n = g_ndraw, .vs = pr->sh[0]->hex, .fs = pr->sh[1] ? pr->sh[1]->hex : NULL, .prim = dw ? dw->prim : di->prim, .count = dw ? dw->count : di->count,
           .inst = dw ? dw->instances : di->instances, .base_vertex = di ? di->base_vertex : dw->first, .itype = di ? di->itype : -1, .nattr = na, .attrbind = ab, .vbm = vbm,
           .nsets = (uint32_t)c->nsets, .ibuf = di ? di->ibuf : 0, .stage = 1 }; }
-    VkCommandBuffer cb = c->cb;
-    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkCommandBuffer cb = c->cb; dc_take(cb);
+    if (DC.pipe != pipe) { nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); DC.pipe = pipe; DC.sent++; } else DC.skipped++;
     VkDescriptorSet set = pr->push ? VK_NULL_HANDLE : cb_set(c, pr->dsl);
     if (!set && !pr->push) { NRED_ONCE(209, "DM_GR=2: no descriptor set for a draw: left out"); GRET0; }
     g_nr_sgsr_bind = !P.scaled && nr_sgsr_on && nr_sgsr_on() && nr_res_on();   // (DM_NR_SGSR: scaled images read through their upscaled twins, gr_vk_sgsr)
@@ -659,25 +675,35 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     float dn = S->dr[0][0], df = S->dr[0][1];   // (the depth range as set, with or without a viewport: nr_exec.c; 0..1 until the game sets one)
     VkViewport v = { vx, vy, vw, vh, dn < 0 ? 0 : dn > 1 ? 1 : dn, df < 0 ? 0 : df > 1 ? 1 : df };
     if (!N.origin_ll) { v.y = vy + vh; v.height = -vh; }   // NVN's upper-left origin: NDC +1 on the first row (nr_exec.c)
-    nrv.vkCmdSetViewport(cb, 0, 1, &v);
     VkRect2D sc = scissor_rect(S); if (!sc.extent.width || !sc.extent.height) GRET0;
-    nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    if (!DC.v_ok || memcmp(&DC.v, &v, sizeof v)) { nrv.vkCmdSetViewport(cb, 0, 1, &v); DC.v = v; DC.v_ok = 1; DC.sent++; } else DC.skipped++;
+    if (!DC.sc_ok || memcmp(&DC.sc, &sc, sizeof sc)) { nrv.vkCmdSetScissor(cb, 0, 1, &sc); DC.sc = sc; DC.sc_ok = 1; DC.sent++; } else DC.skipped++;
     int bias_on = S->poly.offset_en & (k.poly == 1 ? 2 : k.poly == 2 ? 1 : 4);
-    nrv.vkCmdSetDepthBias(cb, bias_on ? S->po.units : 0, bias_on ? S->po.clamp : 0, bias_on ? S->po.factor : 0);
-    nrv.vkCmdSetBlendConstants(cb, S->blend_color);
+    float bias[3] = { bias_on ? S->po.units : 0, bias_on ? S->po.clamp : 0, bias_on ? S->po.factor : 0 };
+    if (!DC.bb_ok || memcmp(DC.bias, bias, sizeof bias)) { nrv.vkCmdSetDepthBias(cb, bias[0], bias[1], bias[2]); memcpy(DC.bias, bias, sizeof bias); DC.sent++; } else DC.skipped++;
+    if (!DC.bb_ok || memcmp(DC.bc, S->blend_color, sizeof DC.bc)) { nrv.vkCmdSetBlendConstants(cb, S->blend_color); memcpy(DC.bc, S->blend_color, sizeof DC.bc); DC.sent++; } else DC.skipped++;
+    DC.bb_ok = 1;
     if (nr_fmt_stencil((VkFormat)k.dfmt)) {   // (only with a stencil target, as nr_exec.c: setting them without one is invalid, VUID 08608)
-        nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_vmask[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_vmask[1]);
-        nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_wmask[0]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, S->st_wmask[1]);
-        nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, S->st_ref[0]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, S->st_ref[1]); }
+        uint32_t st[6] = { S->st_vmask[0], S->st_vmask[1], S->st_wmask[0], S->st_wmask[1], S->st_ref[0], S->st_ref[1] };
+        if (!DC.st_ok || memcmp(DC.st, st, sizeof st)) {
+            nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, st[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, st[1]);
+            nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, st[2]); nrv.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, st[3]);
+            nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, st[4]); nrv.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, st[5]);
+            memcpy(DC.st, st, sizeof st); DC.st_ok = 1; DC.sent += 6; } else DC.skipped += 6; }
     static int dl = -1; if (dl < 0) dl = getenv("DM_DYNLOG") != NULL;
     if (dl) { NLOG("   dyn vp %g %g %g %g dr %g %g sc %d %d %u %u bias %d %g %g %g st %x/%x %x/%x %u/%u bc %g %g %g %g sop %u %u %u %u / %u %u %u %u dt %u dw %u dcmp %u st %u", v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bias_on, S->po.units, S->po.clamp, S->po.factor, S->st_vmask[0], S->st_vmask[1], S->st_wmask[0], S->st_wmask[1], S->st_ref[0], S->st_ref[1], S->blend_color[0], S->blend_color[1], S->blend_color[2], S->blend_color[3], k.sop[0][0], k.sop[0][1], k.sop[0][2], k.sop[0][3], k.sop[1][0], k.sop[1][1], k.sop[1][2], k.sop[1][3], k.dt, k.dw, k.dcmp, k.st);
       for (int s2 = 0; s2 < 2; s2++) for (int q = 0; q < 16; q++) if (B->ubo[s2][q].addr) NLOG("   ubo %d %d %#llx %llu", s2, q, (unsigned long long)B->ubo[s2][q].addr, (unsigned long long)B->ubo[s2][q].size);
       for (int q = 0; q < 16; q++) if (B->vbuf[q]) NLOG("   vb %d %#llx", q, (unsigned long long)B->vbuf[q]); }
     re->stage = 2;
-    for (uint32_t b = 0; b <= 16; b++) { if (!(vbm >> b & 1)) continue;
-        VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
-        if (b < 16 && B->vbuf[b] && !nr_pool_buf(B->vbuf[b], &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; }
-        nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); }
+    { VkBuffer vbs[17]; VkDeviceSize vos[17]; uint32_t run0 = 0, nrun = 0;   // (changed bindings only, consecutive ones in one call)
+      for (uint32_t b = 0; b <= 17; b++) {
+        int want = b <= 16 && (vbm >> b & 1), chg = 0; VkBuffer vb = N.zero_buf; VkDeviceSize vo = 0, left;
+        if (want) { if (b < 16 && B->vbuf[b] && !nr_pool_buf(B->vbuf[b], &vb, &vo, &left)) { vb = N.zero_buf; vo = 0; }
+            chg = !(DC.vb_ok >> b & 1) || DC.vb[b] != vb || DC.vo[b] != vo; if (!chg) DC.skipped++; }
+        if (chg && nrun && run0 + nrun == b) { vbs[nrun] = vb; vos[nrun] = vo; nrun++; }
+        else { if (nrun) { nrv.vkCmdBindVertexBuffers(cb, run0, nrun, vbs, vos); DC.sent++; nrun = 0; }
+               if (chg) { run0 = b; vbs[0] = vb; vos[0] = vo; nrun = 1; } }
+        if (chg) { DC.vb[b] = vb; DC.vo[b] = vo; DC.vb_ok |= 1u << b; } } }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     if (dw) {
         if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
@@ -686,7 +712,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
             VkBuffer ib; VkDeviceSize io; uint32_t *ix = cb_arena(c, (VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) GRET0;
             for (uint32_t q = 0; q < nq; q++) { uint32_t b0 = q * 4; ix[q * 6] = b0; ix[q * 6 + 1] = b0 + 1; ix[q * 6 + 2] = b0 + 2; ix[q * 6 + 3] = b0; ix[q * 6 + 4] = b0 + 2; ix[q * 6 + 5] = b0 + 3; }
             re->ib = ib; re->io = io; re->quads = 1; re->stage = 3;
-            nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32); re->stage = 4;
+            if (DC.ib != ib || DC.io != io || DC.it != (int)VK_INDEX_TYPE_UINT32) { nrv.vkCmdBindIndexBuffer(cb, ib, io, VK_INDEX_TYPE_UINT32); DC.ib = ib; DC.io = io; DC.it = VK_INDEX_TYPE_UINT32; DC.sent++; } else DC.skipped++;
+            re->stage = 4;
             nrv.vkCmdDrawIndexed(cb, nq * 6, inst, 0, dw->first, (uint32_t)dw->base_instance);
         } else nrv.vkCmdDraw(cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     } else {
@@ -704,7 +731,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
             it = VK_INDEX_TYPE_UINT32; count = n; c->volatile_ = 1;
         }
         re->ib = ib; re->io = io; re->quads = quads; re->itype = it; re->stage = 3;
-        nrv.vkCmdBindIndexBuffer(cb, ib, io, it); re->stage = 4;
+        if (DC.ib != ib || DC.io != io || DC.it != (int)it) { nrv.vkCmdBindIndexBuffer(cb, ib, io, it); DC.ib = ib; DC.io = io; DC.it = (int)it; DC.sent++; } else DC.skipped++;
+        re->stage = 4;
         if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
