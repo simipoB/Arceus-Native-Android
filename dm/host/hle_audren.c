@@ -26,7 +26,7 @@ void dm_pcmout_wait(void *k, int ms);
 
 // P_SIZE: bytes of the game's AudioRendererParameter copied before the two fields are changed. SDK 16's struct is 0x38 bytes; SDK 8's (Link's Awakening) has one more word,
 // its revision at +0x38: copying only 0x38 left the revision uninitialized and the SDK rejected it (CheckValidRevision, Result 0x499). The SDK reads only its own size of the copy
-enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, FRAME_MAX = 1024, NBUF = 4 };
+enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, FRAME_MAX = 1024, NBUF = 4, NBUF_MAX = 8 };
 static void *gsym(const char *n) { void *p = guest_sym(n); if (!p) die("audren: missing SDK symbol %s", n); return p; }
 static void cpu_manual(uint8_t *dst, const uint8_t *src) { memcpy(dst, src, P_SIZE); *(int32_t *)(dst + P_DEVICE) = 1; *(int32_t *)(dst + P_MODE) = 1; }
 
@@ -57,18 +57,24 @@ static void render_main(void *arg) {
     (void)arg;
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
     void *out = dm_pcmout_open(2);
-    static int16_t data[NBUF][FRAME_MAX * 2]; static gbuf bufs[NBUF]; gbuf *free_list[NBUF]; int nfree = NBUF;
-    for (int i = 0; i < NBUF; i++) { bufs[i] = (gbuf){data[i], sizeof data[i], 0}; free_list[i] = &bufs[i]; }
+    // DM_AUDIO_BATCH=2..4 (opt-in until heard on phones): the thread wakes once per that many blocks and renders them back to back (200 wake-ups a second
+    //   become 100 at 2), with as many more blocks in flight so the output never runs dry: 5 ms more delay per step
+    int batch = 1; { const char *e = getenv("DM_AUDIO_BATCH"); if (e) { batch = atoi(e); if (batch < 1) batch = 1; if (batch > 4) batch = 4; } }
+    int nb = NBUF + batch - 1;
+    static int16_t data[NBUF_MAX][FRAME_MAX * 2]; static gbuf bufs[NBUF_MAX]; gbuf *free_list[NBUF_MAX]; int nfree = nb;
+    for (int i = 0; i < nb; i++) { bufs[i] = (gbuf){data[i], sizeof data[i], 0}; free_list[i] = &bufs[i]; }
     dm_pcmout_start(out);
-    LOG("audren: render thread started (%d buffers in flight, paced by the output)", NBUF);
+    LOG("audren: render thread started (%d buffers in flight, paced by the output; %d rendered a wake-up)", nb, batch);
     while (atomic_load(&g_open)) {
-        while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
+        while (nfree < batch) {   // wait for the output to hand blocks back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             gbuf *b = dm_pcmout_released(out);
-            if (b) { free_list[nfree++] = b; break; }
+            if (b) { free_list[nfree++] = b; continue; }
             dm_pcmout_wait(out, 10);
             if (!atomic_load(&g_open)) break;
         }
-        if (!nfree) break;
+        if (!nfree || !atomic_load(&g_open)) break;
+        for (gbuf *b; nfree < nb && (b = dm_pcmout_released(out)); ) free_list[nfree++] = b;   // (any more already back)
+        for (int k = 0; k < batch && nfree; k++) {
         const int16_t *src; int got;
         uint32_t h = atomic_load(&g_cq_head);
         if (h != atomic_load(&g_cq_tail)) { src = g_cq[h % CQ]; got = g_cq_n[h % CQ]; atomic_store(&g_cq_head, h + 1); }   // play queued catch-up output first
@@ -77,7 +83,7 @@ static void render_main(void *arg) {
         gbuf *b = free_list[--nfree];
         if (got) memcpy(b->ptr, src, (size_t)n * 4); else memset(b->ptr, 0, (size_t)n * 4);
         b->size = (uint64_t)n * 4;
-        if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
+        if (!dm_pcmout_append(out, b)) { free_list[nfree++] = b; break; } }
     }
     dm_pcmout_close(out);   // the output would otherwise keep its sound card callback or silent sink running and hold one of the AudioOut slots after the renderer closes
 }

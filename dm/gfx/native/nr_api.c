@@ -19,8 +19,9 @@ void nr_set_tex_pool_n(int n) { N.tex_pool_n = n; }
 // lower-left origin, through a swapchain format of the same sRGB-ness so its bytes reach the screen as they are ----------
 void *front_metal_layer(void) __attribute__((weak));   // the app's window (Android: its ANativeWindow), NULL while there is none
 enum { SC_MAX = 32, NSLOT = 3 };
-static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_MAX]; uint32_t n; VkFormat fmt; VkExtent2D ext; int srgb;
+static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_MAX]; uint32_t n; VkFormat fmt; VkExtent2D ext, lext; int rot; int srgb;
                 VkSemaphore acq[NSLOT], acqx[NSLOT][3], done[SC_MAX]; VkFence fence[NSLOT]; VkCommandPool pool; VkCommandBuffer cb[NSLOT]; uint32_t slot; } W;
+int nr_sc_rot(void) { return W.rot; }
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
 // ---------- Pre-acquired images: with the present thread on, it alone touches the swapchain. vkQueuePresentKHR can block a refresh or more in Android's queueBuffer,
 // and the swapchain is externally synchronized for acquire and present alike, so a render thread acquiring under the same lock waited out whole presents
@@ -70,15 +71,32 @@ static int swap_make_now(void *win, int srgb) {
 #ifdef __ANDROID__
     if (W.ext.width == 0xffffffffu || 1) { W.ext.width = (uint32_t)ANativeWindow_getWidth((ANativeWindow *)win); W.ext.height = (uint32_t)ANativeWindow_getHeight((ANativeWindow *)win); }
 #endif
+    // DM_NR_SC_LIMIT=<lines> (opt-in until checked on phones): a window taller than that (a 1440p panel) gets a swapchain that size and the display scales it
+    //   up (Android's swapchain scales to the window): no full-panel write each frame, and the game's 3D is never above 1080p anyway
+    { const char *e = getenv("DM_NR_SC_LIMIT"); uint32_t lim = e ? (uint32_t)atoi(e) : 0, sh = W.ext.width < W.ext.height ? W.ext.width : W.ext.height;
+      if (lim >= 480 && sh > lim) { uint32_t w = (uint32_t)((uint64_t)W.ext.width * lim / sh) & ~1u, h = (uint32_t)((uint64_t)W.ext.height * lim / sh) & ~1u;
+          if (w >= caps.minImageExtent.width && h >= caps.minImageExtent.height && w <= caps.maxImageExtent.width && h <= caps.maxImageExtent.height) {
+              static int said; if (!said++) NLOG("window: %ux%u, swapchain %ux%u (DM_NR_SC_LIMIT=%u: the display scales it up)", W.ext.width, W.ext.height, w, h, lim);
+              W.ext.width = w; W.ext.height = h; } } }
+    // Pre-rotation (DM_NR_PRETRANSFORM=1, opt-in until checked on phones; nvn_vk.c had the same): the panel is portrait and the game landscape, so with an
+    //   IDENTITY swapchain the compositor turns every frame, which can take the layer off the display's overlay planes into a GPU pass. Made in the panel's
+    //   orientation instead, the upscaler and the touch overlay draw the picture already turned (their shaders' rot). Only when the upscaler can be made
+    W.lext = W.ext; W.rot = 0; VkSurfaceTransformFlagBitsKHR pre = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+    { const char *e = getenv("DM_NR_PRETRANSFORM"); VkSurfaceTransformFlagBitsKHR t = caps.currentTransform;
+      int q = t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1 : t == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2 : t == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 3 : 0;
+      if (e && atoi(e) && q && nr_scale_ready(W.fmt)) { W.rot = q; pre = t; if (q & 1) W.ext = (VkExtent2D){ W.lext.height, W.lext.width }; }
+      static int said; if (e && atoi(e) && !said++) NLOG("window: pre-rotation %s (surface transform 0x%x)", W.rot ? "on" : q ? "off: the upscaler cannot be made" : "not needed", (unsigned)t); }
     uint32_t want_n = caps.minImageCount + (nr_fg_on() ? 4 : 2);   // (frame generation: up to 4 images a frame in flight, nr_fg.c; else one more than before for the frame the present thread holds for its place)
     if (caps.maxImageCount && want_n > caps.maxImageCount) want_n = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = W.surf, .minImageCount = want_n, .imageFormat = W.fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
         .imageExtent = W.ext, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        .preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
+        .preTransform = pre,
         .compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
         .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE };
     if (!(caps.supportedCompositeAlpha & ci.compositeAlpha)) for (uint32_t b = 1; b <= VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR; b <<= 1) if (caps.supportedCompositeAlpha & b) { ci.compositeAlpha = (VkCompositeAlphaFlagBitsKHR)b; break; }
     VkResult r = nrv.vkCreateSwapchainKHR(N.dev, &ci, NULL, &W.sc);
+    if (r && W.rot) { NLOG("[RED] window: turned swapchain not made (%d): again unturned", r); W.rot = 0; W.ext = W.lext; ci.imageExtent = W.ext;
+        ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform; r = nrv.vkCreateSwapchainKHR(N.dev, &ci, NULL, &W.sc); }
     if (r) { NLOG("[RED] window: swapchain %ux%u not made (%d)", W.ext.width, W.ext.height, r); return 0; }
     W.n = SC_MAX; nrv.vkGetSwapchainImagesKHR(N.dev, W.sc, &W.n, W.img);
     if (!W.pool) {
@@ -371,7 +389,7 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         nrv.vkCmdClearColorImage(cb, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
         // the picture's box as the menu's Picture setting says (nvn_ovl.h dm_picture_box: fit / 20:9 / fill, DM_ASPECT, live), the same box the touch menu maps
         //   touches with (before this nr always fitted the picture's own aspect, whatever was chosen)
-        int32_t pb[4]; dm_picture_box((int32_t)W.ext.width, (int32_t)W.ext.height, cw, ch, pb);
+        int32_t pb[4]; dm_picture_box((int32_t)W.lext.width, (int32_t)W.lext.height, cw, ch, pb);   // (the window's unturned layout)
         int32_t dw = pb[2], dh = pb[3], ox = pb[0], oy = pb[1];
         VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { sx0, sy0, 0 }, { sx0 + cw, sy0 + ch, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
         if (N.origin_ll) { bl.dstOffsets[0].y = oy + dh; bl.dstOffsets[1].y = oy; }   // (row 0 of a lower-left texture is the bottom of the picture)
@@ -405,6 +423,7 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &ssem[j], .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &order[j] };
         r = nr_queue_present(&pi); }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) sc_drop();
+    else if (r == VK_SUBOPTIMAL_KHR && W.rot) { static uint64_t last; uint64_t now = mono(); if (now - last > 1000000000ull) { last = now; NLOG("window: turned the other way: swapchain made again"); sc_drop(); } }   // (the phone flipped: the turn changed)
     pthread_mutex_unlock(&g_wmu);
     if (fg) { static uint64_t last; uint64_t now = mono(); if (now - last >= 10000000000ull) { uint64_t gn, pl; nr_fg_counts(&gn, &pl);
         if (last) NLOG("frame generation: %llu pictures made in 10 s, %llu frames without one (%dx now)", (unsigned long long)gn, (unsigned long long)pl, nshow > 1 ? nshow : 1 + npic); last = now; } }

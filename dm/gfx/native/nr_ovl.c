@@ -178,7 +178,8 @@ static int tx_upload(VkCommandBuffer cb) {
 // The controls drawn over img (ext, fmt), which is in TRANSFER_DST layout and stays so. 0: nothing to draw
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
     if (!front_overlay || O.failed) return 0;
-    dm_ovl_item it[128]; int n = front_overlay(it, 128, (int)ext.width, (int)ext.height); if (n < 0) n = 0;
+    int rot = nr_sc_rot(); float tw = (float)(rot & 1 ? ext.height : ext.width), th = (float)(rot & 1 ? ext.width : ext.height);   // (the controls laid out in the window's unturned size; the shader turns them)
+    dm_ovl_item it[128]; int n = front_overlay(it, 128, (int)tw, (int)th); if (n < 0) n = 0;
     if (!n && !(TX.gen && TX.w)) return 0;
     if (!ovl_base()) { O.failed = 1; NRED_ONCE(131, "touch overlay: its atlas or layout not made"); return 0; }
     VkPipeline p = ovl_pipe(fmt); VkImageView view = ovl_view(img, fmt); if (!p || !view) return 0;
@@ -213,14 +214,14 @@ int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
     for (int i = 0; i < n; i++) {
         const dm_ovl_item *q = &it[i];
         ovl_pc pc = { { q->x, q->y, q->w, q->h }, { q->r, q->g, q->b, q->a }, { (float)q->shape, q->ring, q->radius, q->h > 0 ? q->w / q->h : 1 },
-                      { (float)q->glyph, q->gscale > 0 ? q->gscale : 0.5f, q->galpha, q->gdark }, { (float)ext.width, (float)ext.height }, 0 };
+                      { (float)q->glyph, q->gscale > 0 ? q->gscale : 0.5f, q->galpha, q->gdark }, { tw, th }, (float)rot };
         nrv.vkCmdPushConstants(cb, O.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         nrv.vkCmdDraw(cb, 6, 1, 0, 0);
     }
     if (tp) {   // the performance line, 1:1 at its place
         nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
         nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, TX.pl, 0, 1, &TX.ds, 0, NULL);
-        ovl_pc pc = { { (float)TX.x, (float)TX.y, (float)TX.up_w, (float)TX.up_h }, { 1, 1, 1, 1 }, { 0 }, { (float)TX.up_w / TX_W, (float)TX.up_h / TX_H, 0, 0 }, { (float)ext.width, (float)ext.height }, 0 };
+        ovl_pc pc = { { (float)TX.x, (float)TX.y, (float)TX.up_w, (float)TX.up_h }, { 1, 1, 1, 1 }, { 0 }, { (float)TX.up_w / TX_W, (float)TX.up_h / TX_H, 0, 0 }, { tw, th }, (float)rot };
         nrv.vkCmdPushConstants(cb, TX.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         nrv.vkCmdDraw(cb, 6, 1, 0, 0);
         __atomic_store_n(&TX.drawn_ns, tx_now(), __ATOMIC_RELAXED);

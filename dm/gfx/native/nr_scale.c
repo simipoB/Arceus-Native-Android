@@ -123,12 +123,13 @@ static VkFramebuffer sc_fb(VkImageView v, VkRenderPass rp, VkExtent2D ext) {
     return VK_NULL_HANDLE;
 }
 
+int nr_scale_ready(VkFormat fmt) { VkPipeline p; VkRenderPass rp; return sc_base() && sc_pipe(0, fmt, &p, &rp); }
 // The picture src (crop cx cy cw ch in its pixels, flipped when its origin is lower left) drawn into box (x y w h) of swapchain image dst (fmt, ext), which is in
 // TRANSFER_DST layout (cleared black) and is left so. set: which of the NSETS descriptor sets (its slot's fence waited on). 0: nothing recorded, the caller blits
 int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32_t cw, int32_t ch, int flip, VkImage dst, VkFormat fmt, VkExtent2D ext, const int32_t box[4], int set) {
     int mode = scaler_mode(); float sh = scale_sharpness(); int col = color_mode();
-    int up = box[2] > cw && box[3] > ch;
-    if (!col && (mode == 2 || sh < 0 || !up)) return 0;   // the plain stretch chosen, or not scaling up (with a colour chosen the sharp shader always runs: it grades)
+    int up = box[2] > cw && box[3] > ch, rot = nr_sc_rot();
+    if (!col && !rot && (mode == 2 || sh < 0 || !up)) return 0;   // the plain stretch chosen, or not scaling up (with a colour chosen the sharp shader always runs: it grades; a turned swapchain always draws here: a blit cannot turn)
     if (!src || !src->img || src->is3d || !(src->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(src->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || set < 0 || set >= NSETS) return 0;
     if (!sc_base()) return 0;
     VkImageView sv = nr_view_get(src, VK_IMAGE_VIEW_TYPE_2D, src->fmt, 0, 1, 0, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT); if (!sv) return 0;
@@ -138,6 +139,7 @@ int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32
     VkImageView view = sc_view(dst, fmt); if (!view) return 0;
     VkFramebuffer fbuf = rp ? sc_fb(view, rp, ext) : VK_NULL_HANDLE; if (rp && !fbuf) return 0;
     if (mode == 2 || sh < 0 || mode == 1) sh = mode == 1 ? 0.7f : 0;   // (graded but smooth: plain bilinear; SGSR chosen with a colour: the sharp default)
+    if (rot && !col && (mode == 2 || !up)) sh = 0;   // (only here for the turn: the plain picture)
     VkDescriptorImageInfo di = { S.samp, sv, VK_IMAGE_LAYOUT_GENERAL };
     VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = S.ds[set], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di };
     nrv.vkUpdateDescriptorSets(N.dev, 1, &w, 0, NULL);
@@ -152,13 +154,20 @@ int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32
            VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, ext }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
            nrv.vkCmdBeginRendering(cb, &ri); }
     // the whole image is the viewport and the box is in the vertices (one triangle twice the box's size), so the scissor is the box (nvn_vk.c scale_rec)
-    VkViewport v = { 0, 0, (float)ext.width, (float)ext.height, 0, 1 }; VkRect2D sc = { { box[0] > 0 ? box[0] : 0, box[1] > 0 ? box[1] : 0 }, { (uint32_t)box[2], (uint32_t)box[3] } };
+    //   (box is in the window's unturned layout, lw x lh; turned, the scissor turns with it: the box is centred, so either quarter turn lands the same)
+    float lw = (float)(rot & 1 ? ext.height : ext.width), lh = (float)(rot & 1 ? ext.width : ext.height);
+    int32_t bx = box[0], by = box[1], bw = box[2], bh = box[3];
+    if (rot & 1) { int32_t t = bx; bx = by; by = t; t = bw; bw = bh; bh = t; }
+    if (rot == 2) { bx = (int32_t)ext.width - bx - bw; by = (int32_t)ext.height - by - bh; }
+    if (bx < 0) { bw += bx; bx = 0; } if (by < 0) { bh += by; by = 0; }
+    if (bx + bw > (int32_t)ext.width) bw = (int32_t)ext.width - bx; if (by + bh > (int32_t)ext.height) bh = (int32_t)ext.height - by;
+    VkViewport v = { 0, 0, (float)ext.width, (float)ext.height, 0, 1 }; VkRect2D sc = { { bx, by }, { (uint32_t)(bw > 0 ? bw : 0), (uint32_t)(bh > 0 ? bh : 0) } };
     nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
     nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, S.pl, 0, 1, &S.ds[set], 0, NULL);
     float tw = (float)src->w, th = (float)src->h;
-    float u0 = cx / tw, u1 = (cx + cw) / tw, v0 = cy / th, v1 = (cy + ch) / th, lw = (float)ext.width, lh = (float)ext.height;
-    scale_pc pc = { { 0 }, { 0 }, { box[0] / lw * 2 - 1, box[1] / lh * 2 - 1, (box[0] + box[2]) / lw * 2 - 1, (box[1] + box[3]) / lh * 2 - 1 }, { 0, 0, 0, 0 } };
+    float u0 = cx / tw, u1 = (cx + cw) / tw, v0 = cy / th, v1 = (cy + ch) / th;
+    scale_pc pc = { { 0 }, { 0 }, { box[0] / lw * 2 - 1, box[1] / lh * 2 - 1, (box[0] + box[2]) / lw * 2 - 1, (box[1] + box[3]) / lh * 2 - 1 }, { (float)rot, 0, 0, 0 } };
     float uv[4] = { u0, flip ? v1 : v0, u1, flip ? v0 : v1 };
     if (which) { float vi[4] = { 1.0f / tw, 1.0f / th, tw, th }; memcpy(pc.p0, vi, sizeof vi); memcpy(pc.p1, uv, sizeof uv); }
     else { float t[4] = { 1.0f / tw, 1.0f / th, sh, (float)col }; memcpy(pc.p0, uv, sizeof uv); memcpy(pc.p1, t, sizeof t); }

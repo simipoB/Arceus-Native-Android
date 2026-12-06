@@ -298,6 +298,8 @@ void nr_set_depth_zero(int on);
 void nr_set_tex_pool_n(int n);
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]);
 int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr_golden.c: the texture as a PNG (golden_play; DM_NR_SHOT on the phone)
+int nr_sc_rot(void);   // nr_api.c: the swapchain's pre-rotation in quarter turns (DM_NR_PRETRANSFORM=1), 0: the system turns the picture
+int nr_scale_ready(VkFormat fmt);   // nr_scale.c: 1 when the upscaler's plain pipeline can be made for fmt (a turned swapchain needs it: a blit cannot turn)
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
 int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32_t cw, int32_t ch, int flip, VkImage dst, VkFormat fmt, VkExtent2D ext, const int32_t box[4], int set);   // nr_scale.c: the menu's upscaler (sharp / SGSR) from src's crop into box of a swapchain image in TRANSFER_DST layout (left so); 0: not drawn, blit
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
