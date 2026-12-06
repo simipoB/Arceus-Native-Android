@@ -240,6 +240,7 @@ int gr_vk_narrow_check(const gr_draw_state *S, const gr_bindings *B) {
 static void gbar_due_out(void) { if (g_gbar && PRI()) gbar_full(PRI()); }   // (the submission's end: what is due, as a full one)
 void gr_vk_want_full(void) { if (gnarrow_on()) g_gbar = 1; }   // (after gr_vk_narrow_check said so and the pass ended)
 static void dc_forget(void);   // (the draw state cache, below gr_vk_draw)
+static uint64_t g_gr_draws, g_pass_draws0;   // (draws recorded, for the pass timings' counts)
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
     P.stw = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
@@ -279,14 +280,15 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = gr_vk_inline() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
     P.rp = nr_rp_on();   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
-    if (P.rp && !nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); return 0; }
+    nr_pass_ts_begin(PRI(), P.w, P.h, P.cfmt[0], P.dfmt); g_pass_draws0 = g_gr_draws;   // (DM_NR_PASSGPU=1: each pass's GPU time, nr_core.c)
+    if (P.rp && !nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); nr_pass_ts_end(PRI(), 0); return 0; }
     if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
     if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1);
     P.open = 1; dc_forget();
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; dc_forget(); if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_report_flush(PRI());
+void gr_vk_pass_end(void) { if (!P.open) return; dc_forget(); if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_pass_ts_end(PRI(), (uint32_t)(g_gr_draws - g_pass_draws0)); nr_report_flush(PRI());
     if (gnarrow_on() && !P.stw) { g_gbar = 2; for (int k = 0; k < 9; k++) if (P.ax[k]) P.ax[k]->att_gen = g_gfull; } else gbar_full(PRI());
     P.open = 0;
     for (int k = 0; k < 9; k++) if (P.ax[k]) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out)   // (nr_report_flush: the timestamps of the counter reports recorded in it)
@@ -794,7 +796,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
-    gr_vk_ds_wrote(S);
+    gr_vk_ds_wrote(S); g_gr_draws++;
     return 1;
 }
 void gr_vk_clear(gr_vk_cb *c, const gr_draw_state *S, const p_clear_color *cc, const p_clear_ds *cd) {
