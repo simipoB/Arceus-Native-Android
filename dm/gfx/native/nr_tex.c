@@ -808,7 +808,12 @@ static void res_apply(float f) {
 }
 // The automatic scale: the GPU's time per frame (nr_core.c) against the frame's budget (DM_FPS_TARGET: 30 or 60, DM_NR_RES_BUDGET=<ms> overrides), judged every
 // 2 s of frames: above 90 % of the budget a step down; below 60 % (and below 80 % once the step up's extra pixels are counted) for 6 s a step up. Steps of 10 %
+// The first step down is the shadow maps drawn every other frame (gr_exec.c shadow_skip: Sword / Shield's 1024 x 1024 map was 4.2 ms of a 25 ms frame on a hot
+// S25+, 12-06), before any pixels go; on the way up, the last step is the shadows every frame again. DM_NR_SHADOW_HALF=0: never; =1: always (a test)
 static const float RES_STEPS[] = { 1.0f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.33f, 0.25f };
+static int g_shadow_half;
+static int shadow_half_mode(void) { static int m = -2; if (m == -2) { const char *e = getenv("DM_NR_SHADOW_HALF"); m = !e || !*e || !strcmp(e, "auto") ? -1 : atoi(e) ? 1 : 0; } return m; }
+int nr_shadow_half(void) { int m = shadow_half_mode(); return m >= 0 ? m : g_shadow_half; }   // (gr_exec.c: the shadow maps every other frame now)
 double nr_gpu_last_ms(void);
 void nr_res_frame(void) {
     g_res_frames++; grave_tick();
@@ -825,9 +830,11 @@ void nr_res_frame(void) {
     if (cool > 0) { cool--; return; }
     int k = 0; while (k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) && RES_STEPS[k] > g_res_cur + 0.001f) k++;
     float down = k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) ? RES_STEPS[k + 1] : g_res_cur, up = k > 0 ? RES_STEPS[k - 1] : 1.0f;
+    if (avg > 0.9 * budget && shadow_half_mode() < 0 && !g_shadow_half) { NLOG("resolution scale: GPU %.1f ms of %.1f: shadow maps every other frame first", avg, budget); g_shadow_half = 1; up_ok = 0; cool = 1; return; }
     if (avg > 0.9 * budget && down >= g_res_min - 0.001f && down < g_res_cur) { NLOG("resolution scale: GPU %.1f ms of %.1f: lower", avg, budget); res_apply(down); up_ok = 0; cool = 1; return; }
     double r = (double)up * up / ((double)g_res_cur * g_res_cur);   // (the pixels a step up adds; the GPU's time grows less than that, so this errs on staying)
     if (hs > 0 && up > hs + 0.001f) up = g_res_cur;   // (not above the settings' scale)
     if (avg < 0.6 * budget && avg * r < 0.8 * budget && up > g_res_cur) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: higher", avg, budget); res_apply(up); up_ok = 0; cool = 2; } }
+    else if (up <= g_res_cur && g_shadow_half && avg < 0.6 * budget && avg * 1.2 < 0.8 * budget) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: shadow maps every frame again", avg, budget); g_shadow_half = 0; up_ok = 0; cool = 2; } }   // (the map's share counted as 20 %)
     else up_ok = 0;
 }

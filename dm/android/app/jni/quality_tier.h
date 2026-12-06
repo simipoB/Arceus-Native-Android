@@ -59,8 +59,9 @@ static int qt_settings(int game, int tier, int sd8, struct qt_set *out) {
 }
 // The native renderer's automatic resolution (nr_tex.c DM_NR_RES_SCALE=auto: down in steps while the GPU is over the frame's budget, back up to 100 % with room),
 //   every tier, with its floor by tier: top 75 %, mid 60 %, low 50 %. SGSR at the scale's boundary (DM_NR_SGSR=1, only does work while the scale is under 1) on
-//   top and mid; low keeps the plain filter (SGSR's extra passes, as the app's own scaler choice: SGSR on a mid or top GPU). Only when the player set no
-//   resolution (DM_RES_CAP, DM_NR_RES_SCALE unset: quality_tier checks), each setting only where unset. A strong phone stays at 100 %
+//   top and mid; low keeps the plain filter (SGSR's extra passes, as the app's own scaler choice: SGSR on a mid or top GPU). Not when the player fixed a
+//   resolution (DM_NR_RES_SCALE, DM_RES_FIXED=1); the 3D render scale slider (DM_RES_CAP) is its ceiling. Each setting only where unset. A strong, cool phone stays at 100 %;
+//   over the frame's budget the shadow maps go to every other frame first (nr_tex.c nr_shadow_half), then the scale steps down
 static int qt_res_settings(int tier, struct qt_set *out) {
     static const char *const floor_[] = { "0.75", "0.6", "0.5" };
     int n = 0;

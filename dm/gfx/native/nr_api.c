@@ -305,6 +305,8 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     return 1;
 }
 static uint64_t g_presents;
+uint64_t nr_present_count(void) { return __atomic_load_n(&g_presents, __ATOMIC_RELAXED); }
+void nr_present_count_add(void) { __atomic_add_fetch(&g_presents, 1, __ATOMIC_RELAXED); }   // (the PC golden player's repeats: each a frame, nr_golden.c)   // (frames presented: gr_exec.c shadow_skip's frame, on the phone and the PC player alike)
 static uint64_t present_body(const tex_t *t, double period_s, const int crop[4]);
 // The performance hint (android_main.c front_frame_work: the hint session, the main threads on the fast cores, the frame's GPU time) as the older engine's
 //   present gives it (nvn_vk.c mtl_present): the frame's work since the last present returned. Under the native renderer nothing called it before 12-06, so

@@ -709,8 +709,10 @@ static void quality_tier(void) {
     int game = DM_PORT_ARCEUS ? QT_ARCEUS : DM_PORT_PALDEA ? QT_PALDEA : QT_GALAR;
     const char *la = getenv("DM_LITE_AUTO"); int lite = la && !strcmp(la, "1");
     struct qt_set q[12]; int n = qt_settings(game, tier, p && !strcmp(p->name, "sd8"), q); char set[320] = "", kept[320] = ""; size_t a = 0, b = 0;
-    // the native renderer's automatic resolution, unless the player chose a resolution (the 3D render scale slider: DM_RES_CAP; or DM_NR_RES_SCALE in env.txt)
-    const char *rc = getenv("DM_RES_CAP"), *rs = getenv("DM_NR_RES_SCALE"); int res_own = (rc && *rc) || (rs && *rs);
+    // the native renderer's automatic resolution, unless the player fixed one (DM_NR_RES_SCALE in env.txt, or DM_RES_FIXED=1). The 3D render scale slider
+    //   (DM_RES_CAP) is the highest it goes (nr_tex.c: the settings' scale is the ceiling under auto): it drops below only while the GPU is over the frame's
+    //   budget (a hot phone), after the shadow maps go to every other frame (12-06; before, any slider value turned the automatic scale off)
+    const char *rc = getenv("DM_RES_CAP"), *rs = getenv("DM_NR_RES_SCALE"), *rf = getenv("DM_RES_FIXED"); int res_own = (rs && *rs) || (rf && !strcmp(rf, "1"));
     // Not on Legends: Arceus (phone 12-05, int14 on the S25+): auto plus SGSR left the 3D picture black (the HUD drew), and auto without SGSR cost the pacing
     //   (247 frames in 10 s, 106 uneven, against a locked 300 with the tier off). Arceus keeps its fixed scale (heat_boot's nr_res_host 0.67) until both are found
     if (!res_own && !DM_PORT_ARCEUS) n += qt_res_settings(tier, q + n);
@@ -723,7 +725,8 @@ static void quality_tier(void) {
             getenv("DM_GRAPHICS") ? getenv("DM_GRAPHICS") : "default", a ? " set" : n ? " nothing set" : " nothing changed", set);
     if (b) fprintf(stderr, "boot: quality tier: the player's own kept:%s\n", kept);
     if (DM_PORT_ARCEUS && !res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out on Legends: Arceus (black picture / uneven pacing under auto)\n");
-    if (res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out, the player chose one (%s=%s)\n", rc && *rc ? "DM_RES_CAP" : "DM_NR_RES_SCALE", rc && *rc ? rc : rs);
+    if (res_own) fprintf(stderr, "boot: quality tier: automatic resolution left out, the player fixed one (%s)\n", rs && *rs ? "DM_NR_RES_SCALE" : "DM_RES_FIXED=1");
+    else if (rc && *rc && !DM_PORT_ARCEUS) fprintf(stderr, "boot: quality tier: the 3D render scale %s is the automatic resolution's ceiling (DM_RES_FIXED=1: held exactly)\n", rc);
 }
 // 1 while the native renderer's automatic resolution runs (DM_NR_RES_SCALE=auto under DM_RENDERER=native: nr_tex.c nr_res_frame steps the scale by the GPU's time).
 //   The fps guard (graphics_auto) then takes no resolution steps for a short frame rate: both would lower the same scale (the guard's through nr_res_host, the

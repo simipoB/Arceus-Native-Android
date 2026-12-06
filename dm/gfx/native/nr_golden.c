@@ -144,4 +144,5 @@ static void img_stats(nr_img *x, void *u) {
 void nr_debug_img_stats(void) { if (getenv("DM_NR_IMGSTATS")) nr_img_each(img_stats, NULL); }
 
 // golden_play DM_GOLDEN_REPEAT: a present between repeated frames, as nr_present marks it (the shown texture read; the next frame's passes numbered from 0)
-void nr_golden_frame_mark(const tex_t *t) { nr_img *x = nr_img_for(t); if (x) nr_img_read(x); nr_exec_frame_end(); }
+void nr_present_count_add(void);
+void nr_golden_frame_mark(const tex_t *t) { nr_img *x = nr_img_for(t); if (x) nr_img_read(x); nr_exec_frame_end(); nr_present_count_add(); }   // (a frame presented: gr's shadow_skip counts by it)

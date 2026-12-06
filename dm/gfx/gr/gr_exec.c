@@ -134,12 +134,39 @@ static int pass_begin_raw(const p_clear_ds *cds) {
     P.open = 1; P.rt_key = hash(&P.rt, sizeof P.rt, 0xcbf29ce484222325ull); g_pdraws0 = g_draws;
     return 1;
 }
+// ---------- Shadow maps every other frame (nr_tex.c nr_shadow_half: the automatic scale's first step down, while the GPU is over the frame's budget). A shadow map
+// here: a square 2D (or 2D array: the cascades as its layers) depth-only target (16, 24 or 32-bit float, no stencil) of 512 or more, any colour targets of its size. On a skipped frame every clear and draw into it is left out and the lighting samples
+// what it held from the frame before; only a map drawn in the frame just before is skipped, so it is never two frames old and a new map (a scene change) is
+// drawn at once. Its clears waiting or carried are dropped with it (done later, they would empty the old map) ----------
+static int g_rt_skip; static uint64_t g_shadow_skipped, g_shadow_drawn;
+static struct { const void *mem; uint64_t drawn, decided; int skip; } g_sm[8];
+static int shadow_target(const p_set_rt *rt) {   // (a depth-only format, as shadow maps use: the scene's depth targets carry stencil (D24S8); colour targets only of the map's size)
+    const tex_t *d = rt->depth; if (!d || (d->d.target != NVN_TEXTURE_TARGET_2D && d->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) || d->d.width != d->d.height || d->d.width < 512) return 0;
+    if (d->d.format != NVN_FORMAT_DEPTH16 && d->d.format != NVN_FORMAT_DEPTH24 && d->d.format != NVN_FORMAT_DEPTH32F) return 0;
+    for (int i = 0; i < rt->n && i < 8; i++) if (rt->color[i] && (rt->color[i]->d.width != d->d.width || rt->color[i]->d.height != d->d.height)) return 0;   // (Scarlet sets one beside its map)
+    return !(rt->has_dview && rt->dview.set_levels && rt->dview.base_level);   // (its top level)
+}
+static int shadow_skip(const p_set_rt *rt) {
+    extern int nr_shadow_half(void) __attribute__((weak)); extern uint64_t nr_present_count(void) __attribute__((weak));
+    if (!nr_shadow_half || !nr_present_count || !shadow_target(rt)) return 0;
+    uint64_t f = nr_present_count() + 1; const void *mem = rt->depth->mem; int i, old = 0;
+    for (i = 0; i < 8 && g_sm[i].mem != mem; i++) if (g_sm[i].decided < g_sm[old].decided) old = i;
+    if (i == 8) { i = old; g_sm[i].mem = mem; g_sm[i].drawn = 0; g_sm[i].decided = (uint64_t)-1; }
+    if (g_sm[i].decided != f) { g_sm[i].decided = f; g_sm[i].skip = nr_shadow_half() && g_sm[i].drawn && g_sm[i].drawn + 1 == f;   // (drawn 0: never drawn yet)
+        if (!g_sm[i].skip) g_sm[i].drawn = f;
+        if (g_sm[i].skip) g_shadow_skipped++; else g_shadow_drawn++;
+        if (g_shadow_skipped == 1 && g_sm[i].skip) LOG("[gr] shadow map %ux%u drawn every other frame (the GPU over its budget: nr_shadow_half)", rt->depth->d.width, rt->depth->d.height); }
+    if (g_sm[i].skip) for (int j = 0; j < g_ncr; ) { if (CR[j].ds && CR[j].rt.depth && CR[j].rt.depth->mem == mem) CR[j] = CR[--g_ncr]; else j++; }   // (its carried clears go too)
+    return g_sm[i].skip;
+}
 static uint64_t g_rt_merged;
 static void set_rt(const p_set_rt *rt) {   // (the same targets again: the pass stays open, as nr_exec.c's, no store, barrier and load in between)
     if (P.open && P.rt_set && !memcmp(rt, &P.rt, sizeof *rt)) { g_rt_merged++; return; }
     pass_end();
+    if (g_rt_skip) { PD.cn = 0; PD.dson = 0; }   // (a skipped shadow map's waiting clears: dropped)
     if (pend_any() && memcmp(rt, &P.rt, sizeof *rt)) pend_to_carry();
     P.rt = *rt; P.rt_set = 1;
+    g_rt_skip = shadow_skip(rt);
 }
 static void set_rt_views(int n, const void *const *color, const void *depth) {
     p_set_rt nrt; memset(&nrt, 0, sizeof nrt);
@@ -303,6 +330,7 @@ static void split_check(void) {
     if (g_splits == 1 || !(g_splits & 63)) LOG("[gr] a submission sent in parts (%llu parts so far): too many secondaries in one", (unsigned long long)g_splits);
 }
 static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
+    if (g_rt_skip && !into) return;   // (a shadow map skipped this frame: shadow_skip)
     if (S.rast_discard) {   // a transform feedback capture: on the primary, in an empty pass of its own (the open pass ends); without capturing, nothing to do
         if (!S.tf_on) return;
         if (into) { static int once; if (!once++) LOG("[RED] DM_GR=2: a transform feedback capture inside a kept secondary: left out"); return; }
@@ -432,6 +460,7 @@ _Static_assert(sizeof(grc_program) == sizeof(p_bind_program) && sizeof(grc_tf_bi
     sizeof(grc_viewports_xywh) == sizeof(p_viewports) && sizeof(grc_scissor) == sizeof(p_scissor) && sizeof(grc_depth_range) == sizeof(p_depth_range),
     "gr state: NVN's layouts");
 static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
+    if (g_rt_skip) return;   // (a shadow map skipped this frame: its old content kept)
     if (!P.open && pend_on() && clear_whole() && (!cc || (cc->mask & 0xf) == 0xf) && (!cds || !cds->stencil_mask || (cds->stencil_mask & 0xff) == 0xff)) { pend_add(cc, cds); return; }   // (waits: the pass's load)
     if (cds && P.open && gr_vk_ds_sampled && gr_vk_ds_sampled()) pass_end();   // (the pass samples its depth / stencil: a clear of them ends it first, gr_vk_hazard)
     if (!P.open && !pass_begin(NULL)) return;
@@ -557,7 +586,7 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
             if (bits) { if (P.open) pass_end(); else { clears_out(); gr_vk_barrier(bits); } } } break;
         case GRC_CLEAR_DS: if (!state_only && !into) { const grc_clear_ds *c = a;   // as the NVN backend: depth-only targets, a full scissor, then the clear (as the pass's load)
             set_rt_views(0, NULL, c->view); S.sc[0][0] = S.sc[0][1] = 0; S.sc[0][2] = S.sc[0][3] = 0x7fffffff; S.nsc = S.nsc < 1 ? 1 : S.nsc;
-            p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; if (pend_on() && !P.open) pend_add(NULL, &cd); else pass_begin(&cd); } break;   // (waits for the pass's first draw: its load)
+            p_clear_ds cd = { c->depth, (c->mode & 1) != 0, c->stencil, (c->mode & 2) ? 0xff : 0 }; if (g_rt_skip) break; if (pend_on() && !P.open) pend_add(NULL, &cd); else pass_begin(&cd); } break;   // (waits for the pass's first draw: its load)
         case GRC_COPY_BUFFER: if (!state_only && !into) { const grc_copy_buffer *c = a; outside(); gr_vk_copy_buffer(c->dst, c->src, c->size); } break;
         case GRC_TIMESTAMP: if (!state_only && !into) { outside(); gr_vk_timestamp(((const grc_timestamp *)a)->addr); } break;
         case GRC_CLEAR_COLOR: if (!state_only && !into) clear_color(a); break;
