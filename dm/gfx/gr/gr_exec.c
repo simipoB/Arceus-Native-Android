@@ -437,7 +437,9 @@ static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
     gr_vk_clear(P.sec, &S, cc, cds);
 }
+static long gr_stopat(void) { static long v = -2; if (v == -2) { const char *e = getenv("DM_GR_STOPAT"); v = e ? atol(e) : -1; } return v; }   // (diagnosis: after that many draws nothing more is done, state only: the images as they were then)
 static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, int state_only) {
+    if (gr_stopat() >= 0 && (long)g_draws >= gr_stopat()) state_only = 1;
     if (nvn_op_state(h->op)) g_dirty = 1;
     switch (h->op) {
     case OP_BEGIN: case OP_END: case OP_JUMP: break;
@@ -521,6 +523,7 @@ static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only) {
     for (;;) {
         const grc_hdr *h = (const grc_hdr *)p; const void *a = h + 1;
         if ((h->op >= GRC_VIEWPORT_SCISSOR && h->op <= GRC_POOL) || h->op == GRC_LINE_WIDTH || h->op == GRC_CLEAR_DS) g_dirty = 1;
+        if (gr_stopat() >= 0 && (long)g_draws >= gr_stopat()) state_only = 1;
         switch (h->op) {
         case GRC_END: return;
         case GRC_NEXT: { const uint8_t *nx; memcpy(&nx, a, 8); p = nx; continue; }
@@ -673,7 +676,7 @@ void gr_exec_nvn_end(void) {
     g_ntransient = 0;
     if (getenv("DM_GR_STATS")) LOG("[gr] submission: %llu draws, nested lists: %llu kept secondaries run, %llu made, %llu walked inline",
         (unsigned long long)g_draws, (unsigned long long)g_hits, (unsigned long long)g_misses, (unsigned long long)g_inline_calls);
-    if (getenv("DM_GR_STATS")) { extern uint64_t gr_vk_dedup_skipped(void), gr_vk_dedup_sent(void); LOG("[gr] draw state: %llu driver calls made, %llu left out as the same as the draw before (DM_GR_DEDUP=0: none)", (unsigned long long)gr_vk_dedup_sent(), (unsigned long long)gr_vk_dedup_skipped()); }
+    if (getenv("DM_GR_STATS")) { extern uint64_t gr_vk_dedup_skipped(void), gr_vk_dedup_sent(void); { extern void nr_mt_stats(void); nr_mt_stats(); } LOG("[gr] draw state: %llu driver calls made, %llu left out as the same as the draw before (DM_GR_DEDUP=0: none)", (unsigned long long)gr_vk_dedup_sent(), (unsigned long long)gr_vk_dedup_skipped()); }
     if (getenv("DM_GR_STATS")) LOG("[gr] clears: %llu passes began with waiting clears as their load, %llu carried, %llu done as passes of their own; %llu passes", (unsigned long long)g_pend_folded, (unsigned long long)g_carried, (unsigned long long)g_carry_flushed, (unsigned long long)g_passes);
 }
 void gr_exec_submit_nvn(const uint8_t *handle) {

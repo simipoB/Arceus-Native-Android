@@ -214,6 +214,7 @@ static void init_once(void) {
     if (N.maxpush) { VkPhysicalDevicePushDescriptorPropertiesKHR pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
         nrv.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdPushDescriptorSetKHR"); N.maxpush = nrv.vkCmdPushDescriptorSetKHR ? pp.maxPushDescriptors : 0; NLOG("push descriptors: programs with up to %u descriptors", N.maxpush); }
+    nr_mt_install();   // (DM_NR_MT: the submission's commands recorded on worker threads, nr_mt.c; after every vkCmd* is loaded, before anything records)
     if (N.host_import && !nrv.vkGetPhysicalDeviceProperties2) N.host_import = 0;
     if (N.host_import) { VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2); N.import_align = hp.minImportedHostPointerAlignment; }
@@ -369,7 +370,7 @@ static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a li
     if (ms < 0 || ms > 10000) return;
     nr_frame_gpu_add(s->frame, ms);
     g_gpu_last = ms; g_gpu_ms[g_gpu_n++] = (float)ms;
-    if (g_gpu_n == 300) { float c[300]; memcpy(c, g_gpu_ms, sizeof c); qsort(c, 300, sizeof *c, fcmp); NLOG("gpu time per submission: p50 %.2f / p95 %.2f / max %.2f ms (300)", c[150], c[285], c[299]); g_gpu_n = 0; }
+    if (g_gpu_n == 300) { float c[300]; memcpy(c, g_gpu_ms, sizeof c); qsort(c, 300, sizeof *c, fcmp); NLOG("gpu time per submission: p50 %.2f / p95 %.2f / max %.2f ms (300)", c[150], c[285], c[299]); g_gpu_n = 0; nr_mt_stats(); }
 }
 double nr_gpu_last_ms(void) { return g_gpu_last; }
 // ---------- DM_NR_PASSGPU=1: each pass's GPU time, summed by its place in the submission; every 300 submissions the costliest passes ----------
@@ -525,6 +526,7 @@ void nr_sub_begin(void) {
     sub_poll(s, UINT64_MAX);
     reset_take(s);
     s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0;
+    if (g_nr_mt) { nr_mt_slot_begin((int)(s - g_subs)); s->cb = nr_mt_vcb(); }   // (DM_NR_MT: a stand-in, its commands recorded by the workers, nr_mt.c)
     for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi);
@@ -544,7 +546,7 @@ static uint64_t g_splits;
 void nr_sub_split(void) {
     nr_sub *s = g_nr_sub; if (!s) return;
     if (s->spi + 2 > 64) return;
-    VkCommandBuffer ncb = sub_spare(s), npre = sub_spare(s); if (!ncb || !npre) return;
+    VkCommandBuffer ncb = g_nr_mt ? s->cb : sub_spare(s), npre = sub_spare(s); if (!ncb || !npre) return;   // (DM_NR_MT: the stand-in again, a new stream)
     int ts = s->qp && s->nq < 63; if (ts) { nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2 + 1); s->nq++; }
     nrv.vkEndCommandBuffer(s->cb);
     VkCommandBuffer cbs[2]; uint32_t n = 0;

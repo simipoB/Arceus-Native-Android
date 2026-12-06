@@ -108,14 +108,17 @@ void nr_img_each(void (*fn)(nr_img *x, void *u), void *u);
 #include "nvn_tex.h"
 // raw bytes of level 0 / layer 0, any colour format (block-compressed included): a byte sum and a hash, for comparing uploads
 static void img_raw(nr_img *x) {
-    if (!x->img || x->samples > 1 || x->is3d || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
-    int bw = 1, bh = 1, bpb = nvn_fmt_bpb(x->d.format, &bw, &bh); if (!bpb) return;
+    if (!x->img || x->samples > 1 || x->is3d) return;
+    int dep = !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT);   // (depth: its depth aspect, 4 bytes a texel but D16's 2)
+    if (!(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && !dep) return;
+    int bw = 1, bh = 1, bpb = dep ? (x->fmt == VK_FORMAT_D16_UNORM ? 2 : 4) : nvn_fmt_bpb(x->d.format, &bw, &bh); if (!bpb) return;
     VkDeviceSize n = (VkDeviceSize)((x->w + bw - 1) / bw) * ((x->h + bh - 1) / bh) * bpb; void *map; VkDeviceMemory mem; VkBuffer rb = nr_buf_make(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &map, &mem);
     VkCommandBuffer cb = nr_once_begin();
-    VkBufferImageCopy rg = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { x->w, x->h, 1 } };
+    VkBufferImageCopy rg = { .imageSubresource = { dep ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { x->w, x->h, 1 } };
     nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &rg); nr_once_end(cb);
     uint64_t sum = 0, h = 1469598103934665603ull; const uint8_t *p = map; for (VkDeviceSize i = 0; i < n; i++) { sum += p[i]; h = (h ^ p[i]) * 1099511628211ull; }
-    NLOG("raw %ux%u nvn %#x layers %u levels %u: sum %llu hash %016llx", x->w, x->h, x->d.format, x->layers, x->levels, (unsigned long long)sum, (unsigned long long)h);
+    NLOG("raw %p %ux%u nvn %#x layers %u levels %u: sum %llu hash %016llx", (const void *)x->mem, x->w, x->h, x->d.format, x->layers, x->levels, (unsigned long long)sum, (unsigned long long)h);
+    { const char *dd = getenv("DM_NR_RAWDUMP"); if (dd) { char fn[1024]; snprintf(fn, sizeof fn, "%s/%p-%ux%u-%x.raw", dd, (const void *)x->mem, x->w, x->h, x->d.format); FILE *f = fopen(fn, "wb"); if (f) { fwrite(map, 1, (size_t)n, f); fclose(f); } } }   // (diagnosis: the bytes themselves)
     nrv.vkDestroyBuffer(N.dev, rb, NULL); nrv.vkFreeMemory(N.dev, mem, NULL);
 }
 

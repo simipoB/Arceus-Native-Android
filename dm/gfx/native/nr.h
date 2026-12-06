@@ -120,6 +120,10 @@ void *nr_arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *of
 VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l);
 VkCommandBuffer nr_pre_cb(void);     // the current submission's set-up command buffer (begun on first use)
 void nr_barrier_all(VkCommandBuffer cb);
+// nr_mt.c (DM_NR_MT=<workers>): the submission's commands recorded on worker threads; g_nr_sub->cb is then a stand-in that only nrv's functions take
+extern int g_nr_mt;
+void nr_mt_install(void); void nr_mt_slot_begin(int slot); VkCommandBuffer nr_mt_vcb(void); void nr_mt_stats(void);
+PFN_vkCmdExecuteCommands nr_mt_exec_fn(PFN_vkCmdExecuteCommands real);   // (gr_vk.c's own vkCmdExecuteCommands, wrapped the same way)
 VkCommandBuffer nr_once_begin(void);   // a one-off command buffer (outside any submission), submitted and waited for by nr_once_end
 void nr_once_end(VkCommandBuffer cb);
 void nr_sub_begin(void);

@@ -148,7 +148,7 @@ static void sweep_dead(void) {   // (the secondaries whose last submission the G
 static int setup(void) {
     if (g_pool) return 1;
     nr_init(); if (!N.dev) return 0;
-    p_vkCmdExecuteCommands = (PFN_vkCmdExecuteCommands)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdExecuteCommands");
+    p_vkCmdExecuteCommands = nr_mt_exec_fn((PFN_vkCmdExecuteCommands)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdExecuteCommands"));   // (DM_NR_MT: on the stand-in, recorded for the workers)
     p_vkFreeDescriptorSets = (PFN_vkFreeDescriptorSets)nrv.vkGetDeviceProcAddr(N.dev, "vkFreeDescriptorSets");
     p_vkDestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)nrv.vkGetDeviceProcAddr(N.dev, "vkDestroyDescriptorPool");
     p_vkResetDescriptorPool = (PFN_vkResetDescriptorPool)nrv.vkGetDeviceProcAddr(N.dev, "vkResetDescriptorPool");
