@@ -13,6 +13,7 @@
 #include <time.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -114,6 +115,7 @@ static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) 
     { const char *sk = getenv("DM_NR_RES_SKIP"); if (sk) { char k[16]; snprintf(k, sizeof k, ",%d,", (int)x->fmt); char b[256]; snprintf(b, sizeof b, ",%s,", sk); if (strstr(b, k)) return 0; } }   // (diagnosis: Vulkan formats left full size, comma-separated)
     float a = (float)x->w / (float)x->h; return a >= 1.25f && a <= 2.6f;
 }
+#define NR_NOREC ((VkCommandBuffer)(uintptr_t)1)   // (img_make_ex: made only, nothing recorded)
 static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb);
 // ---------- Lighter textures (DM_NR_TEX_LOD=1; the quality tier sets it on mid / low phones): the game's packaged block-compressed textures of at least DM_NR_TEX_LOD_MIN
 // (default 1024) on the long side, with mip levels, are loaded from their second level: a quarter of the memory and of the texture reads; drawn as a scaled image
@@ -210,6 +212,7 @@ static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {  
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = nr_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
     if (nrv.vkAllocateMemory(N.dev, &ai, NULL, &x->dmem)) { NLOG("[RED] image memory (%llu bytes) not allocated", (unsigned long long)mr.size); nrv.vkDestroyImage(N.dev, x->img, NULL); free(x); return NULL; }
     nrv.vkBindImageMemory(N.dev, x->img, x->dmem, 0);
+    if (wcb == NR_NOREC) return x;   // (made on the resolution helper thread: its first layout and clear recorded at the swap, img_first_rec)
     // into GENERAL (its layout for good), cleared to 0: storage never written reads 0 here, not garbage
     VkCommandBuffer cb = wcb ? wcb : g_nr_sub ? nr_pre_cb() : nr_once_begin();
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -756,11 +759,24 @@ static void grave_tick(void) {
     g_ngrave = k;
 }
 void nr_rp_drop_view_fbs(void);   // nr_rp.c: framebuffers holding views, to the graveyard (views are about to change)
-static int res_remake(nr_img *x, float f, VkCommandBuffer cb) {   // x made again at scale f, its content blitted over (level by level), recorded into cb (res_apply: one submission for all); 1 changed
+static void img_first_rec(nr_img *x, VkCommandBuffer cb) {   // a helper-made image's first layout (GENERAL) and clear, as img_make_ex records them
+    VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img, .subresourceRange = { x->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
+    nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+    VkImageSubresourceRange all = { x->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+    int bw = 1, bh = 1; nvn_fmt_bpb(x->d.format, &bw, &bh);
+    if (bw > 1 || bh > 1) ;
+    else if (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue c = {{0}}; nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
+    else { VkClearDepthStencilValue c = { 0, 0 }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
+}
+static void img_unmade(nr_img *n) { if (!n) return; if (n->img) nrv.vkDestroyImage(N.dev, n->img, NULL); if (n->dmem) nrv.vkFreeMemory(N.dev, n->dmem, NULL); free(n->views); free(n); }   // (a helper-made image never used)
+static int res_remake(nr_img *x, float f, VkCommandBuffer cb, nr_img *pre) {   // x made again at scale f (or pre, made so on the helper thread), its content blitted over (level by level), recorded into cb (res_apply: one submission for all); 1 changed
     uint32_t nw = f < 1 ? (uint32_t)(x->lw * f + 0.5f) : x->lw, nh = f < 1 ? (uint32_t)(x->lh * f + 0.5f) : x->lh; if (!nw) nw = 1; if (!nh) nh = 1;
-    if (nw == x->w && nh == x->h) return 0;
-    tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem;
-    nr_img *n = img_make_ex(&tt, f, cb); if (!n) return 0;   // (its first layout and clear into cb, a barrier after them)
+    if (nw == x->w && nh == x->h) { img_unmade(pre); return 0; }
+    nr_img *n = pre;
+    if (n && (n->w != nw || n->h != nh || n->fmt != x->fmt || n->layers != x->layers)) { img_unmade(n); n = NULL; }   // (not what x needs now: made here)
+    if (n) img_first_rec(n, cb);
+    else { tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem; n = img_make_ex(&tt, f, cb); if (!n) return 0; }   // (its first layout and clear into cb)
     nr_barrier_all(cb);
     if (x->samples == 1) for (uint32_t l = 0; l < x->levels && l < n->levels; l++) {
         uint32_t sw = x->w >> l ? x->w >> l : 1, sh = x->h >> l ? x->h >> l : 1, dw = n->w >> l ? n->w >> l : 1, dh = n->h >> l ? n->h >> l : 1;
@@ -798,16 +814,51 @@ void nr_img_undrop(nr_img *x) {
     free(n->views); free(n);
     static uint64_t k; if (k++ < 8) NLOG("textures: %ux%u (format %d) made whole again: a copy, clear or read touches it (DM_NR_TEX_LOD)", x->lw, x->lh, x->fmt);
 }
-static void res_apply(float f) {
-    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    // one command buffer and one wait for every target (12-06: a submission and a wait each made Sword / Shield's 78 targets a 190-330 ms stall on the S25+)
+// A change of scale: the new images made on a helper thread first (DM_NR_RES_ASYNC=0: all on the render thread, as before), then at a frame's end one command buffer
+//   records their first layouts, the blits and the swaps, with one wait. S25+ 12-06, Sword / Shield's 78 targets: 94-142 ms of making them (vkCreateImage,
+//   vkAllocateMemory each) and 13-18 ms of the GPU's, all on the render thread: a pause at every step
+static struct { float f; int n; nr_img **x, **nn; _Atomic int state; } g_rp;   // state 0 none, 1 the helper making them, 2 ready
+static void res_apply_with(float f, int use_pre) {
+    struct timespec a, b, m; clock_gettime(CLOCK_MONOTONIC, &a);
     VkCommandBuffer cb = nr_once_begin();
-    int n = 0; for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->elig && x->img) n += res_remake(x, f, cb);
+    int n = 0, pre_used = 0;
+    for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) {
+        if (!x->elig || !x->img) continue;
+        nr_img *pre = NULL; if (use_pre) for (int i = 0; i < g_rp.n; i++) if (g_rp.x[i] == x) { pre = g_rp.nn[i]; g_rp.nn[i] = NULL; break; }
+        if (pre) pre_used++;
+        n += res_remake(x, f, cb, pre); }
+    if (use_pre) { for (int i = 0; i < g_rp.n; i++) img_unmade(g_rp.nn[i]); free(g_rp.x); free(g_rp.nn); g_rp.x = g_rp.nn = NULL; g_rp.n = 0; atomic_store(&g_rp.state, 0); }
+    clock_gettime(CLOCK_MONOTONIC, &m);
     nr_once_end(cb);
     if (n) nr_rp_drop_view_fbs();
     clock_gettime(CLOCK_MONOTONIC, &b);
-    NLOG("resolution scale: now %d %% (%d targets made again in %.1f ms)", (int)(f * 100 + 0.5f), n, (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+    NLOG("resolution scale: now %d %% (%d targets made again in %.1f ms on the render thread: %.1f recording%s, %.1f the GPU's; %d made ahead)", (int)(f * 100 + 0.5f), n, (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6,
+         (m.tv_sec - a.tv_sec) * 1e3 + (m.tv_nsec - a.tv_nsec) / 1e6, pre_used < n ? " and making" : "", (b.tv_sec - m.tv_sec) * 1e3 + (b.tv_nsec - m.tv_nsec) / 1e6, pre_used);
     g_res_cur = f;
+}
+static void res_apply(float f) { res_apply_with(f, 0); }
+static void *res_prep_main(void *u) {
+    (void)u; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < g_rp.n; i++) { nr_img *x = g_rp.x[i]; tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem; g_rp.nn[i] = img_make_ex(&tt, g_rp.f, NR_NOREC); }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    NLOG("resolution scale: %d images for %d %% made on the helper thread in %.1f ms", g_rp.n, (int)(g_rp.f * 100 + 0.5f), (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+    atomic_store(&g_rp.state, 2);
+    return NULL;
+}
+static int res_async_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_RES_ASYNC"); v = !(e && !strcmp(e, "0")); } return v; }
+static void res_request(float f) {   // (a new scale wanted: made ahead, swapped in by nr_res_frame once ready)
+    if (!res_async_on()) { res_apply(f); return; }
+    int st = atomic_load(&g_rp.state);
+    if (st == 1) return;   // (the helper is still on it; a different scale waits for the next judgement)
+    if (st == 2) { if (g_rp.f == f) return; for (int i = 0; i < g_rp.n; i++) img_unmade(g_rp.nn[i]); free(g_rp.x); free(g_rp.nn); g_rp.x = g_rp.nn = NULL; g_rp.n = 0; atomic_store(&g_rp.state, 0); }
+    int cap = 0; pthread_mutex_lock(&g_tmu);
+    for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->elig && x->img) cap++;
+    g_rp.x = calloc(cap ? cap : 1, sizeof *g_rp.x); g_rp.nn = calloc(cap ? cap : 1, sizeof *g_rp.nn); g_rp.n = 0;
+    for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->elig && x->img && g_rp.n < cap) g_rp.x[g_rp.n++] = x;
+    pthread_mutex_unlock(&g_tmu);
+    g_rp.f = f; atomic_store(&g_rp.state, 1);
+    pthread_t t; if (pthread_create(&t, NULL, res_prep_main, NULL)) { atomic_store(&g_rp.state, 0); free(g_rp.x); free(g_rp.nn); g_rp.x = g_rp.nn = NULL; g_rp.n = 0; res_apply(f); return; }
+    pthread_detach(t);
 }
 // The automatic scale: the GPU's time per frame (nr_core.c) against the frame's budget (DM_FPS_TARGET: 30 or 60, DM_NR_RES_BUDGET=<ms> overrides), judged every
 // 2 s of frames: above 90 % of the budget a step down; below 60 % (and below 80 % once the step up's extra pixels are counted) for 6 s a step up. Steps of 10 %
@@ -821,9 +872,10 @@ double nr_gpu_last_ms(void);
 void nr_res_frame(void) {
     g_res_frames++; grave_tick();
     if (g_nr_sub || !N.dev) return;
+    if (atomic_load(&g_rp.state) == 2) { res_apply_with(g_rp.f, 1); return; }   // (the helper's images ready: swapped in now)
     float hs = res_host();
     if (hs > 0) { float want = (float)(int)(hs * 20 + 0.5f) / 20; if (want > 0.99f) want = 1; if (want < 0.25f) want = 0.25f;   // (the settings' scale: the ceiling under auto)
-        if (!g_res_auto ? want != g_res_cur : g_res_cur > want + 0.001f) { res_apply(want); return; } }
+        if (!g_res_auto ? want != g_res_cur : g_res_cur > want + 0.001f) { res_request(want); return; } }
     if (!g_res_auto) return;
     static double sum; static int n, up_ok, cool; static double budget = -1;
     if (budget < 0) { const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); budget = b ? atof(b) : 1000.0 / (t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; }
@@ -834,10 +886,10 @@ void nr_res_frame(void) {
     int k = 0; while (k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) && RES_STEPS[k] > g_res_cur + 0.001f) k++;
     float down = k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) ? RES_STEPS[k + 1] : g_res_cur, up = k > 0 ? RES_STEPS[k - 1] : 1.0f;
     if (avg > 0.9 * budget && shadow_half_mode() < 0 && !g_shadow_half) { NLOG("resolution scale: GPU %.1f ms of %.1f: shadow maps every other frame first", avg, budget); g_shadow_half = 1; up_ok = 0; cool = 1; return; }
-    if (avg > 0.9 * budget && down >= g_res_min - 0.001f && down < g_res_cur) { NLOG("resolution scale: GPU %.1f ms of %.1f: lower", avg, budget); res_apply(down); up_ok = 0; cool = 1; return; }
+    if (avg > 0.9 * budget && down >= g_res_min - 0.001f && down < g_res_cur) { NLOG("resolution scale: GPU %.1f ms of %.1f: lower", avg, budget); res_request(down); up_ok = 0; cool = 1; return; }
     double r = (double)up * up / ((double)g_res_cur * g_res_cur);   // (the pixels a step up adds; the GPU's time grows less than that, so this errs on staying)
     if (hs > 0 && up > hs + 0.001f) up = g_res_cur;   // (not above the settings' scale)
-    if (avg < 0.6 * budget && avg * r < 0.8 * budget && up > g_res_cur) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: higher", avg, budget); res_apply(up); up_ok = 0; cool = 2; } }
+    if (avg < 0.6 * budget && avg * r < 0.8 * budget && up > g_res_cur) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: higher", avg, budget); res_request(up); up_ok = 0; cool = 2; } }
     else if (up <= g_res_cur && g_shadow_half && avg < 0.6 * budget && avg * 1.2 < 0.8 * budget) { if (++up_ok >= 3) { NLOG("resolution scale: GPU %.1f ms of %.1f: shadow maps every frame again", avg, budget); g_shadow_half = 0; up_ok = 0; cool = 2; } }   // (the map's share counted as 20 %)
     else up_ok = 0;
 }

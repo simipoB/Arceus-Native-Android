@@ -35,9 +35,14 @@ static gr_list *obj_list(const void *o) {
 }
 static void obj_set(const void *o, gr_list *l) {   // (l NULL: the object's list is gone; its key stays, so probes go on past it)
     pthread_mutex_lock(&g_obj_mu);
-    uint32_t s = obj_slot(o), k = 0;
-    while (k < OT && g_obj_k[s] && g_obj_k[s] != o) { s = (s + 1) & (OT - 1); k++; }
-    if (k < OT) { g_obj_k[s] = o; g_obj_v[s] = l; }
+    // a key whose list is gone stays as a tombstone (probes go on past it); a new key takes the first tombstone on its path once the whole path shows it is not
+    //   there. Before, tombstones were never taken and a long session filled the table (Shield, S25+ 12-06: 16384 after ~2.5 min of walking, a list then lost)
+    uint32_t s = obj_slot(o), k = 0; int64_t tomb = -1;
+    while (k < OT && g_obj_k[s] && g_obj_k[s] != o) { if (tomb < 0 && !g_obj_v[s]) tomb = s; s = (s + 1) & (OT - 1); k++; }
+    if (k < OT && g_obj_k[s] == o) g_obj_v[s] = l;
+    else if (!l) { }   // (gone, and not in the table: nothing to keep)
+    else if (tomb >= 0) { g_obj_k[tomb] = o; g_obj_v[tomb] = l; }
+    else if (k < OT) { g_obj_k[s] = o; g_obj_v[s] = l; }
     else { static int red; if (!red++) LOG("[RED] DM_GR=2: more than %d command buffer objects: one is left without a list", OT); }
     pthread_mutex_unlock(&g_obj_mu);
     atomic_fetch_add_explicit(&g_obj_gen, 1, memory_order_release);
