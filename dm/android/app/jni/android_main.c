@@ -1102,8 +1102,7 @@ static int heat_now(int saver, float cs, int *calm) {
           if (want < cur - 0.05f) cur -= 0.05f; else if (want > cur + 0.02f) cur += 0.02f; else cur = want;
           nr_res_heat(cur);
           if (cur < said - 0.049f || cur > said + 0.049f || (cur == 1.0f && said != 1.0f)) { said = cur;
-              fprintf(stderr, "heat: automatic resolution's GPU budget %.0f %% (thermal status %d, headroom%s %.2f)
-", cur * 100.0, st, sus ? " now" : "", (double)g_heat_hr); } } }
+              fprintf(stderr, "heat: automatic resolution's GPU budget %.0f %% (thermal status %d, headroom%s %.2f)\n", cur * 100.0, st, sus ? " now" : "", (double)g_heat_hr); } } }
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t t = (uint64_t)ts.tv_sec;
     if (!!why != !!was)
         fprintf(stderr, "heat: %s (thermal status %d, headroom%s %.2f, GPU limit %.0f %% of its top clock%s)\n", why ? "hot" : "no longer hot", st, sus ? " now" : "", (double)g_heat_hr,
