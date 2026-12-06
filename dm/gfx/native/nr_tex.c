@@ -869,6 +869,10 @@ static int g_shadow_half;
 static int shadow_half_mode(void) { static int m = -2; if (m == -2) { const char *e = getenv("DM_NR_SHADOW_HALF"); m = !e || !*e || !strcmp(e, "auto") ? -1 : atoi(e) ? 1 : 0; } return m; }
 int nr_shadow_half(void) { int m = shadow_half_mode(); return m >= 0 ? m : g_shadow_half; }   // (gr_exec.c: the shadow maps every other frame now)
 double nr_gpu_last_ms(void);
+// The phone's heat narrows the budget (android_main.c heat_now, every 5 s: Android's headroom, 1.0 = throttling): a phone at 60-90 % of the budget never stepped
+//   down, and warmed into its clock caps over a long session. 1.0 = the whole budget
+static _Atomic float g_res_heat = 1.0f;
+void nr_res_heat(float f) { if (f > 0.5f && f <= 1.0f) atomic_store(&g_res_heat, f); }
 void nr_res_frame(void) {
     g_res_frames++; grave_tick();
     if (g_nr_sub || !N.dev) return;
@@ -877,12 +881,13 @@ void nr_res_frame(void) {
     if (hs > 0) { float want = (float)(int)(hs * 20 + 0.5f) / 20; if (want > 0.99f) want = 1; if (want < 0.25f) want = 0.25f;   // (the settings' scale: the ceiling under auto)
         if (!g_res_auto ? want != g_res_cur : g_res_cur > want + 0.001f) { res_request(want); return; } }
     if (!g_res_auto) return;
-    static double sum; static int n, up_ok, cool; static double budget = -1;
-    if (budget < 0) { const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); budget = b ? atof(b) : 1000.0 / (t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; }
+    static double sum; static int n, up_ok, cool; static double budget0 = -1;
+    if (budget0 < 0) { double budget; const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); budget = b ? atof(b) : 1000.0 / (t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; budget0 = budget; }
     double g = nr_gpu_last_ms(); if (g > 0 && g < 1000) { sum += g; n++; }
     if (n < 60) return;
     double avg = sum / n; sum = 0; n = 0;
     if (cool > 0) { cool--; return; }
+    double budget = budget0 * atomic_load(&g_res_heat);
     int k = 0; while (k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) && RES_STEPS[k] > g_res_cur + 0.001f) k++;
     float down = k + 1 < (int)(sizeof RES_STEPS / sizeof *RES_STEPS) ? RES_STEPS[k + 1] : g_res_cur, up = k > 0 ? RES_STEPS[k - 1] : 1.0f;
     if (avg > 0.9 * budget && shadow_half_mode() < 0 && !g_shadow_half) { NLOG("resolution scale: GPU %.1f ms of %.1f: shadow maps every other frame first", avg, budget); g_shadow_half = 1; up_ok = 0; cool = 1; return; }

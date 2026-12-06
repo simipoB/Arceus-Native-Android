@@ -1091,6 +1091,19 @@ static int heat_now(int saver, float cs, int *calm) {
     int sus = heat_sustain(), st = g_th_st(g_th_mgr); float hr = th_headroom(sus ? 0 : 10);
     int why = heat_check(&h, st, hr, cs, saver, sus, calm);
     g_heat_st = st; g_heat_hr = hr == hr ? hr : -1.0f;
+    // the automatic resolution's budget (nr_tex.c nr_res_heat): full under 0.7 of the headroom, down to 70 % at 0.95; no headroom here: 85 % from status light.
+    //   Moves at most 5 % a check down and 2 % up, so a passing reading does not swing the scale. DM_NR_RES_HEAT=0: the whole budget always
+    { extern void nr_res_heat(float) __attribute__((weak)); static float cur = 1.0f, said = 1.0f; static int off = -1;
+      if (off < 0) { const char *e = getenv("DM_NR_RES_HEAT"); off = e && !strcmp(e, "0"); }
+      if (!off && nr_res_heat) {
+          float want = 1.0f;
+          if (hr == hr && hr >= 0) want = hr <= 0.7f ? 1.0f : hr >= 0.95f ? 0.7f : 1.0f - (hr - 0.7f) * 1.2f;
+          else if (st >= 1) want = 0.85f;
+          if (want < cur - 0.05f) cur -= 0.05f; else if (want > cur + 0.02f) cur += 0.02f; else cur = want;
+          nr_res_heat(cur);
+          if (cur < said - 0.049f || cur > said + 0.049f || (cur == 1.0f && said != 1.0f)) { said = cur;
+              fprintf(stderr, "heat: automatic resolution's GPU budget %.0f %% (thermal status %d, headroom%s %.2f)
+", cur * 100.0, st, sus ? " now" : "", (double)g_heat_hr); } } }
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t t = (uint64_t)ts.tv_sec;
     if (!!why != !!was)
         fprintf(stderr, "heat: %s (thermal status %d, headroom%s %.2f, GPU limit %.0f %% of its top clock%s)\n", why ? "hot" : "no longer hot", st, sus ? " now" : "", (double)g_heat_hr,
