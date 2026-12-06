@@ -11,8 +11,9 @@
 //                        low: the same from 512 up
 //   Each only where the setting is unset (the player's own value, from env.txt, wins; the Galar menu's Normal is written as "normal" for that reason), or, on the low
 //   tier, where the fps guard set it (DM_LITE_AUTO=1). DM_QUALITY_TIER=0 turns this off; =top / mid / low forces a tier.
-//   every tier: anisotropic filtering of at least 8x (top) / 4x (mid) / 2x (low) on mip-mapped textures (DM_NR_ANISO_MIN)
-//   The S25+ (SM8750, 12 GB) is top: no game-side setting changes there; only the anisotropy floor and the automatic resolution (qt_res_settings), which stays at 100 % while the GPU keeps up.
+//   every tier: anisotropic filtering of at least 8x (top) / 4x (mid) / 2x (low) on mip-mapped textures (DM_NR_ANISO_MIN), and command recording on 2 worker
+//   threads (DM_NR_MT=2)
+//   The S25+ (SM8750, 12 GB) is top: no game-side setting changes there; only the anisotropy floor, the recording threads and the automatic resolution (qt_res_settings), which stays at 100 % while the GPU keeps up.
 // Test: tests/t_quality_tier.c
 #ifndef QUALITY_TIER_H
 #define QUALITY_TIER_H
@@ -43,6 +44,8 @@ static int qt_settings(int game, int tier, struct qt_set *out) {
     int n = 0;
     // anisotropic filtering at least 8x on top, 4x on mid, 2x on low (nr_tex.c DM_NR_ANISO_MIN: the games ask for little; distant ground and paths stay sharp)
     out[n++] = (struct qt_set){ "DM_NR_ANISO_MIN", tier == QT_TOP ? "8" : tier == QT_MID ? "4" : "2" };
+    // the native renderer records the frame's commands on 2 worker threads (nr_mt.c DM_NR_MT): S25+ 12-06, Scarlet field 207 -> 298 frames in 10 s, GPU 28.4 -> 23.8 ms
+    out[n++] = (struct qt_set){ "DM_NR_MT", "2" };
     if (tier == QT_TOP) return n;
     int low = tier == QT_LOW;
     switch (game) {
