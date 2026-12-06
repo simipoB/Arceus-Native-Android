@@ -19,6 +19,10 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/resource.h>
+#include <sys/prctl.h>
 
 int g_nr_mt;                      // workers recording (0: off)
 static nr_vkfn R;                 // the driver's functions, as loaded
@@ -92,6 +96,11 @@ static void record(int w, chunk *c) {   // (a chunk taken off the queue: into a 
 static chunk *take_locked(void) { chunk *c = g_qh; if (c) { g_qh = c->qnext; if (!g_qh) g_qt = NULL; } return c; }   // (under g_mu)
 static void *worker(void *arg) {
     int w = (int)(intptr_t)arg;
+    // named, and at the presenting thread's priority (android_main.c front_frame_work: nice -10): it waits for the workers at each submission end, so a worker
+    //   behind the game's threads is a late frame (S25+ 12-06, Shield at nice 0: 743 uneven frame intervals in 10 windows against 142 without the workers).
+    //   DM_NR_MT_NICE=<n> sets another (0: leave it); a refused one (a PC without the right) changes nothing
+    { char nm[16]; snprintf(nm, sizeof nm, "dm-nrmt%d", w); prctl(PR_SET_NAME, nm, 0, 0, 0);
+      const char *e = getenv("DM_NR_MT_NICE"); int nice = e ? atoi(e) : -10; if (nice) setpriority(PRIO_PROCESS, (id_t)gettid(), nice); }
     for (;;) {
         pthread_mutex_lock(&g_mu); while (!g_qh) pthread_cond_wait(&g_wcv, &g_mu);
         chunk *c = take_locked(); pthread_mutex_unlock(&g_mu);

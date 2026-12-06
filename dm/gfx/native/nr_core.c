@@ -426,16 +426,26 @@ void nr_report_flush(VkCommandBuffer cb) {   // (never inside a pass: on a tiler
 // The submission's report times are read with two calls at its completion (rt_fetch), not two per report: a driver call each (126 a submission at most) was 17 % of
 // Scarlet's replay thread on the PC. Each value comes with its availability bit, so an unwritten query falls back to the completion time as before.
 typedef struct { uint64_t v[RQ_PER][2]; int ok; } rt_vals;
+static uint64_t g_rt_n, g_rt_miss;   // reports timed, of them with no GPU time read (unavailable): logged every 2000 (rt_count)
+static int rt_batch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_RT_BATCH"); v = !(e && !strcmp(e, "0")); } return v; }   // =0: one pair of reads per report, as before
+static void rt_count(int miss) {
+    g_rt_n++; g_rt_miss += miss != 0;
+    if (!(g_rt_n % 2000)) NLOG("report times: %llu read, %llu without a GPU time (%s)", (unsigned long long)g_rt_n, (unsigned long long)g_rt_miss, rt_batch_on() ? "read per submission" : "read per report");
+}
 static void rt_fetch(nr_sub *s, rt_vals *r) {
     r->ok = 0; if (!s->rq || !s->nrq) return;
+    if (!rt_batch_on()) { r->ok = -1; return; }
     const VkQueryResultFlags f = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
     VkResult a = nrv.vkGetQueryPoolResults(N.dev, s->rq, 0, (uint32_t)s->nrq, sizeof r->v[0] * (size_t)s->nrq, r->v, sizeof r->v[0], f);
     VkResult b = nrv.vkGetQueryPoolResults(N.dev, s->rq, RQ_END, 1, sizeof r->v[0], r->v[RQ_END], sizeof r->v[0], f);
     r->ok = (a == VK_SUCCESS || a == VK_NOT_READY) && (b == VK_SUCCESS || b == VK_NOT_READY);
 }
-static uint64_t report_time(const rt_vals *r, uint32_t q, uint64_t now) {
-    if (!r->ok || q - 1 >= RQ_END || !r->v[q - 1][1] || !r->v[RQ_END][1]) return now;
-    uint64_t t0 = r->v[q - 1][0], t1 = r->v[RQ_END][0]; if (t1 < t0) return now;
+static uint64_t report_time(nr_sub *s, const rt_vals *r, uint32_t q, uint64_t now) {
+    uint64_t t0, t1;
+    if (r->ok < 0) {   // (DM_NR_RT_BATCH=0)
+        if (nrv.vkGetQueryPoolResults(N.dev, s->rq, q - 1, 1, 8, &t0, 8, VK_QUERY_RESULT_64_BIT) || nrv.vkGetQueryPoolResults(N.dev, s->rq, RQ_END, 1, 8, &t1, 8, VK_QUERY_RESULT_64_BIT)) { rt_count(1); return now; } }
+    else { if (!r->ok || q - 1 >= RQ_END || !r->v[q - 1][1] || !r->v[RQ_END][1]) { rt_count(1); return now; } t0 = r->v[q - 1][0]; t1 = r->v[RQ_END][0]; }
+    rt_count(0); if (t1 < t0) return now;
     uint64_t back = (uint64_t)((double)(t1 - t0) * N.props.limits.timestampPeriod * (dm_gpu_ts614 && dm_gpu_ts614() ? 384.0 : 12.0) / 625.0);
     return back < now ? now - back : now;
 }
@@ -446,7 +456,7 @@ static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its eve
         if (w->mode == 1) __atomic_fetch_add((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST);
         else if (w->mode == 2) {   // a counter report: occlusion counts are not measured (reported as visible, as the older engine does); timestamps on the guest's clock
             uint32_t type = w->value & 0xffffu, q = w->value >> 16; uint64_t t = guest_ticks();
-            if (q && s->rq) { if (!rvf) { rvf = 1; rt_fetch(s, &rv); } t = report_time(&rv, q, t); } if (t < g_rt_last) t = g_rt_last; g_rt_last = t;
+            if (q && s->rq) { if (!rvf) { rvf = 1; rt_fetch(s, &rv); } t = report_time(s, &rv, q, t); } if (t < g_rt_last) t = g_rt_last; g_rt_last = t;
             uint64_t r[2] = { type == 1 /* SAMPLES_PASSED */ ? 0xffffu : (type == 0 || type == 0x10) && !NR_RENDER_COND ? t : 0, t }; memcpy(w->ptr, r, 16); }
         else __atomic_store_n((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST); }
     s->ncw = 0; s->busy = 0; if (s->value > g_fence_done) g_fence_done = s->value;
