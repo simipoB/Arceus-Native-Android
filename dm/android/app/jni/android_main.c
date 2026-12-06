@@ -1902,7 +1902,30 @@ void front_frame_work(uint64_t busy_ns, uint64_t period_ns) {
         fprintf(stderr, "[cpu] performance hint session: %zu threads (%zu of them the game's frame workers), target %.1f ms of the %.1f ms frame; presenting thread at priority -10\n", n, n - pinned, target_ns / 1e6, period_ns / 1e6);
     }
     if ((int64_t)target_ns != g_hint_target && p_hint_target) p_hint_target(g_hint, g_hint_target = (int64_t)target_ns);
-    if (busy_ns) p_hint_report(g_hint, (int64_t)busy_ns);
+    if (!busy_ns) return;
+    // Android 15+: the frame's GPU time goes with the CPU's (APerformanceHint_reportActualWorkDuration2), so the system can raise the GPU's clock when the GPU is
+    //   what runs late. Without it the GPU governor alone judges: Scarlet's field on the S25+ (12-06) sat at 222 MHz of 832 at ~75 % busy for minutes, 26.5 ms of
+    //   GPU a frame and 27 fps, because a frame that waits for its GPU never keeps the GPU busy enough to ramp. The GPU time is the native renderer's (nr_core.c,
+    //   the last finished submission); other renderers report the CPU time alone as before. DM_HINT_GPU=0: off
+    { static int on = -1; static void *(*wd_create)(void); static void (*wd_release)(void *); static void (*wd_start)(void *, int64_t), (*wd_total)(void *, int64_t), (*wd_cpu)(void *, int64_t), (*wd_gpu)(void *, int64_t);
+      static int (*rep2)(void *, void *); static void *wd;
+      if (on < 0) { const char *e = getenv("DM_HINT_GPU"); on = !(e && !strcmp(e, "0"));
+          void *lib = on ? dlopen("libandroid.so", RTLD_NOW) : NULL;
+          if (lib) { wd_create = (void *(*)(void))dlsym(lib, "AWorkDuration_create"); wd_release = (void (*)(void *))dlsym(lib, "AWorkDuration_release");
+              wd_start = (void (*)(void *, int64_t))dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"); wd_total = (void (*)(void *, int64_t))dlsym(lib, "AWorkDuration_setActualTotalDurationNanos");
+              wd_cpu = (void (*)(void *, int64_t))dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"); wd_gpu = (void (*)(void *, int64_t))dlsym(lib, "AWorkDuration_setActualGpuDurationNanos");
+              rep2 = (int (*)(void *, void *))dlsym(lib, "APerformanceHint_reportActualWorkDuration2"); }
+          on = on && wd_create && wd_start && wd_total && wd_cpu && wd_gpu && rep2 && (wd = wd_create()) != NULL;
+          fprintf(stderr, "[cpu] performance hint: %s\n", on ? "the frame's GPU time reported with its CPU time (DM_HINT_GPU=0: CPU alone)" : "CPU time alone (no GPU time reports before Android 15, or DM_HINT_GPU=0)"); }
+      extern double nr_gpu_last_ms(void) __attribute__((weak));
+      double g = on && nr_gpu_last_ms ? nr_gpu_last_ms() : -1;
+      if (g > 0 && g < 1000) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+          int64_t gns = (int64_t)(g * 1e6), tot = (int64_t)busy_ns > gns ? (int64_t)busy_ns : gns;
+          wd_start(wd, now - tot); wd_total(wd, tot); wd_cpu(wd, (int64_t)busy_ns); wd_gpu(wd, gns);
+          if (!rep2(g_hint, wd)) return;
+          static int warned; if (!warned++) fprintf(stderr, "[cpu] performance hint: a report with the GPU time was refused; CPU time alone\n"); }
+      (void)wd_release; }
+    p_hint_report(g_hint, (int64_t)busy_ns);
 }
 // Loading (GameActivity polls this every 500 ms and tells Android 13+ through GameManager.setGameState, so the system can raise the clocks and the storage
 //   speed for it): a loading screen as hle_nvn.c tells it by the picture (dm_loading_poll: the game reads 8 MB/s or more while under 60 draws a frame, over at

@@ -708,6 +708,14 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     if (timeout) { atomic_fetch_add(&g_wait_sync_ns, d); atomic_fetch_add(&g_wait_sync_n, 1); atomic_fetch_add(&g_st_sync_ns, d); t_sync_ns += d;
         // DM_VK_PROF: which submission the game waits for, counted back from the newest (0: the one it just submitted), and how long that took
         static int prof = -1; if (prof < 0) prof = getenv("DM_VK_PROF") != NULL;
+        if (prof) {   // (and by the sync's kind: 1 a plain fence, 2 inside a command list, 3 an acquired image's previous present, 4 a game fence at its queue place; by caller)
+            static uint64_t kn[5], kns[5], wn; static struct { uint64_t at, ns, n; } cw[16]; int fk = o->fenced >= 0 && o->fenced <= 4 ? o->fenced : 0; kn[fk]++; kns[fk] += d;
+            uint64_t ra = (uint64_t)(uintptr_t)__builtin_return_address(0); for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main") && ra >= (uint64_t)(uintptr_t)g_mod[i].base) { ra -= (uint64_t)(uintptr_t)g_mod[i].base; break; }
+            { int j = 0; while (j < 16 && cw[j].n && cw[j].at != ra) j++; if (j < 16) { cw[j].at = ra; cw[j].ns += d; cw[j].n++; } }
+            if (++wn % 600 == 0) { LOG("[prof] sync waits by kind (n, ms each): plain %llu %.1f, in a list %llu %.1f, image's present %llu %.1f, game fence at its place %llu %.1f",
+                (unsigned long long)kn[1], kn[1] ? kns[1] / 1e6 / kn[1] : 0, (unsigned long long)kn[2], kn[2] ? kns[2] / 1e6 / kn[2] : 0, (unsigned long long)kn[3], kn[3] ? kns[3] / 1e6 / kn[3] : 0, (unsigned long long)kn[4], kn[4] ? kns[4] / 1e6 / kn[4] : 0);
+                for (int j = 0; j < 16 && cw[j].n; j++) LOG("[prof]   caller main+%#llx: %llu waits, %.1f ms each", (unsigned long long)cw[j].at, (unsigned long long)cw[j].n, cw[j].ns / 1e6 / cw[j].n);
+                memset(kn, 0, sizeof kn); memset(kns, 0, sizeof kns); memset(cw, 0, sizeof cw); } }
         if (prof) { static uint64_t n, cnt[4], ns[4]; int k = behind > 2 ? 3 : (int)behind; cnt[k]++; ns[k] += d; static uint64_t inl, inl_ns; if (o->fenced == 2) { inl++; inl_ns += d; }
             if (++n % 600 == 0) { LOG("[prof] sync waits by submissions behind the newest: 0: %llu (%.1f ms each), 1: %llu (%.1f), 2: %llu (%.1f), more: %llu (%.1f); %d submissions a frame",
                 (unsigned long long)cnt[0], cnt[0] ? ns[0] / 1e6 / cnt[0] : 0, (unsigned long long)cnt[1], cnt[1] ? ns[1] / 1e6 / cnt[1] : 0, (unsigned long long)cnt[2], cnt[2] ? ns[2] / 1e6 / cnt[2] : 0,
@@ -726,6 +734,14 @@ static NVNsyncWaitResult sync_wait_(const sync_t *o, uint64_t timeout) {
     }
     if (timeout) rq_drain();   // (a wait with a timeout: what is queued comes first. A poll just reads: not fenced yet is not signalled)
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    // DM_NVN_SYNC_LAG=<n> (experiment, off): a wait with a timeout is satisfied once the GPU has finished all but the last n submissions before its fence, so the
+    //   game builds its next frame while the GPU still draws this one. Scarlet's field on the S25+ (12-06) waits on the fence of the frame it just submitted, 33 ms
+    //   a frame: game, replay and GPU take turns, the GPU idles ~11 ms a frame at 75 % busy and its clock stays at 222 MHz of 832. Unsafe where the game rewrites
+    //   memory the GPU still reads or reads back what the GPU wrote: a test switch only
+    { static int64_t lag = -1; if (lag < 0) { const char *e = getenv("DM_NVN_SYNC_LAG"); lag = e ? atoll(e) : 0; if (lag < 0 || lag > 2) lag = 0; if (lag) LOG("[nvn] DM_NVN_SYNC_LAG=%lld: the game's fence waits end %lld submission(s) early (an experiment)", (long long)lag, (long long)lag); }
+      if (lag && timeout && o->fence != UINT64_MAX && o->fence > (uint64_t)lag) { uint64_t f = o->fence - (uint64_t)lag;
+          if (mtl_wait(f, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+          return mtl_wait(f, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; } }
     if (mtl_wait(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     return mtl_wait(o->fence, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }

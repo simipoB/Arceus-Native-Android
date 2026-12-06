@@ -2,6 +2,7 @@
 #include "nr.h"
 #include "nvn_tex.h"
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <math.h>
 #include "nvn_ovl.h"   // dm_picture_box (the menu's Picture setting)
@@ -304,7 +305,21 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     return 1;
 }
 static uint64_t g_presents;
+static uint64_t present_body(const tex_t *t, double period_s, const int crop[4]);
+// The performance hint (android_main.c front_frame_work: the hint session, the main threads on the fast cores, the frame's GPU time) as the older engine's
+//   present gives it (nvn_vk.c mtl_present): the frame's work since the last present returned. Under the native renderer nothing called it before 12-06, so
+//   Android had no hint session and never heard the GPU's time (Scarlet's field on the S25+: the GPU at 222 MHz of 832 for minutes, 27 fps). DM_HINT_NATIVE=0: off
+void front_frame_work(uint64_t busy_ns, uint64_t target_ns) __attribute__((weak));
+int nvn_hint_wall(void) __attribute__((weak));
+extern _Atomic uint64_t g_nvn_game_work_ns __attribute__((weak));
 uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
+    static uint64_t exit_ns; static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_HINT_NATIVE"); on = !(e && !strcmp(e, "0")) && front_frame_work; }
+    if (on && exit_ns && period_s > 0) { uint64_t busy = mono() - exit_ns, gw = &g_nvn_game_work_ns ? atomic_load(&g_nvn_game_work_ns) : 0;
+        int wall = nvn_hint_wall && nvn_hint_wall(); front_frame_work(!wall && gw ? gw : busy > gw ? busy : gw, (uint64_t)(period_s * 1e9)); }
+    uint64_t r = present_body(t, period_s, crop); exit_ns = mono(); return r;
+}
+static uint64_t present_body(const tex_t *t, double period_s, const int crop[4]) {
     g_presents++; g_want_ns = period_s > 0 ? (uint64_t)(period_s * 1e9 + 0.5) : 0;
     if (!N.dev || !front_metal_layer) return nr_last_fence();
     void *win = front_metal_layer(); if (!win) return nr_last_fence();
