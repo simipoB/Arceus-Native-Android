@@ -916,6 +916,9 @@ static int galar_shift(module_t *m, int64_t *d) {
 //   is pointed at the host's dm_ui_layout_draw_install hook, which notes each layout drawn and calls the game's own (Shield main+0x18b3cd0, Sword main+0x18b3c40).
 //   The slot is checked to hold that function first
 __attribute__((weak)) void *dm_ui_layout_draw_install(void *orig);
+// and GF's uikit list widgets (two classes, vtables main+0x25bc8f0 and +0x25bdfe8, the same in both games): their per-frame input, slot 27 (Shield main+0x15b9280,
+//   Sword -0x90), goes through touch_menu.c list_input first; it calls the game's set-cursor (Shield main+0x15b7a20, Sword -0x90) for a tapped item
+__attribute__((weak)) void *dm_ui_list_input_install(int which, void *orig, void *setcur);
 static void galar_ui_hook(void) {
     if (!dm_ui_layout_draw_install) return;
     for (int i = 0; i < g_nmod; i++) { module_t *m = &g_mod[i]; int64_t d; if (strcmp(m->name, "main")) continue;
@@ -925,6 +928,12 @@ static void galar_ui_hook(void) {
         memcpy(&v, m->base + slot, 8);
         if (v != (uint64_t)(uintptr_t)(m->base + fn)) { LOG("[RED] %s: touch: the ui2d Layout vtable differs (slot holds %#llx): menus keep the memory scans", m->name, (unsigned long long)v); return; }
         void *h = dm_ui_layout_draw_install(m->base + fn); if (!h) return;
+        if (dm_ui_list_input_install) {
+            const uint64_t lvt[2] = { 0x25bc8f0 + 27 * 8, 0x25bdfe8 + 27 * 8 }; const int64_t sh = gi == 1 ? 0 : -0x90; int nl = 0;
+            for (int k = 0; k < 2; k++) { uint64_t w; memcpy(&w, m->base + lvt[k], 8);
+                if (w != (uint64_t)(uintptr_t)(m->base + 0x15b9280 + sh)) { LOG("[RED] %s: touch: uikit list class %d differs (slot holds %#llx): its taps walk the cursor", m->name, k, (unsigned long long)w); continue; }
+                void *lh = dm_ui_list_input_install(k, m->base + 0x15b9280 + sh, m->base + 0x15b7a20 + sh); if (lh) { memcpy(m->base + lvt[k], &lh, 8); nl++; } }
+            if (nl) LOG("%s: touch: %d uikit list classes take taps directly", m->name, nl); }
         memcpy(m->base + slot, &h, 8);
         LOG("%s: touch: nn::ui2d::Layout::Draw goes through the host (%s): the menus' panes come from what the game draws", m->name, gi == 1 ? "Shield 1.3.2" : "Sword 1.3.2");
         return; }

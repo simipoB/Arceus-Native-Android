@@ -81,6 +81,57 @@ void *dm_ui_layout_draw_install(void *orig) {
     const char *e = getenv("DM_TOUCH_UI_HOOK"); if (e && !strcmp(e, "0")) return NULL;
     g_ldraw = (ldraw_t)orig; return (void *)ui_layout_draw;
 }
+static void press(uint64_t b); static int pane_get(uintptr_t a, pane_t *p);
+// Lists tapped directly (Sword / Shield, 12-07): GF's uikit list widget. loader.c points its per-frame input slot (slot 27 of both list classes) here, so this
+//   runs on the game's thread for the list that has the focus. The list's cursor model (list +0x408): index +0x8, columns +0xc, rows +0x10, layout +0x1c
+//   (0: row-major), items at [[model +0x40] +0x40], 16 bytes each, the first the item's id = FNV-1a 64 of its name (uikit finds widgets by that hash).
+//   A tap: the names of the pane under the finger and its parents, hashed, looked up among the focused list's items; found, the game's own set-cursor
+//   (main+0x15b7a20 Shield, -0x90 Sword: index, highlight, callbacks) puts the selection there at once, and one A decides it. Not found: the cursor walk
+typedef uint64_t (*lin_t)(void *list, int kind);
+typedef void (*setcur_t)(void *list, int32_t *cr, int notify, int x);
+static lin_t g_lin[2]; static setcur_t g_setcur;
+static struct { uint64_t h[24]; int n; _Atomic int state; int idx; char name[25]; } g_lt;   // state: 1 asked, 2 done, 3 not in the focused list
+static int list_find(uintptr_t l) {   // the tapped item's index in this list, or -1
+    uintptr_t m, a, b; int32_t cols, rows;
+    if (rd(l + 0x408, &m, 8) != 8 || !m || rd(m + 0xc, &cols, 4) != 4 || rd(m + 0x10, &rows, 4) != 4 || cols <= 0 || rows <= 0 || cols * rows > 512) return -1;
+    if (rd(m + 0x40, &a, 8) != 8 || !a || rd(a + 0x40, &b, 8) != 8 || !b) return -1;
+    for (int k = 0; k < g_lt.n; k++) for (int i = 0; i < cols * rows; i++) { uint64_t id; if (rd(b + 16 * (uintptr_t)i, &id, 8) == 8 && id == g_lt.h[k]) return i; }
+    return -1;
+}
+static uint64_t list_input(int w, void *l, int kind) {
+    if (atomic_load(&g_lt.state) == 1) {
+        int i = list_find((uintptr_t)l);
+        if (i >= 0) { uintptr_t m; int32_t cols = 1, rows = 1, lay = 0, cr[2]; rd((uintptr_t)l + 0x408, &m, 8); rd(m + 0xc, &cols, 4); rd(m + 0x10, &rows, 4); rd(m + 0x1c, &lay, 4);
+            if (!lay) { cr[0] = i % cols; cr[1] = i / cols; } else { cr[0] = i / rows; cr[1] = i % rows; }
+            g_setcur(l, cr, 1, 0); g_lt.idx = i; atomic_store(&g_lt.state, 2); }
+        else atomic_store(&g_lt.state, 3); }
+    return g_lin[w](l, kind);
+}
+static uint64_t list_input0(void *l, int kind) { return list_input(0, l, kind); }
+static uint64_t list_input1(void *l, int kind) { return list_input(1, l, kind); }
+void *dm_ui_list_input_install(int w, void *orig, void *setcur) {
+    const char *e = getenv("DM_TOUCH_UI_HOOK"); if ((e && !strcmp(e, "0")) || w < 0 || w > 1) return NULL;
+    g_lin[w] = (lin_t)orig; g_setcur = (setcur_t)setcur; return w ? (void *)list_input1 : (void *)list_input0;
+}
+static uint64_t fnv64(const char *s) { uint64_t h = 0xcbf29ce484222645ull; for (; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull; return h; }
+// 1 = the tapped item was selected in the focused list and A pressed
+static int list_tap(float x, float y) {
+    if (!g_setcur) return 0;
+    pane_t p, best; float ba = 1e30f; int ok = 0;
+    for (int i = 0; i < g_nfound; i++) { if (!pane_get(g_found[i], &p) || !p.vis || x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1) continue;
+        float ar = (p.x1 - p.x0) * (p.y1 - p.y0); if (ar < 16 || ar >= 1920 * 1080 * 0.4f || ar >= ba) continue; ba = ar; best = p; ok = 1; }
+    if (!ok) return 0;
+    g_lt.n = 0; uintptr_t a = best.a;   // its name and its parents' (an item is a parts pane holding the tapped picture or text)
+    for (int d = 0; a && d < 24; d++) { char nm[25]; if (rd(a + 0xb0, nm, 24) != 24) break; nm[24] = 0; if (nm[0]) g_lt.h[g_lt.n++] = fnv64(nm); if (rd(a + 0x18, &a, 8) != 8) break; }
+    memcpy(g_lt.name, best.name, sizeof g_lt.name);
+    atomic_store(&g_lt.state, 1);
+    for (int k = 0; k < 30 && atomic_load(&g_lt.state) == 1; k++) usleep(10000);   // (the focused list's next input call, on the game's thread)
+    int st = atomic_exchange(&g_lt.state, 0);
+    if (st != 2) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: %s\n", x, y, best.name, st == 3 ? "not an item of the focused list" : "no list took input"); return 0; }
+    press(DM_BTN_A);
+    fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: item %d of the focused list selected, A\n", x, y, best.name, g_lt.idx);
+    return 1;
+}
 static void feed_walk(uintptr_t p, int depth) {
     if (depth > 48 || g_nfound >= MAXP) return;
     g_found[g_nfound++] = p;
@@ -426,6 +477,7 @@ static uint64_t map_button(float x, float y) {
 // steers the cursor into the target with D-pad presses (re-reading where it went after each one), then presses A
 static void drive(float tx, float ty) {
     pane_t t; float cx, cy; uintptr_t lock = 0;
+    if (g_setcur) { scan(0); if (list_tap(tx, ty)) return; }   // (Sword / Shield: the focused list selects the tapped item itself)
     if (!g_nfound || !cursor_at(&cx, &cy, 0)) scan(0);
     if (!cursor_at(&cx, &cy, 0)) full_scan();
     if (!cursor_at(&cx, &cy, 0)) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f): no cursor showing (not a menu)\n", tx, ty); diag(tx, ty); return; }
