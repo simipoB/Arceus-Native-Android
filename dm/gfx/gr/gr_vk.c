@@ -15,6 +15,13 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
+#include "../../host/dm.h"
+#pragma weak module_of
+#pragma weak dm_fault_hook_register
+#include <sys/mman.h>
+#include <stdatomic.h>
+#include <signal.h>
+#include <time.h>
 
 static PFN_vkCmdExecuteCommands p_vkCmdExecuteCommands;
 static PFN_vkFreeDescriptorSets p_vkFreeDescriptorSets;
@@ -210,6 +217,47 @@ static uint32_t fmt_chans(uint32_t f) {   // (the channel-mask bits a format has
         case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: return 3;
     case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return 7;
     default: return 15; }
+}
+// ---------- Crowd watch (DM_CROWD_WATCH=1, a probe for Sword / Shield's stadium-crowd flicker above 30): at each draw with a crowd pixel shader, the row the
+//   shader picks (fragment c5[5].y, fma(y, -1/16, 0.9688)) is logged when it changes, with the time; and the uniform's page is write-protected so the first
+//   game write to it is caught: its pc and lr logged as main+offsets (the code that writes the crowd's constants). DM_CROWD_WATCH_FS=<hex,...> other shaders
+static const char *CW_FS = "0b9e4494bac9945e,120f1d670f2b0c4e,3ac35ea0cef56543,58e04e62a3a84283,5d68b595a8366588,d3a572c8f2fc89ca,e590f71c50e276ad,f82b2b782d6136a6";
+static int cw_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_CROWD_WATCH"); v = e && !strcmp(e, "1"); } return v; }
+static _Atomic uintptr_t cw_pg, cw_lo;   // the armed page, the watched word
+static struct { _Atomic uint64_t pc, lr, at; _Atomic int hit; } cw_ring[64];
+static _Atomic unsigned cw_n;
+static int cw_fault(void *addr, int is_write, void *uc) {
+    uintptr_t pg = atomic_load(&cw_pg), a = (uintptr_t)addr, ps = (uintptr_t)getpagesize();
+    if (!pg || !is_write || (a & ~(ps - 1)) != pg) return 0;
+#if defined(__aarch64__) && defined(__linux__)
+    unsigned i = atomic_fetch_add(&cw_n, 1);
+    if (i < 64) { const ucontext_t *u = uc; uintptr_t lo = atomic_load(&cw_lo);
+        atomic_store(&cw_ring[i].pc, (uint64_t)u->uc_mcontext.pc); atomic_store(&cw_ring[i].lr, (uint64_t)u->uc_mcontext.regs[30]);
+        atomic_store(&cw_ring[i].at, (uint64_t)a); atomic_store(&cw_ring[i].hit, a + 8 > lo && a < lo + 4 ? 2 : 1); }
+#else
+    (void)uc;
+#endif
+    mprotect((void *)pg, ps, PROT_READ | PROT_WRITE); atomic_store(&cw_pg, 0); return 1;   // (re-armed at the next crowd draw)
+}
+static void cw_off(uintptr_t a, char *o, size_t n) { module_t *m = module_of ? module_of((void *)a) : NULL; if (m) snprintf(o, n, "%s+%#llx", m->name, (unsigned long long)(a - (uintptr_t)m->base)); else snprintf(o, n, "%#llx", (unsigned long long)a); }
+static void cw_draw(nr_prog *pr, const gr_bindings *B) {
+    if (!cw_on() || !pr->sh[1] || !dm_fault_hook_register) return;
+    static const char *fs; if (!fs) { fs = getenv("DM_CROWD_WATCH_FS"); if (!fs || !*fs) fs = CW_FS; }
+    if (!strstr(fs, pr->sh[1]->hex)) return;
+    static int init; if (!init) { init = 1; dm_fault_hook_register(cw_fault); LOG("crowd watch: on (%s)", fs); }
+    uint64_t ub = B->ubo[1][5].addr; if (!ub || B->ubo[1][5].size < 0x58) return;
+    uintptr_t w = (uintptr_t)ub + 0x54; float v; memcpy(&v, (const void *)w, 4);
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double ms = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+    static float last[8]; static uintptr_t lw[8]; static int nl; static double t0;
+    if (!t0) t0 = ms;
+    int j = 0; while (j < 8 && lw[j] && lw[j] != w) j++;
+    if (j < 8 && (!lw[j] || last[j] != v) && nl < 4000) { LOG("crowd watch: %.1f ms buffer %d row %g (%#llx)", ms - t0, j, v, (unsigned long long)w); nl++; last[j] = v; lw[j] = w; }
+    unsigned n = atomic_load(&cw_n); static unsigned done;
+    for (; done < n && done < 64; done++) { char a[64], b[64]; uint64_t pc = atomic_load(&cw_ring[done].pc); if (!pc) break;
+        cw_off((uintptr_t)pc, a, sizeof a); cw_off((uintptr_t)atomic_load(&cw_ring[done].lr), b, sizeof b);
+        LOG("crowd watch: write %s to the crowd constants' page at pc %s lr %s (+%#llx in the page)", atomic_load(&cw_ring[done].hit) == 2 ? "OF THE ROW" : "", a, b,
+            (unsigned long long)(atomic_load(&cw_ring[done].at) & ((uintptr_t)getpagesize() - 1))); }
+    if (n < 64 && !atomic_load(&cw_pg)) { uintptr_t ps = (uintptr_t)getpagesize(), pg = w & ~(ps - 1); atomic_store(&cw_lo, w); atomic_store(&cw_pg, pg); mprotect((void *)pg, ps, PROT_READ); }
 }
 static void ld_first_draw(const nr_pkey *k, nr_prog *pr, const VkViewport *v, const VkRect2D *sc, uint32_t count, uint32_t inst, int indirect) {
     P.drawn = 1; P.cover = 0;
@@ -812,6 +860,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
                if (chg) { run0 = b; vbs[0] = vb; vos[0] = vo; nrun = 1; } }
         if (chg) { DC.vb[b] = vb; DC.vo[b] = vo; DC.vb_ok |= 1u << b; } } }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
+    cw_draw(pr, B);
     if (!P.drawn && ldskip_mode()) ld_first_draw(&k, pr, &v, &sc, (uint32_t)(dw ? dw->count : di->count), inst, mgroup || (dw ? dw->ind != 0 : di->ind != 0) || mdi);   // (loads left out: what the pass's first draw covers)
     if (dw) {
         if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
