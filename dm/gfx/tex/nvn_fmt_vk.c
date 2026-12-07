@@ -117,7 +117,11 @@ uint32_t nvn_vfmt_to_vk(int f, int *ct) {
         {0x5D, RGB8US, 0}, {0x5E, RGB8SS, 0}, {0x5F, RGB16US, 0}, {0x60, RGB16SS, 0}, {0x61, RGB32UI, 1}, {0x62, RGB32I, 2},
         {0x63, RGBA8US, 0}, {0x64, RGBA8SS, 0}, {0x65, RGBA16US, 0}, {0x66, RGBA16SS, 0}, {0x67, RGBA32UI, 1}, {0x68, RGBA32I, 2},
     };
-    for (unsigned i = 0; i < sizeof V / sizeof *V; i++) if (V[i].f == f) { if (ct) *ct = V[i].ct; return V[i].vk; }
-    if (ct) *ct = 0;
-    return 0;
+    // a table by format number, made once (the list scanned for every attribute of every draw was 1.2 % of Scarlet's CPU on the S25+): vk | ct << 16
+    static _Atomic uint32_t T[256]; static _Atomic int made;
+    if (!__atomic_load_n(&made, __ATOMIC_ACQUIRE)) { for (unsigned i = 0; i < sizeof V / sizeof *V; i++) __atomic_store_n(&T[V[i].f], (uint32_t)V[i].vk | (uint32_t)V[i].ct << 16, __ATOMIC_RELAXED);
+        __atomic_store_n(&made, 1, __ATOMIC_RELEASE); }
+    uint32_t e = f >= 0 && f < 256 ? __atomic_load_n(&T[f], __ATOMIC_RELAXED) : 0;
+    if (ct) *ct = (int)(e >> 16);
+    return e & 0xffff;
 }
