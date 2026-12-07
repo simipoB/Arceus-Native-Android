@@ -74,6 +74,19 @@ static int qt_res_settings(int tier, struct qt_set *out) {
     if (tier != QT_LOW) out[n++] = (struct qt_set){ "DM_NR_SGSR", "1" };
     return n;
 }
+// The engine's own work-savers, every tier (12-07, the user: on by default): loads left out (gr_vk.c DM_GR_LOADSKIP), eco CPU placement (android_main.c
+//   DM_CPU_ECO), pre-rotation (nr_api.c DM_NR_PRETRANSFORM), the swapchain at most 1080 rows (DM_NR_SC_LIMIT), 2 audio periods a batch (hle_audren.c
+//   DM_AUDIO_BATCH); top tier also gets the lighter shadow filters (mid / low have them from qt_settings). Each only where the player left it unset
+static int qt_engine_settings(int tier, struct qt_set *out) {
+    int n = 0;
+    out[n++] = (struct qt_set){ "DM_GR_LOADSKIP", "1" };
+    out[n++] = (struct qt_set){ "DM_CPU_ECO", "1" };
+    out[n++] = (struct qt_set){ "DM_NR_PRETRANSFORM", "1" };
+    out[n++] = (struct qt_set){ "DM_NR_SC_LIMIT", "1080" };
+    out[n++] = (struct qt_set){ "DM_AUDIO_BATCH", "2" };
+    if (tier == QT_TOP) out[n++] = (struct qt_set){ "DM_NR_LIGHT_SHADERS", "1" };
+    return n;
+}
 // Whether the tier may set a setting whose current value is cur (NULL: unset). lite: the fps guard set it (DM_LITE_AUTO=1, Sword / Shield's shadows low and draw
 //   distance 75 %): only the low tier goes past that, as its values are as light or lighter; mid's draw distance 85 % would be heavier
 static int qt_may_set(const char *cur, int lite, int tier) { return !cur || !*cur || (lite && tier == QT_LOW); }

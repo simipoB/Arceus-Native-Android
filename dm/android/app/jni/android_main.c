@@ -712,7 +712,7 @@ static void quality_tier(void) {
     int tier = f >= 0 ? f : qt_tier(p ? p->name : NULL, gb, getenv("DM_GRAPHICS"));
     int game = DM_PORT_ARCEUS ? QT_ARCEUS : DM_PORT_PALDEA ? QT_PALDEA : QT_GALAR;
     const char *la = getenv("DM_LITE_AUTO"); int lite = la && !strcmp(la, "1");
-    struct qt_set q[12]; int n = qt_settings(game, tier, p && !strcmp(p->name, "sd8"), q); char set[320] = "", kept[320] = ""; size_t a = 0, b = 0;
+    struct qt_set q[24]; int n = qt_settings(game, tier, p && !strcmp(p->name, "sd8"), q); n += qt_engine_settings(tier, q + n); char set[640] = "", kept[640] = ""; size_t a = 0, b = 0;
     // the native renderer's automatic resolution, unless the player fixed one (DM_NR_RES_SCALE in env.txt, or DM_RES_FIXED=1). The 3D render scale slider
     //   (DM_RES_CAP) is the highest it goes (nr_tex.c: the settings' scale is the ceiling under auto): it drops below only while the GPU is over the frame's
     //   budget (a hot phone), after the shadow maps go to every other frame (12-06; before, any slider value turned the automatic scale off)
