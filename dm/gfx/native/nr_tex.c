@@ -122,10 +122,23 @@ static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb);
 // (w / lw = 0.5), so the shaders' texture sizes and texel fetches are those of the game's level 0 (the render-scale support). Never render targets, storage or
 // CPU-written textures. A copy or clear that touches one makes it whole again first (nr_img_undrop) ----------
 int nr_tex_nodrop_mem(const uint8_t *mem);
+// The texture budget (DM_NR_TEX_BUDGET=<MB>; android_main.c sets it on phones with little memory): the live images' memory counted (g_img_bytes, nr_img bytes);
+//   over the budget, every new packaged texture of 256 or more is loaded from its second level as above (a quarter of its memory), until it is under again
+static _Atomic uint64_t g_img_bytes; static uint64_t g_tex_budget = (uint64_t)-1;
+static int tex_over_budget(void) {
+    if (g_tex_budget == (uint64_t)-1) { const char *e = getenv("DM_NR_TEX_BUDGET"); g_tex_budget = e && atol(e) > 0 ? (uint64_t)atol(e) << 20 : 0;
+        if (g_tex_budget) NLOG("textures: budget %llu MB (DM_NR_TEX_BUDGET): over it, new textures from 256 up load from their second level", (unsigned long long)(g_tex_budget >> 20)); }
+    if (!g_tex_budget || atomic_load(&g_img_bytes) <= g_tex_budget) return 0;
+    static uint64_t said; uint64_t n = ++said; if (n == 1 || n % 500 == 0) NLOG("textures: %llu MB of images, over the %llu MB budget: new textures from their second level (%llu so far)",
+        (unsigned long long)(atomic_load(&g_img_bytes) >> 20), (unsigned long long)(g_tex_budget >> 20), (unsigned long long)n);
+    return 1;
+}
 static int tex_lod_drop(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {
     static long on = -1, minw; if (on < 0) { const char *e = getenv("DM_NR_TEX_LOD"), *m = getenv("DM_NR_TEX_LOD_MIN"); on = e && atoi(e) > 0; minw = m ? atol(m) : 1024;
         if (on) NLOG("textures: the game's large textures loaded from their second level (DM_NR_TEX_LOD, at least %ld on the long side)", minw); }
-    if (!on) return 0;
+    long mw = on ? minw : 0;
+    if ((x->w >= 256 || x->h >= 256) && tex_over_budget()) mw = mw && mw < 256 ? mw : 256;   // (over the budget: from 256 up, on or off)
+    if (!mw) return 0;
     { static int dbg = -1; if (dbg < 0) dbg = getenv("DM_NR_TEX_LOD_WHY") != NULL; int bw_ = 1, bh_ = 1; nvn_fmt_bpb(t->d.format, &bw_, &bh_);
       if (dbg && (x->w >= 512 || x->h >= 512)) NLOG("textures: lod? %ux%u fmt %#x levels %u layout %d target %d use %#x flags %#x block %dx%d cpu %d", x->w, x->h, t->d.format, x->levels, t->has_layout, t->d.target, use, t->d.flags, bw_, bh_, cpu_written(t->serial)); }
     if (!t->has_layout || x->levels < 2 || x->samples > 1 || x->is3d) return 0;
@@ -133,7 +146,7 @@ static int tex_lod_drop(const tex_t *t, const nr_img *x, VkImageUsageFlags use) 
     if (use & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) return 0;
     if (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_LINEAR)) return 0;   // (the image flag: set on every packaged texture; storage use is left out by the usage above)
     int bw = 1, bh = 1; nvn_fmt_bpb(t->d.format, &bw, &bh); if (bw < 4 || bh < 4) return 0;   // (block-compressed: the game's material textures)
-    if ((long)(x->w > x->h ? x->w : x->h) < minw) return 0;
+    if ((long)(x->w > x->h ? x->w : x->h) < mw) return 0;
     if (cpu_written(t->serial)) return 0;
     if (nr_tex_nodrop_mem(t->mem)) return 0;   // (made whole once already: a copy touches it)
     return 1;
@@ -212,6 +225,7 @@ static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {  
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = nr_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
     if (nrv.vkAllocateMemory(N.dev, &ai, NULL, &x->dmem)) { NLOG("[RED] image memory (%llu bytes) not allocated", (unsigned long long)mr.size); nrv.vkDestroyImage(N.dev, x->img, NULL); free(x); return NULL; }
     nrv.vkBindImageMemory(N.dev, x->img, x->dmem, 0);
+    x->bytes = mr.size; atomic_fetch_add(&g_img_bytes, mr.size);
     if (wcb == NR_NOREC) return x;   // (made on the resolution helper thread: its first layout and clear recorded at the swap, img_first_rec)
     // into GENERAL (its layout for good), cleared to 0: storage never written reads 0 here, not garbage
     VkCommandBuffer cb = wcb ? wcb : g_nr_sub ? nr_pre_cb() : nr_once_begin();
@@ -238,6 +252,30 @@ nr_img *nr_img_for(const tex_t *t) {
     pre_wait_locked(x);   // (the upload-ahead worker has it in hand: its batch is on the queue before anything recorded from here)
     pthread_mutex_unlock(&g_tmu);
     return x;
+}
+// A game pool gone (nr_core.c nr_pool_del, after nr_finish: the GPU is done with it; gr's kept secondaries go at the next submission): the images of the textures in
+//   it are freed. Before this they stayed for the whole session, every area's textures added to the last (a load makes its textures at new addresses), the
+//   memory only growing (#422: a 4 GB phone closed by Android after a while). Only plain textures: never a render target, an image the GPU wrote, a
+//   resolution-scaled one or its twin (other parts keep pointers to those); their memory goes to the grave (freed some frames later)
+void nr_grave_add(int kind, uint64_t h, uint64_t h2);   // (below: freed some frames later)
+void nr_tex_pool_gone(const void *base, uint64_t size) {
+    if (!N.dev || !size) return;
+    uint64_t freed = 0, kept = 0; int n = 0;
+    const uint8_t *lo = (const uint8_t *)base, *hi = lo + size;
+    pthread_mutex_lock(&g_tmu);
+    for (int h = 0; h < IMG_HASH; h++) for (nr_img **pp = &g_imgs[h]; *pp; ) { nr_img *x = *pp;
+        if (!(x->mem >= lo && x->mem < hi)) { pp = &x->next; continue; }
+        if (x->gpu || x->elig || x->twin_img || (x->scaled && !x->drop) || (x->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) && x->wr_p) { kept++; pp = &x->next; continue; }
+        pre_wait_locked(x);
+        *pp = x->next;
+        if (x->img) nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
+        for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
+        atomic_fetch_sub(&g_img_bytes, x->bytes); freed += x->bytes; n++;
+        free(x->views); free(x); }
+    pthread_mutex_unlock(&g_tmu);
+    static uint64_t tot; tot += freed;
+    if (n || kept) NLOG("textures: a pool of %.1f MB went: %d images freed (%.1f MB), %llu kept (targets); %.1f MB of images live, %.1f MB freed so far",
+                        size / 1048576.0, n, freed / 1048576.0, (unsigned long long)kept, atomic_load(&g_img_bytes) / 1048576.0, tot / 1048576.0);
 }
 void nr_img_each(void (*fn)(nr_img *x, void *u), void *u) { for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) fn(x, u); }
 void nr_img_gpu_write(nr_img *x) { if (x) { x->gpu = 1; x->uploaded = 1; } }
@@ -769,7 +807,7 @@ static void img_first_rec(nr_img *x, VkCommandBuffer cb) {   // a helper-made im
     else if (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue c = {{0}}; nrv.vkCmdClearColorImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
     else { VkClearDepthStencilValue c = { 0, 0 }; nrv.vkCmdClearDepthStencilImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &all); }
 }
-static void img_unmade(nr_img *n) { if (!n) return; if (n->img) nrv.vkDestroyImage(N.dev, n->img, NULL); if (n->dmem) nrv.vkFreeMemory(N.dev, n->dmem, NULL); free(n->views); free(n); }   // (a helper-made image never used)
+static void img_unmade(nr_img *n) { if (!n) return; atomic_fetch_sub(&g_img_bytes, n->bytes); if (n->img) nrv.vkDestroyImage(N.dev, n->img, NULL); if (n->dmem) nrv.vkFreeMemory(N.dev, n->dmem, NULL); free(n->views); free(n); }   // (a helper-made image never used)
 static int res_remake(nr_img *x, float f, VkCommandBuffer cb, nr_img *pre) {   // x made again at scale f (or pre, made so on the helper thread), its content blitted over (level by level), recorded into cb (res_apply: one submission for all); 1 changed
     uint32_t nw = f < 1 ? (uint32_t)(x->lw * f + 0.5f) : x->lw, nh = f < 1 ? (uint32_t)(x->lh * f + 0.5f) : x->lh; if (!nw) nw = 1; if (!nh) nh = 1;
     if (nw == x->w && nh == x->h) { img_unmade(pre); return 0; }
@@ -785,7 +823,7 @@ static int res_remake(nr_img *x, float f, VkCommandBuffer cb, nr_img *pre) {   /
         nrv.vkCmdBlitImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, n->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, fl); }
     nr_barrier_all(cb);
     pthread_mutex_lock(&g_tmu);
-    nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
+    nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem); atomic_fetch_sub(&g_img_bytes, x->bytes); x->bytes = n->bytes;
     for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
     free(x->views); x->views = NULL; x->nviews = 0;
     x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = n->scaled; x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin;
@@ -804,7 +842,7 @@ void nr_img_undrop(nr_img *x) {
     tex_t tt; memset(&tt, 0, sizeof tt); tt.d = x->d; tt.mem = (uint8_t *)x->mem;
     nr_img *n = img_make_ex(&tt, 1, NULL); if (!n) return;
     pthread_mutex_lock(&g_tmu);
-    nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
+    nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem); atomic_fetch_sub(&g_img_bytes, x->bytes); x->bytes = n->bytes;
     for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
     free(x->views); x->views = NULL; x->nviews = 0;
     x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = 0; x->drop = 0; x->nodrop = 1;

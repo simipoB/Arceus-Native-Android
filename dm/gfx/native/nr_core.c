@@ -295,14 +295,16 @@ void nr_pool_add(const void *mem, uint64_t size) {
     pool_put(mem, size, b, dm, a - lo, 0);
 }
 void nr_pool_del(const void *mem) {
+    const void *gone = NULL; uint64_t gsize = 0;
     pthread_mutex_lock(&g_pmu);
-    for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) {
+    for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) { gone = g_pools[i].base; gsize = g_pools[i].size;
         __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
         nr_finish();   // (the GPU may still read it)
         if (g_pools[i].fd) nr_pool_fd_del(g_pools[i].base, g_pools[i].size, g_pools[i].buf, g_pools[i].mem);   // (the game's pages back first)
         else { nrv.vkDestroyBuffer(N.dev, g_pools[i].buf, NULL); nrv.vkFreeMemory(N.dev, g_pools[i].mem, NULL); }
         memmove(g_pools + i, g_pools + i + 1, (g_npools - i - 1) * sizeof *g_pools); g_npools--; break; }
     pthread_mutex_unlock(&g_pmu);
+    if (gone) nr_tex_pool_gone(gone, gsize);   // (after g_pmu: image making takes g_tmu, then g_pmu)
 }
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left) {
     uint64_t gen = __atomic_load_n(&g_pgen, __ATOMIC_ACQUIRE);
