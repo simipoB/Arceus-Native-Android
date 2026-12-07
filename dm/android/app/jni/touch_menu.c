@@ -129,8 +129,11 @@ static int list_tap(float x, float y) {
     for (int i = 0; i < g_nfound; i++) { if (!pane_get(g_found[i], &p) || !p.vis || x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1) continue;
         float ar = (p.x1 - p.x0) * (p.y1 - p.y0); if (ar < 16 || ar >= 1920 * 1080 * 0.4f || ar >= ba) continue; ba = ar; best = p; ok = 1; }
     if (!ok) return 0;
-    g_lt.n = 0; uintptr_t a = best.a; int bt = 0;   // its name and its parents' (an item is a parts pane holding the tapped picture or text)
-    for (int d = 0; a && d < 24; d++) { char nm[25]; if (rd(a + 0xb0, nm, 24) != 24) break; nm[24] = 0; if (nm[0]) { g_lt.h[g_lt.n++] = fnv64(nm); bt |= battle_name(nm); } if (rd(a + 0x18, &a, 8) != 8) break; }
+    g_lt.n = 0; uintptr_t a = best.a; int bt = 0, cancel = 0;   // its name and its parents' (an item is a parts pane holding the tapped picture or text)
+    for (int d = 0; a && d < 24; d++) { char nm[25]; if (rd(a + 0xb0, nm, 24) != 24) break; nm[24] = 0; if (nm[0]) { g_lt.h[g_lt.n++] = fnv64(nm); bt |= battle_name(nm); cancel |= !strncmp(nm, "btn_cancel", 10); } if (rd(a + 0x18, &a, 8) != 8) break; }
+    if (cancel && !bt) {   // the battle screens' Back button (a button of its own, in no list): B, while a battle screen is drawn
+        int on = 0; for (int i = 0; i < g_nfound && !on; i++) if (pane_get(g_found[i], &p) && p.vis && battle_name(p.name)) on = 1;
+        if (on) { press(DM_BTN_B); fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: battle Back, B\n", x, y, best.name); return 1; } }
     if (!bt) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: not a battle button, ignored\n", x, y, best.name); return 0; }
     memcpy(g_lt.name, best.name, sizeof g_lt.name);
     atomic_store(&g_lt.state, 1);
