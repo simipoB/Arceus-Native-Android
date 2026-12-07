@@ -772,6 +772,9 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     if (x->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         asp = hv && v.set_dsmode && v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL && (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT
             : (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+    // a stencil view: Vulkan has the stencil value in R only (G = B = 0, A = 1), the Switch gives it in whichever channel the game's swizzle picks (JUMP FORCE reads G,
+    //   seedds/nxnative 514388849): every colour selector reads R, explicit zero / one stay
+    if (asp == VK_IMAGE_ASPECT_STENCIL_BIT && !storage) for (int i = 0; i < 4; i++) if (sw[i] >= 2 && sw[i] <= 5) sw[i] = 2;
     if (storage) for (int i = 0; i < 4; i++) sw[i] = (uint8_t)(2 + i);   // (storage views take no swizzle)
     VkImageView view = nr_view_get(x, VT[vkind(r)], f, lvl, nl, lay, nlay, sw, asp);
     if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT) || !fmt_linear(f));

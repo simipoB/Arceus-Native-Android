@@ -3519,6 +3519,9 @@ static VkImageView tex_view_for_(int tid, const spv_res *r, int storage, const c
     }
     VkImageAspectFlags asp = x->aspect;
     if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) asp = rg.has_v && rg.v.set_dsmode && rg.v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL && fmt_has_stencil(x->fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    // a stencil view: Vulkan has the stencil value in R only (G = B = 0, A = 1), the Switch in whichever channel the game's swizzle picks (seedds/nxnative 514388849):
+    //   every colour selector reads R, explicit zero / one stay
+    if (asp == VK_IMAGE_ASPECT_STENCIL_BIT && !storage) for (int c = 0; c < 4; c++) if (vk[c] >= VK_COMPONENT_SWIZZLE_R && vk[c] <= VK_COMPONENT_SWIZZLE_A) vk[c] = VK_COMPONENT_SWIZZLE_R;
     if (storage) { if (!(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { RED_ONCE(16, "texture ID %d bound as an image lacks storage usage", tid); return VK_NULL_HANDLE; } memcpy(vk, SW_ID, 4); }
     if (b10_on()) {   // DM_VK_B10_AS_RGBA16: the format the view is made in, and the stand-in as a storage image (see b10_on)
         char who[96]; snprintf(who, sizeof who, "shader %s binding %s, texture ID %d", skey ? skey : "-", r->name, tid);
