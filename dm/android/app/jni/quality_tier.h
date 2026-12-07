@@ -42,6 +42,7 @@ static int qt_settings(int game, int tier, int sd8, struct qt_set *out) {
     case QT_GALAR:
         out[n++] = (struct qt_set){ "DM_SHADOWS", low ? "lowest" : "low" };
         out[n++] = (struct qt_set){ "DM_DRAW_DIST", low ? "75" : "85" };
+        out[n++] = (struct qt_set){ "DM_SPAWN_DIST", low ? "70" : "85" };   // (wild Pokémon spawners' reach, android_main.c galar_spawn: about half / 3 / 4 as many live at once)
         break;
     case QT_ARCEUS:
         out[n++] = (struct qt_set){ "DM_ARC_SSR", "0" };
