@@ -61,8 +61,43 @@ static int setup(void) {
     g_found = malloc(sizeof *g_found * MAXP); g_ok = g_found != NULL;
     return g_ok;
 }
+// The draw feed (Sword / Shield, 12-07): loader.c points nn::ui2d::Layout::Draw (the Layout vtable's slot 12) at ui_layout_draw, so every layout the game draws
+//   passes here first, on the game's own thread, each frame. A scan then walks only those layouts' pane trees (root pane at layout +0x18; children: a list whose
+//   head is at pane +0x20, node {prev, next} at child +8), in place of reading all memory: exact (only what is drawn), and microseconds, not 1-2 s.
+//   DM_TOUCH_UI_HOOK=0 leaves the slot alone (the memory scans as before)
+typedef void (*ldraw_t)(void *layout, void *draw_info, void *cmd);
+static ldraw_t g_ldraw;
+enum { NLAY = 512 };
+static struct { _Atomic uintptr_t lay; _Atomic uint64_t t; } g_lay[NLAY];
+static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static void ui_layout_draw(void *l, void *di, void *cmd) {
+    uintptr_t a = (uintptr_t)l; uint64_t t = mono_ns(); unsigned h = (unsigned)(((a >> 4) * 2654435761u) % NLAY);
+    for (unsigned k = 0; k < 16; k++) { unsigned j = (h + k) % NLAY; uintptr_t c = atomic_load(&g_lay[j].lay);
+        if (c == a) { atomic_store(&g_lay[j].t, t); break; }
+        if ((!c || t - atomic_load(&g_lay[j].t) > 2000000000ull) && atomic_compare_exchange_strong(&g_lay[j].lay, &c, a)) { atomic_store(&g_lay[j].t, t); break; } }   // (free, or not drawn for 2 s)
+    g_ldraw(l, di, cmd);
+}
+void *dm_ui_layout_draw_install(void *orig) {
+    const char *e = getenv("DM_TOUCH_UI_HOOK"); if (e && !strcmp(e, "0")) return NULL;
+    g_ldraw = (ldraw_t)orig; return (void *)ui_layout_draw;
+}
+static void feed_walk(uintptr_t p, int depth) {
+    if (depth > 48 || g_nfound >= MAXP) return;
+    g_found[g_nfound++] = p;
+    uintptr_t head = p + 0x20, n; if (rd(p + 0x28, &n, 8) != 8) return;
+    for (int k = 0; n && n != head && k < 4096; k++) { feed_walk(n - 8, depth + 1); if (rd(n + 8, &n, 8) != 8) break; }
+}
+static int feed_scan(void) {   // 1 = done from the feed (the panes of the layouts drawn in the last 0.3 s)
+    if (!g_ldraw) return 0;
+    double t0 = now_s(); uint64_t now = mono_ns(); int nl = 0; g_nfound = 0; g_nlists = 0; g_npops = 0;
+    for (int j = 0; j < NLAY; j++) { uintptr_t a = atomic_load(&g_lay[j].lay); if (!a || now - atomic_load(&g_lay[j].t) > 300000000ull) continue;
+        uintptr_t root; if (rd(a + 0x18, &root, 8) != 8 || !root) continue; nl++; feed_walk(root, 0); }
+    static int logs; if (logs < 40) { logs++; fprintf(stderr, "[touch-menu] draw feed: %d panes in %d drawn layouts, %.2f ms\n", g_nfound, nl, (now_s() - t0) * 1e3); }
+    return 1;
+}
 // every pane object: 8-byte words equal to a pane class's vtable, in all private writable mappings (first time) or the ones that held panes before
 static void scan(int all) {
+    if (feed_scan()) return;
     static uint64_t buf[1 << 16]; double t0 = now_s(); g_nfound = 0; g_nlists = 0; g_npops = 0;
     static struct { unsigned long s, e; } *reg; static int creg; int nreg = 0;   // (the game has thousands of mappings)
     int whole = all || !g_nreg;

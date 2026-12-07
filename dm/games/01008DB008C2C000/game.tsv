@@ -69,3 +69,8 @@ vk_split	600
 # a frame held whole until its present (Adreno, Arm: the replay on its own thread) is not split at all: its parts would wait for the present anyway, and from the 5th
 # the hold was flushed early, so above ~750 draws the frame was never whole (fable-cpu fix 4); Scarlet / Violet keep splitting held frames (default split)
 vk_split_held	whole
+# Taps on menu items move the game's cursor there and press A (touch_menu.c). The nn::ui2d pane classes (Pane, Picture, Parts, TextBox, Window, Bounding:
+# vtables from main 1.3.2's relocations and type names, the same offsets in Sword and Shield); the panes come from the layouts the game draws (loader.c galar_ui_hook)
+touch_menu	on
+touch_menu_build	a16802625e7826bf83b6f9708e475b91
+touch_menu_panes	0x260d7b0 0x260d9d8 0x260d8c8 0x260dd50 0x260e118 0x260d658

@@ -912,6 +912,23 @@ static int galar_shift(module_t *m, int64_t *d) {
     if (!strncasecmp(m->build_id, "a3b75bcd3311385aeed67fbeeb79cbb7", 32)) { *d = -0x30; return 2; }
     return 0;
 }
+// Touch in Sword / Shield 1.3.2's menus (touch_menu.c, Android): nn::ui2d::Layout::Draw, the Layout vtable's slot 12 (main+0x260d250, the same in both games),
+//   is pointed at the host's dm_ui_layout_draw_install hook, which notes each layout drawn and calls the game's own (Shield main+0x18b3cd0, Sword main+0x18b3c40).
+//   The slot is checked to hold that function first
+__attribute__((weak)) void *dm_ui_layout_draw_install(void *orig);
+static void galar_ui_hook(void) {
+    if (!dm_ui_layout_draw_install) return;
+    for (int i = 0; i < g_nmod; i++) { module_t *m = &g_mod[i]; int64_t d; if (strcmp(m->name, "main")) continue;
+        int gi = galar_shift(m, &d); if (!gi) return;
+        const uint64_t slot = 0x260d250, fn = gi == 1 ? 0x18b3cd0 : 0x18b3c40; uint64_t v;
+        if (slot + 8 > m->size) return;
+        memcpy(&v, m->base + slot, 8);
+        if (v != (uint64_t)(uintptr_t)(m->base + fn)) { LOG("[RED] %s: touch: the ui2d Layout vtable differs (slot holds %#llx): menus keep the memory scans", m->name, (unsigned long long)v); return; }
+        void *h = dm_ui_layout_draw_install(m->base + fn); if (!h) return;
+        memcpy(m->base + slot, &h, 8);
+        LOG("%s: touch: nn::ui2d::Layout::Draw goes through the host (%s): the menus' panes come from what the game draws", m->name, gi == 1 ? "Shield 1.3.2" : "Sword 1.3.2");
+        return; }
+}
 static int words_are(module_t *m, int64_t p0, int64_t p1, const uint64_t *off, const uint32_t *orig, int n) {
     for (int i = 0; i < n; i++) { uint32_t w; if (off[i] + 4 > m->text_end) return 0; memcpy(&w, m->base + off[i], 4); if (w != orig[i] || overlaps_rewrite(m, off[i], 4, p0, p1)) return 0; }
     return 1;
@@ -1366,6 +1383,7 @@ void load_modules(const char *dir, const char **names, int n) {
     force_init();
     t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
     force_check();
+    galar_ui_hook();   // (the Layout vtable is relocated data: written after relocation)
     { void recomp_init(void); recomp_init(); }   // (DM_RECOMP: the recompiled library, its functions switched in; relocated data is final now)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);
