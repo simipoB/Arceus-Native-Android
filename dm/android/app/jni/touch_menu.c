@@ -114,6 +114,14 @@ void *dm_ui_list_input_install(int w, void *orig, void *setcur) {
     g_lin[w] = (lin_t)orig; g_setcur = (setcur_t)setcur; return w ? (void *)list_input1 : (void *)list_input0;
 }
 static uint64_t fnv64(const char *s) { uint64_t h = 0xcbf29ce484222645ull; for (; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull; return h; }
+// Battles only (12-07): the widget names the battle UI code uses for its buttons (moves, Max Moves, Fight / Pokémon / Bag / Run, the party, raids); a tap
+//   acts only when the pane under the finger or a parent has one of them
+static int battle_name(const char *n) {
+    static const char *const pre[] = { "L_skillButton_", "L_gskillButton_", "L_command_", "L_button_ball", "L_button_battle", "L_near_temochi_", "L_far_temochi_",
+        "B_near_temochi_", "B_far_temochi_", "N_near_temochi_", "N_far_temochi_", "L_netbtl_standby_team_", "L_near1_raid", "L_near2_raid", "L_near3_raid", "L_near4_raid" };
+    for (size_t i = 0; i < sizeof pre / sizeof *pre; i++) if (!strncmp(n, pre[i], strlen(pre[i]))) return 1;
+    return 0;
+}
 // 1 = the tapped item was selected in the focused list and A pressed
 static int list_tap(float x, float y) {
     if (!g_setcur) return 0;
@@ -121,8 +129,9 @@ static int list_tap(float x, float y) {
     for (int i = 0; i < g_nfound; i++) { if (!pane_get(g_found[i], &p) || !p.vis || x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1) continue;
         float ar = (p.x1 - p.x0) * (p.y1 - p.y0); if (ar < 16 || ar >= 1920 * 1080 * 0.4f || ar >= ba) continue; ba = ar; best = p; ok = 1; }
     if (!ok) return 0;
-    g_lt.n = 0; uintptr_t a = best.a;   // its name and its parents' (an item is a parts pane holding the tapped picture or text)
-    for (int d = 0; a && d < 24; d++) { char nm[25]; if (rd(a + 0xb0, nm, 24) != 24) break; nm[24] = 0; if (nm[0]) g_lt.h[g_lt.n++] = fnv64(nm); if (rd(a + 0x18, &a, 8) != 8) break; }
+    g_lt.n = 0; uintptr_t a = best.a; int bt = 0;   // its name and its parents' (an item is a parts pane holding the tapped picture or text)
+    for (int d = 0; a && d < 24; d++) { char nm[25]; if (rd(a + 0xb0, nm, 24) != 24) break; nm[24] = 0; if (nm[0]) { g_lt.h[g_lt.n++] = fnv64(nm); bt |= battle_name(nm); } if (rd(a + 0x18, &a, 8) != 8) break; }
+    if (!bt) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: not a battle button, ignored\n", x, y, best.name); return 0; }
     memcpy(g_lt.name, best.name, sizeof g_lt.name);
     atomic_store(&g_lt.state, 1);
     for (int k = 0; k < 30 && atomic_load(&g_lt.state) == 1; k++) usleep(10000);   // (the focused list's next input call, on the game's thread)
@@ -477,7 +486,7 @@ static uint64_t map_button(float x, float y) {
 // steers the cursor into the target with D-pad presses (re-reading where it went after each one), then presses A
 static void drive(float tx, float ty) {
     pane_t t; float cx, cy; uintptr_t lock = 0;
-    if (g_setcur) { scan(0); if (list_tap(tx, ty)) return; }   // (Sword / Shield: the focused list selects the tapped item itself)
+    if (g_setcur) { scan(0); list_tap(tx, ty); return; }   // (Sword / Shield: battles only, the focused list selects the tapped item itself; no cursor walk, no B)
     if (!g_nfound || !cursor_at(&cx, &cy, 0)) scan(0);
     if (!cursor_at(&cx, &cy, 0)) full_scan();
     if (!cursor_at(&cx, &cy, 0)) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f): no cursor showing (not a menu)\n", tx, ty); diag(tx, ty); return; }
