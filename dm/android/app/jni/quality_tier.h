@@ -55,6 +55,9 @@ static int qt_settings(int game, int tier, int sd8, struct qt_set *out) {
     // the native renderer's lighter textures (nr DM_NR_TEX_LOD, session 37 12-05; PC goldens clean in all 3 games, only softer), every game
     out[n++] = (struct qt_set){ "DM_NR_TEX_LOD", "1" };
     out[n++] = (struct qt_set){ "DM_NR_TEX_LOD_MIN", low ? "512" : "1024" };
+    // lighter shadow filters (nr_shader.c DM_NR_LIGHT_SHADERS: half the taps; Sword / Shield's forward materials 10 -> 6 samples, Legends: Arceus's shadow mask and
+    //   lit passes 16 -> 8), every game; only shadow edges a little coarser
+    out[n++] = (struct qt_set){ "DM_NR_LIGHT_SHADERS", "1" };
     return n;
 }
 // The native renderer's automatic resolution (nr_tex.c DM_NR_RES_SCALE=auto: down in steps while the GPU is over the frame's budget, back up to 100 % with room),

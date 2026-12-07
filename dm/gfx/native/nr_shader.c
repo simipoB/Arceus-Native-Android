@@ -68,13 +68,32 @@ static uint32_t *spv_get_gl(const uint8_t key[8], const char *hex, size_t *n) {
     const char *d = getenv("DM_SPV_DIR"); char p[1200];
     snprintf(p, sizeof p, "%s/b-%s/%s.gl.spv", d ? d : ".", DMSH_CHAIN, hex); return file_read(p, n);
 }
-static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
+static int spv_get_(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
     if (pak_get(key, spv, ns, vkr, nr)) return 1;
     const char *d = getenv("DM_SPV_DIR"); char p[1200];
     snprintf(p, sizeof p, "%s/b-%s/%s.spv", d ? d : ".", DMSH_CHAIN, hex); *spv = file_read(p, ns);
     snprintf(p, sizeof p, "%s/b-%s/%s.vkr", d ? d : ".", DMSH_CHAIN, hex); *vkr = file_read(p, nr);
     if (*spv && *vkr) return 1;
     free(*spv); free(*vkr); return 0;
+}
+// Lighter versions of the heaviest shaders, DM_NR_LIGHT_SHADERS=1 (quality_tier.h: mid and low tiers): patches to the game's own SPIR-V as it is loaded, nothing
+//   of the game's in the repo. nr_spv_pcf.h: any shadow filter of 8+ equal-weight compares, half its samples (found, no table); nr_spv_light.h: the filters
+//   written as separate compares, by shader (Legends: Arceus). DM_SPV_MOBILE=<folder>: <folder>/<key>.spv in place of the translated SPIR-V, for trying one out
+#include "nr_spv_light.h"
+#include "nr_spv_pcf.h"
+static int light_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_LIGHT_SHADERS"); v = e && *e == '1'; } return v; }
+static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
+    if (!spv_get_(key, hex, spv, ns, vkr, nr)) return 0;
+    const char *d = getenv("DM_SPV_MOBILE");
+    if (d && *d) { char p[1200]; snprintf(p, sizeof p, "%s/%s.spv", d, hex); size_t mn = 0; uint32_t *m = file_read(p, &mn);
+        if (m && mn >= 20 && m[0] == 0x07230203u) { free(*spv); *spv = m; *ns = mn; NLOG("shader %s: the version in %s", hex, p); return 1; }
+        free(m); }
+    if (!light_on()) return 1;
+    const spv_light *l = spv_light_find(hex, DMSH_CHAIN); const char *why;
+    if (l) { if (spv_light_apply(*spv, *ns / 4, l, &why)) NLOG("shader %s: lighter (%s)", hex, l->what);
+             else NLOG("[RED] shader %s: its lighter version does not fit this shader (%s): the game's own", hex, why); }
+    else { int k = spv_pcf_apply(*spv, *ns / 4); static int nlog; if (k && nlog++ < 8) NLOG("shader %s: its shadow filter takes %d fewer samples (lighter shaders)", hex, k); }
+    return 1;
 }
 
 // ---------- Shaders ----------
