@@ -649,6 +649,10 @@ static void panvk_defaults(const char *model) {
 static void mem_tier(void) {
     const char *e = getenv("DM_MEM_TIER"), *tq = getenv("DM_VK_TEX_QUALITY"); long av, tot;
     if (!mem_tier_read("/proc/meminfo", &av, &tot)) return;
+    // the native renderer's texture budget (nr_tex.c DM_NR_TEX_BUDGET, MB of texture images; over it, new textures load from their second level): 4 GB phones 384,
+    //   6 GB phones 768, more: none. It only acts once a phone is over it (a 4 GB phone was closed by Android in play, #422). The player's or env.txt's value wins
+    { const char *b = getenv("DM_NR_TEX_BUDGET"); const char *v = tot < 4500000 ? "384" : tot < 6500000 ? "768" : NULL;
+      if (!b && v) { setenv("DM_NR_TEX_BUDGET", v, 1); fprintf(stderr, "boot: memory tier: %.1f GB in all: texture budget %s MB (DM_NR_TEX_BUDGET)\n", tot / 1048576.0, v); } }
     int half = mem_tier_half(av, tot);
     if (e && !atoi(e)) { if (half) fprintf(stderr, "boot: memory tier: %.1f GB available of %.1f GB, half textures would be the default; DM_MEM_TIER=0: left to the profile\n", av / 1048576.0, tot / 1048576.0); return; }
     if (!half) { fprintf(stderr, "boot: memory tier: %.1f GB available of %.1f GB at start: textures left to the profile\n", av / 1048576.0, tot / 1048576.0); return; }
@@ -1836,14 +1840,33 @@ static void host_start(void) {
 // (log_mirror): a hot phone can cap its prime cores below the others (1.69 GHz seen against 2.9), and then the threads move. A phone whose cores are all alike is left alone.
 // DM_CPU_PIN=off leaves the scheduler to it
 static pid_t g_pin_tid[2]; static int g_pin_n; static long g_pin_top;
+// Eco placement (DM_CPU_ECO=1, opt-in until measured on phones; Unity's Adaptive Performance idea): the fastest cores are the hottest, and their heat caps the GPU's
+//   clock too (one thermal budget). While the presenting thread's work stays under half the frame for 3 checks in a row (15 s), the two threads go to the next
+//   fastest cores; one check over 70 % brings them back. front_frame_work adds each frame's share (busy / period, x1000)
+static _Atomic uint64_t g_eco_sum, g_eco_n;
+static int eco_want(void) {
+    static int on = -1, eco, calm; if (on < 0) { const char *e = getenv("DM_CPU_ECO"); on = e && !strcmp(e, "1"); }
+    if (!on) return 0;
+    uint64_t s = atomic_exchange(&g_eco_sum, 0), n = atomic_exchange(&g_eco_n, 0); if (!n) return eco;
+    double share = s / 1000.0 / (double)n;
+    if (!eco && share < 0.5) { if (++calm >= 3) { eco = 1; calm = 0; fprintf(stderr, "[cpu] eco: the frame's work %.0f %% of the frame for 15 s: main threads to the next fastest cores\n", share * 100); } }
+    else if (eco && share > 0.7) { eco = 0; calm = 0; fprintf(stderr, "[cpu] eco: the frame's work %.0f %% of the frame: main threads back on the fastest cores\n", share * 100); }
+    else if (share >= 0.5) calm = 0;
+    return eco;
+}
 static void pin_update(void) {
     const char *e = getenv("DM_CPU_PIN"); if ((e && !strcmp(e, "off")) || !g_pin_n) return;
     long top = 0, low = 0, f[32]; cpu_set_t set; CPU_ZERO(&set); int n = 0;
     for (int c = 0; c < 32; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", c); FILE *fp = fopen(p, "r"); f[c] = 0;
         if (fp) { if (fscanf(fp, "%ld", &f[c]) != 1) f[c] = 0; fclose(fp); } if (f[c] > top) top = f[c]; if (f[c] && (!low || f[c] < low)) low = f[c]; }
     if (!top) return;
+    if (eco_want() && top != low) {   // (eco: the next cluster's clock as the top, when it has a core for each thread)
+        long next = 0; int k = 0; for (int c = 0; c < 32; c++) if (f[c] && f[c] < top && f[c] > next) next = f[c];
+        for (int c = 0; c < 32; c++) if (f[c] == next) k++;
+        if (next && next > low && k >= g_pin_n) top = next;   // (a middle cluster only: never the little cores of a two-cluster chip)
+    }
     if (top == low) { if (!g_pin_top) return; for (int c = 0; c < 32; c++) if (f[c]) { CPU_SET(c, &set); n++; } }   // all alike now: every core
-    else for (int c = 0; c < 32; c++) if (f[c] == top) { CPU_SET(c, &set); n++; }
+    else for (int c = 0; c < 32; c++) if (f[c] == top) { CPU_SET(c, &set); n++; }   // (eco: top is the next cluster's here)
     // never fewer cores than pinned threads: a hot Galaxy Z Flip5 capped its prime core to 1.71 GHz with the middle ones at 1.56, and both threads a frame waits on
     //   shared that one core (41-48 ms of CPU work a frame) while three nearly as fast cores sat idle. The next fastest cores join until each thread has one
     long floor_ = top;
@@ -1918,6 +1941,7 @@ void front_frame_work(uint64_t busy_ns, uint64_t period_ns) {
     }
     if ((int64_t)target_ns != g_hint_target && p_hint_target) p_hint_target(g_hint, g_hint_target = (int64_t)target_ns);
     if (!busy_ns) return;
+    if (period_ns) { atomic_fetch_add(&g_eco_sum, busy_ns * 1000 / period_ns); atomic_fetch_add(&g_eco_n, 1); }   // (eco placement, pin_update)
     // Android 15+: the frame's GPU time goes with the CPU's (APerformanceHint_reportActualWorkDuration2), so the system can raise the GPU's clock when the GPU is
     //   what runs late. Without it the GPU governor alone judges: Scarlet's field on the S25+ (12-06) sat at 222 MHz of 832 at ~75 % busy for minutes, 26.5 ms of
     //   GPU a frame and 27 fps, because a frame that waits for its GPU never keeps the GPU busy enough to ramp. The GPU time is the native renderer's (nr_core.c,
