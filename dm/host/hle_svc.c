@@ -69,6 +69,24 @@ static void *scan_f32_main(void *a) {
     }
     return NULL;
 }
+// The places in the guest's own memory (its heap and the rest of its address block, not the modules) of an 8-byte aligned u64 followed by the byte tag: how many there are,
+//   the first max of them in out (hle_oodle.c: the Lua constants it marked)
+int dm_guest_scan_u64(uint64_t bits, int tag, uintptr_t *out, int max) {
+    uintptr_t lo0 = (uintptr_t)g_as, hi0 = lo0 + RESERVE; int n = 0;
+    FILE *mf = fopen("/proc/self/maps", "r"); if (!mf) return -1;
+    char ln[512];
+    while (fgets(ln, sizeof ln, mf)) {
+        unsigned long lo, hi; char perm[8];
+        if (sscanf(ln, "%lx-%lx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r' || perm[1] != 'w' || hi <= lo0 || lo >= hi0) continue;
+        if (lo < lo0) lo = lo0; if (hi > hi0) hi = hi0;
+        if (lo >= (uintptr_t)g_heap && lo < (uintptr_t)g_heap + g_heap_cap && hi > (uintptr_t)g_heap + g_heap_cur) hi = (uintptr_t)g_heap + g_heap_cur;   // (the heap's tail may be given back)
+        int skip = 0; for (int q = 0; q < g_nmod; q++) { uintptr_t mb = (uintptr_t)g_mod[q].base, me = mb + g_mod[q].size; if (lo < me && hi > mb) skip = 1; }
+        if (skip) continue;
+        for (const uint64_t *w = (const uint64_t *)((lo + 7) & ~(uintptr_t)7); (uintptr_t)(w + 2) <= hi; w++)
+            if (*w == bits && ((const uint8_t *)w)[8] == (uint8_t)tag) { if (n < max) out[n] = (uintptr_t)w; n++; }
+    }
+    fclose(mf); return n;
+}
 // DM_POKE_F32=<module>:<offset>=<value>[,...] (a test, never on by default): those floats written once at start, before the game reads them (with DM_SCAN_F32 the
 //   scan then shows where the new value flows, e.g. Legends: Arceus' frame step set to 1/60 for a 60 fps test)
 static void poke_f32(void) {

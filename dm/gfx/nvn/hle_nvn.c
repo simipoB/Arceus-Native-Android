@@ -1739,6 +1739,7 @@ static int live_fps(void) { return &dm_fps_live ? __atomic_load_n(&dm_fps_live, 
 // the hold in use (report_interval): at 60 Hz slots only, where a slot is the Switch's own vsync and the hold is the interval the game would set itself
 static int reported_hold(void) { return vstep_on() && dm_step_hz == 60 ? atomic_load(&g_fs_k) : 0; }
 // Scarlet / Violet up to 60 (loader.c paldea_fps_patch, dm_dynfps): presentation paced in whole vsyncs of 60 Hz, and the game's step the time each frame took (dm_dyn_step)
+__attribute__((weak)) void dm_lua_step_tick(int k);
 __attribute__((weak)) int dm_dynfps; __attribute__((weak)) uint8_t *dm_dyn_step;   // graphics unit tests have no loader
 static int dyn_on(void) { return &dm_dynfps && dm_dynfps; }
 // The display link runs at 30 Hz at a 30 cap, except while the game fixes its own step at 1 (BotW's VFR override)
@@ -1857,6 +1858,7 @@ static void dyn_tick(const win_t *o) {
     int k0 = vs.k; nvn_fstep_next(&vs, shown, cost, 1, 2, 0);
     atomic_store(&g_fs_k, vs.k);
     if (&dm_dyn_step && dm_dyn_step) { static uint64_t last; uint64_t ns = vs.k == 1 ? 16666667ull : 33333334ull;   // (the game's frame-time table entry, u64 ns)
+        if (&dm_lua_step_tick) dm_lua_step_tick(vs.k);   // (Scarlet / Violet's Lua movement steps follow it: hle_oodle.c)
         if (ns != last) { dm_guest_write_prepare(dm_dyn_step, 8); __atomic_store_n((uint64_t *)dm_dyn_step, ns, __ATOMIC_RELAXED); last = ns;
             LOG("[nvn] game step: %.2f ms a frame (the hold it is shown for)", ns / 1e6); } }
     if (k0 && vs.k != k0 && nlog < 40) LOG("[nvn] dynamic fps: %d fps at present %llu (cost %.2f slots of 16.67 ms, GPU %.2f)%s", 60 / vs.k, (unsigned long long)o->presents, cost, gpu, ++nlog == 40 ? "; further changes not logged" : "");

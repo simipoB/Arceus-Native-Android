@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 // OodleLZ_Decompress is found in main by the name its profiler scope passes: the one function whose code takes the address of the NUL-terminated string "OodleLZ_Decompress" (adrp + add),
 // with its start from the module's .eh_frame_hdr. The string belongs to the Oodle library itself, so the rule holds whatever the engine: Octopath Traveler 0 1.0.5 (Unreal) main+0x4f77e10,
@@ -74,12 +76,43 @@ static uint8_t *find_once(uint8_t *b, size_t n, const uint8_t *nd, size_t nn) {
     uint8_t *a = memmem(b, n, nd, nn); if (!a) return NULL;
     return memmem(a + 1, n - (size_t)(a + 1 - b), nd, nn) ? NULL : a;
 }
+// The steps then follow each frame: the constants are written as 1/60 with its last bit changed (a mark nothing else holds), found once in the game's memory as Lua
+//   values (the double, then the float tag 0x13: two places, the same in two searches a second apart, so no passing copy), and from then on hold the time the frame
+//   took, 1/60 or 1/30 s (hle_nvn.c, dm_lua_step_tick), so at 60 and on frames held two vsyncs alike the room and the player move at the game's speed.
+//   A place that no longer holds what was written there is let go (all of them), and the steps stay as they are
+static const uint64_t LUA_MARK = 0x3f91111111111117ull;   // (1/60 is 0x3f91111111111111)
+int dm_guest_scan_u64(uint64_t bits, int tag, uintptr_t *out, int max);
+static uintptr_t g_lua_at[2]; static _Atomic int g_lua_n; static uint64_t g_lua_last;
+static void *lua_find(void *a) {
+    (void)a; uintptr_t x[8], y[8];
+    for (int tries = 0; tries < 30; tries++) {
+        sleep(2);
+        int nx = dm_guest_scan_u64(LUA_MARK, 0x13, x, 8); if (nx <= 0) continue;
+        sleep(1);
+        int ny = dm_guest_scan_u64(LUA_MARK, 0x13, y, 8), n = 0; uintptr_t k[2];
+        for (int i = 0; i < nx && i < 8; i++) for (int j = 0; j < ny && j < 8; j++) if (x[i] == y[j]) { if (n < 2) k[n] = x[i]; n++; }
+        if (n != 2) { LOG("[RED] 60 fps: the Lua movement steps: %d steady places (2 expected; %d / %d found): they stay 1/60 s", n, nx, ny); return NULL; }
+        g_lua_at[0] = k[0]; g_lua_at[1] = k[1]; g_lua_last = LUA_MARK; atomic_store(&g_lua_n, 2);
+        LOG("60 fps: the Lua movement steps found (%p %p): they follow each frame's step now", (void *)k[0], (void *)k[1]); return NULL; }
+    LOG("[RED] 60 fps: the Lua movement steps not found in memory in a minute: they stay 1/60 s");
+    return NULL;
+}
+// each frame, the present thread: k = vsyncs the frame is held (1: 1/60 s, 2: 1/30 s)
+void dm_lua_step_tick(int k) {
+    if (atomic_load(&g_lua_n) != 2 || k < 1 || k > 2) return;
+    double st = k / 60.0; uint64_t b; memcpy(&b, &st, 8); if (b == g_lua_last) return;
+    for (int i = 0; i < 2; i++) { uint64_t v; memcpy(&v, (void *)g_lua_at[i], 8);
+        if (v != g_lua_last || ((uint8_t *)g_lua_at[i])[8] != 0x13) { atomic_store(&g_lua_n, 0); LOG("[RED] 60 fps: a Lua movement step changed under us (%p): no longer followed", (void *)g_lua_at[i]); return; } }
+    for (int i = 0; i < 2; i++) __atomic_store_n((uint64_t *)g_lua_at[i], b, __ATOMIC_RELAXED);
+    g_lua_last = b;
+}
 static int64_t dm_oodle_wrap(const void *c, int64_t cn, void *r, int64_t rn, int64_t a4, int64_t a5, int64_t a6, void *a7, int64_t a8, void *a9, void *a10, void *a11, int64_t a12, int64_t a13) {
     int64_t got = g_oodle_orig(c, cn, r, rn, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
     if (got > 64 && got <= rn && r && !memcmp(r, "\x1bLuaT\0", 6)) {
         uint8_t *p0 = find_once(r, (size_t)got, LUA_N0, sizeof LUA_N0), *p1 = find_once(r, (size_t)got, LUA_N1, sizeof LUA_N1);
-        if (p0 && p1) { const double st = 1.0 / 60; memcpy(p0 + 21, &st, 8); memcpy(p1 + 1, &st, 8);
-            LOG("60 fps: the main Lua script's two movement steps 1/30 → 1/60 s (%lld bytes)", (long long)got); }
+        if (p0 && p1) { memcpy(p0 + 21, &LUA_MARK, 8); memcpy(p1 + 1, &LUA_MARK, 8);
+            LOG("60 fps: the main Lua script's two movement steps 1/30 → 1/60 s (%lld bytes); found in memory next, then each frame's own step", (long long)got);
+            pthread_t t; if (!pthread_create(&t, NULL, lua_find, NULL)) pthread_detach(t); }
     }
     return got;
 }
