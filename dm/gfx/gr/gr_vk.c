@@ -655,6 +655,18 @@ static int draw_writes_ds(const gr_draw_state *S) {
 }
 void gr_vk_ds_wrote(const gr_draw_state *S) { if (P.open && draw_writes_ds(S)) P.dsw = 1; }   // (gr_vk_draw: after the draw is in)
 int gr_vk_ds_sampled(void) { return P.open && P.dsr; }   // (gr_exec.c: a depth / stencil clear must end the pass first)
+// A draw whose vertex side (vertex / tessellation / geometry; not fragment) writes storage, after other draws in the open pass with no game barrier between: on the
+//   Switch the earlier draws' vertex fetches finish before a later draw's vertex-stage writes; in a Vulkan pass the draws' vertex stages may overlap, so the writer can
+//   change what an earlier draw still reads (Xenoblade X's foliage, seedds/nxnative e110976e7; Scarlet's vertex shader 1b845b5814a3a1bc writes storage). The pass ends
+//   first; its end's barrier orders them. DM_NR_VWAR=0: left as before
+static uint64_t g_gr_vwar;
+static int vwar_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_VWAR"); v = !(e && !strcmp(e, "0")); } return v; }
+static int vside_writes(nr_prog *pr) {
+    static const int VS[4] = { 0, 2, 3, 4 };
+    for (int q = 0; q < 4; q++) { nr_shader *s = pr->sh[VS[q]]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) if ((s->res[i].kind == SPV_RES_SSBO && s->how[i].rw) || s->res[i].kind == SPV_RES_IMG || s->res[i].kind == SPV_RES_IBUF) return 1; }
+    return 0;
+}
 uint64_t g_gr_dsread_kept;
 int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
     static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; }
@@ -662,6 +674,7 @@ int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
     if (P.dsr && draw_writes_ds(S) && m == 2) return 1;   // (the pass samples its depth / stencil: this draw writes them, so it ends first)
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
     nr_prog *pr = nr_prog_get(g); if (!pr) return 0;
+    if (m == 2 && vwar_on() && g_gr_draws > g_pass_draws0 && vside_writes(pr)) { if (!g_gr_vwar++) NLOG("[gr] a draw writes storage from its vertex side after other draws in the open pass: the pass ends first (DM_NR_VWAR=0 leaves it)"); P.stw = 1; return 1; }   // (stw: a full barrier at its end, narrow ones leave the vertex stages out)
     static gr_vk_cb scratch; int dsr = 0;
     for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
         for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i];

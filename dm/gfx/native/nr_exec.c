@@ -641,8 +641,21 @@ static int sgsr_prepare(nr_prog *pr) {
         any = 1; }
     return any;
 }
+// A draw whose vertex side (vertex / tessellation / geometry; not fragment) writes storage, after other draws in the open pass with no game barrier between: on the
+//   Switch the earlier draws' vertex fetches finish before a later draw's vertex-stage writes; in a Vulkan pass the draws' vertex stages may overlap, so the writer can
+//   change what an earlier draw still reads (Xenoblade X's foliage, seedds/nxnative e110976e7; Scarlet's vertex shader 1b845b5814a3a1bc writes storage). The pass ends
+//   first; its end's barrier orders them. DM_NR_VWAR=0: left as before
+static uint64_t g_vwar;
+static int vwar_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_VWAR"); v = !(e && !strcmp(e, "0")); } return v; }
+static int vside_writes(nr_prog *pr) {
+    static const int VS[4] = { 0, 2, 3, 4 };
+    for (int q = 0; q < 4; q++) { nr_shader *s = pr->sh[VS[q]]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) if ((s->res[i].kind == SPV_RES_SSBO && s->how[i].rw) || s->res[i].kind == SPV_RES_IMG || s->res[i].kind == SPV_RES_IBUF) return 1; }
+    return 0;
+}
 static int pass_hazard(nr_prog *pr) {
     if (!P.open || !hazard_mode()) return 0;
+    if (vwar_on() && g_draws > P.draws0 && vside_writes(pr)) { if (!g_vwar++) NLOG("a draw writes storage from its vertex side after other draws in the open pass: the pass ends first (DM_NR_VWAR=0 leaves it)"); P.stw = 1; return 1; }   // (stw: a full barrier at its end, narrow ones leave the vertex stages out)
     for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
         for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i];
             if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
