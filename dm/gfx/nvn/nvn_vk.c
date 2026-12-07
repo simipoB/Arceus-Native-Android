@@ -3266,7 +3266,11 @@ static VkSampler samp_vk(const samp_par *p) {
     ci.minFilter = (p->minf == 1 || p->minf == 3 || p->minf == 5) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.mipmapMode = p->minf >= 4 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = wrapm(p->ws); ci.addressModeV = wrapm(p->wt); ci.addressModeW = wrapm(p->wr);
-    ci.minLod = p->lod_min < 0 ? 0 : p->lod_min; ci.maxLod = p->minf <= 1 ? 0.25f : p->lod_max; ci.mipLodBias = p->lod_bias;   // no mip filter: the base level only (maxLod 0.25, as GL on Vulkan)
+    // LOD range as Maxwell clamps it: max(lod_min, min(lod_max, lod)), so lod_min wins when it is above lod_max. Vulkan requires maxLod >= minLod
+    //   (VUID-VkSamplerCreateInfo-maxLod-01973); passing the game's values unchanged left the result to the driver. NaN reads as 0
+    { float lo = p->lod_min > 0 ? p->lod_min : 0, hi = p->lod_max > lo ? p->lod_max : lo;
+      if (p->minf <= 1) { hi = 0.25f; if (lo > hi) lo = hi; }
+      ci.minLod = lo; ci.maxLod = hi; } ci.mipLodBias = p->lod_bias;   // no mip filter: the base level only (maxLod 0.25, as GL on Vulkan)
     // anisotropic filtering capped (DM_VK_MAX_ANISO, default 8): above 8x the texture units fetch far more for surfaces at a glancing angle for little visible gain
     { static float cap = -1; if (cap < 0) { const char *e = getenv("DM_VK_MAX_ANISO"); cap = e ? (float)atof(e) : 8.0f; if (cap < 1) cap = 1; }
       float want = p->aniso > cap ? cap : p->aniso;
