@@ -187,7 +187,49 @@ int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
 static struct { int open, rp, pidx, stw, narrow, dsw, dsr; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
-                float scx, scy; int scaled; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
+                float scx, scy; int scaled; uint8_t ldskip, cover, drawn; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
+// ---------- Loads left out (DM_GR_LOADSKIP=1, opt-in until measured on phones): a colour target whose old content the pass never shows is not read in from
+//   memory at its start (LOAD_OP_DONT_CARE: on a tiler, no read of the whole target). Learnt per place in the frame (as the stores left out): the pass's first
+//   draw covers the target (viewport and scissor whole, no blend, every channel written, no depth / stencil test, no discard, at most 6 vertices, one instance).
+//   3 frames so with the same image: left out; once not so: loaded for good (that one frame may show garbage). DM_GR_LOADSKIP=2: magenta instead (PC test)
+enum { LD_P = 1024 };
+static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t bad; } g_ld[LD_P][8];
+static uint64_t g_ld_skipped, g_ld_wrong;
+static int ldskip_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_LOADSKIP"); v = e ? atoi(e) : 0; if (v) NLOG("[gr] loads left out (DM_GR_LOADSKIP=%d)%s", v, v == 2 ? ": as magenta, a test" : ""); } return v; }
+static int fs_kills(nr_shader *fs) {   // (OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation: some pixels may go unwritten)
+    if (!fs || !fs->code) return 1;
+    static nr_shader *seen[4096]; static uint8_t res[4096]; unsigned h = (unsigned)(((uintptr_t)fs >> 4) * 2654435761u) & 4095;
+    for (unsigned k = 0; k < 4096; k++, h = (h + 1) & 4095) { if (seen[h] == fs) return res[h]; if (!seen[h]) break; }
+    int r = 0; for (size_t i = 5; i < fs->nw; ) { uint32_t wc = fs->code[i] >> 16, op = fs->code[i] & 0xffff; if (!wc) { r = 1; break; } if (op == 252 || op == 4416 || op == 5380) { r = 1; break; } i += wc; }
+    if (!seen[h]) { seen[h] = fs; res[h] = (uint8_t)r; } return r;
+}
+static uint32_t fmt_chans(uint32_t f) {   // (the channel-mask bits a format has)
+    switch (f) { case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: return 1;
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: return 3;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return 7;
+    default: return 15; }
+}
+static void ld_first_draw(const nr_pkey *k, nr_prog *pr, const VkViewport *v, const VkRect2D *sc, uint32_t count, uint32_t inst, int indirect) {
+    P.drawn = 1; P.cover = 0;
+    if (k->dt || k->st || k->a2c || k->logic_en || P.samples > 1 || indirect || count > 6 || inst != 1 || fs_kills(pr->sh[1])) return;
+    float x0 = v->x, x1 = v->x + v->width, y0 = v->height < 0 ? v->y + v->height : v->y, y1 = v->height < 0 ? v->y : v->y + v->height;
+    if (x0 > 0 || y0 > 0 || x1 < (float)P.w || y1 < (float)P.h) return;
+    if (sc->offset.x > 0 || sc->offset.y > 0 || sc->offset.x + (int64_t)sc->extent.width < (int64_t)P.w || sc->offset.y + (int64_t)sc->extent.height < (int64_t)P.h) return;
+    nr_shader *fs = pr->sh[1];
+    for (int i = 0; i < P.ncolor && i < 8; i++) { if (!P.ax[i] || (k->blend_en >> i & 1)) continue;
+        uint32_t m = k->chmask >> (4 * i) & 0xf, need = fmt_chans(P.cfmt[i]); if (fs && fs->color_known && !(fs->color_mask >> i & 1)) m = 0;
+        if ((m & need) == need) P.cover |= (uint8_t)(1u << i); }
+}
+static void ld_pass_end(void) {
+    if (P.pidx < 0 || P.pidx >= LD_P) return;
+    for (int i = 0; i < 8; i++) { nr_img *x = P.ax[i]; if (!x) continue; __typeof__(g_ld[0][0]) *t = &g_ld[P.pidx][i]; int cov = P.drawn && (P.cover >> i & 1);
+        if ((P.ldskip >> i & 1) && !cov) { g_ld_wrong++; NRED_ONCE(215, "[gr] a load left out was needed after all (pass %d slot %d): loaded from now on", P.pidx, i); }
+        if (t->mem != x->mem || t->fmt != P.cfmt[i]) { t->mem = x->mem; t->fmt = P.cfmt[i]; t->seen = 0; t->bad = 0; }
+        if (!cov) t->bad = 1; else if (t->seen < 60000) t->seen++; }
+    static uint64_t nl = 1; if (g_ld_skipped >= nl) { NLOG("[gr] loads left out: %llu, needed after all: %llu", (unsigned long long)g_ld_skipped, (unsigned long long)g_ld_wrong); nl *= 8; }
+}
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, t); nr_img_gpu_write(x);
@@ -243,7 +285,7 @@ static void dc_forget(void);   // (the draw state cache, below gr_vk_draw)
 static uint64_t g_gr_draws, g_pass_draws0;   // (draws recorded, for the pass timings' counts)
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
-    P.stw = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
+    P.stw = 0; P.ldskip = P.cover = P.drawn = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
     memset(P.cfmt, 0, sizeof P.cfmt); P.dfmt = 0; P.ncolor = 0; P.hd = P.hs = 0; P.w = P.h = 0xffffffffu; P.layers = 0xffffffffu; P.samples = 1; memset(P.ax, 0, sizeof P.ax);
     { extern int gr_rt_is_shadow(const p_set_rt *rt) __attribute__((weak));   // (a shadow map: no place in the table; drawn every other frame (gr_exec.c shadow_skip), it would shift every later pass's place)
       P.pidx = gr_rt_is_shadow && gr_rt_is_shadow(rt) ? -1 : nr_st_pass_next(); } memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
@@ -255,6 +297,10 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples; P.ax[i] = x; P.aw[i] = w; P.ah[i] = h; P.al[i] = l;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
         for (int k = 0; k < nclear; k++) if (clears[k].index == i) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, clears[k].rgba); }
+        if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && ldskip_mode() && P.pidx >= 0 && P.pidx < LD_P) { const __typeof__(g_ld[0][0]) *t = &g_ld[P.pidx][i];
+            if (t->mem == x->mem && t->fmt == f && t->seen >= 3 && !t->bad) { P.ldskip |= (uint8_t)(1u << i); g_ld_skipped++;
+                { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOADSKIP_LOG") != NULL; if (lg) NLOG("[gr] load left out: pass %d slot %d %ux%u fmt %u", P.pidx, i, w, h, f); }
+                if (ldskip_mode() == 2) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, (const float[4]){ 1, 0, 1, 1 }); } else ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; } }
         if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) nr_img_read(x);   // (loaded: what drew it before is needed)
         if (nr_st_skip_at(P.pidx, i, x, f)) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[i] = 1; }   // (nothing reads what this pass leaves in it: on a tiler, not written back)
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
@@ -291,7 +337,7 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
 }
 void gr_vk_pass_end(void) { if (!P.open) return; dc_forget(); if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_pass_ts_end(PRI(), (uint32_t)(g_gr_draws - g_pass_draws0)); nr_report_flush(PRI());
     if (gnarrow_on() && !P.stw) { g_gbar = 2; for (int k = 0; k < 9; k++) if (P.ax[k]) P.ax[k]->att_gen = g_gfull; } else gbar_full(PRI());
-    P.open = 0;
+    P.open = 0; if (ldskip_mode()) ld_pass_end();
     for (int k = 0; k < 9; k++) if (P.ax[k]) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out)   // (nr_report_flush: the timestamps of the counter reports recorded in it)
 void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
 // ---------- Inline mode (the default without kept secondaries, DM_GR_CACHE / DM_GR_NVN_CACHE): passes take their draws inline, recorded straight into the
@@ -766,6 +812,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
                if (chg) { run0 = b; vbs[0] = vb; vos[0] = vo; nrun = 1; } }
         if (chg) { DC.vb[b] = vb; DC.vo[b] = vo; DC.vb_ok |= 1u << b; } } }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
+    if (!P.drawn && ldskip_mode()) ld_first_draw(&k, pr, &v, &sc, (uint32_t)(dw ? dw->count : di->count), inst, mgroup || (dw ? dw->ind != 0 : di->ind != 0) || mdi);   // (loads left out: what the pass's first draw covers)
     if (dw) {
         if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
         else if (quads) {
