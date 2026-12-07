@@ -10,6 +10,7 @@
 #include "hle.h"
 #include <errno.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 // OodleLZ_Decompress is found in main by the name its profiler scope passes: the one function whose code takes the address of the NUL-terminated string "OodleLZ_Decompress" (adrp + add),
 // with its start from the module's .eh_frame_hdr. The string belongs to the Oodle library itself, so the rule holds whatever the engine: Octopath Traveler 0 1.0.5 (Unreal) main+0x4f77e10,
@@ -30,12 +31,14 @@ static uint64_t func_start(const module_t *m, uint64_t off) {   // start of the 
     for (uint64_t i = 0; i < n; i++) { uint64_t s = eh_read(b, &o, tenc, ehs); eh_read(b, &o, tenc, ehs); if (s <= off && s > best) best = s; }
     return best;
 }
-static uint64_t oodle_find(const module_t *m) {
+static uint64_t oodle_find_(const module_t *m, int soft);
+static uint64_t oodle_find(const module_t *m) { return oodle_find_(m, 0); }
+static uint64_t oodle_find_(const module_t *m, int soft) {
     static const char nm[] = "OodleLZ_Decompress";   // sizeof includes the terminating NUL
     const uint8_t *b = m->base, *ro = b + m->ro_off, *re = b + m->data_off;
     uint64_t strs[8]; int ns = 0;
     for (const uint8_t *p = ro; ns < 8 && (p = memmem(p, (size_t)(re - p), nm, sizeof nm)); p += sizeof nm) if (p[-1] == 0) strs[ns++] = (uint64_t)(p - b);
-    if (!ns) die("DM_OODLE_JOB: main has no \"OodleLZ_Decompress\" string: no Oodle decoder to find");
+    if (!ns) { if (soft) return 0; die("DM_OODLE_JOB: main has no \"OodleLZ_Decompress\" string: no Oodle decoder to find"); }
     uint64_t fn = 0; int nfn = 0;
     for (uint64_t pc = 0; pc + 4 <= m->text_end; pc += 4) {
         uint32_t w; memcpy(&w, b + pc, 4);
@@ -50,13 +53,53 @@ static uint64_t oodle_find(const module_t *m) {
             break;
         }
     }
-    if (nfn != 1) die("DM_OODLE_JOB: %d functions reference \"OodleLZ_Decompress\" in main (expected exactly 1)", nfn);
+    if (nfn != 1) { if (soft) return 0; die("DM_OODLE_JOB: %d functions reference \"OodleLZ_Decompress\" in main (expected exactly 1)", nfn); }
     return fn;
 }
 
 // OodleLZ_Decompress(compBuf, compBufSize, rawBuf, rawLen, fuzzSafe, checkCRC, verbosity, decBufBase, decBufSize, fpCallback, callbackUserData, decoderMemory, decoderMemorySize, threadPhase).
 // Arguments 9-14 go on the stack; all are 64-bit here so the Apple and AAPCS64 stack layouts agree (Apple packs smaller stack arguments)
 typedef int64_t (*oodle_fn)(const void *, int64_t, void *, int64_t, int64_t, int64_t, int64_t, void *, int64_t, void *, void *, void *, int64_t, int64_t);
+
+// Scarlet / Violet at 60 (loader.c pal_lua60): every file the game decodes passes dm_oodle_wrap, and in the main Lua script (a Lua 5.4 chunk) the two indoor movement
+//   accumulators' fixed steps, 1/30 s, become 1/60 s, else at 60 the room and the player step every other frame while the camera moves every frame. After
+//   seedds/nxnative (MIT, 2d953578, trinity_steps.py): each constant found by the typed constants beside it, exactly once each, or the script is left alone
+uint64_t dm_oodle_find_soft(const module_t *m) { return oodle_find_(m, 1); }
+static oodle_fn g_oodle_orig;
+static const uint8_t LUA_N0[] = { 0x04, 0x8a, 0x66, 0x43, 0x30, 0x45, 0x32, 0x43, 0x41, 0x44, 0x30, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0xa1, 0x3f, 0x04, 0x92, 0x46, 0x43, 0x30, 0x31, 0x35, 0x30, 0x46, 0x43, 0x32, 0x39, 0x35, 0x39, 0x46, 0x46, 0x41, 0x37, 0x31 };   // (the 1/30 at +21)
+static const uint8_t LUA_N1[] = { 0x13, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0xa1, 0x3f, 0x04, 0x92, 0x46, 0x31, 0x39, 0x46, 0x36, 0x43, 0x41, 0x38, 0x44, 0x37, 0x43, 0x41, 0x43,
+    0x37, 0x38, 0x38, 0x41, 0x04, 0x92, 0x46, 0x46, 0x46, 0x36, 0x36, 0x34, 0x42, 0x41, 0x38, 0x44, 0x37, 0x39, 0x33, 0x30, 0x31, 0x38, 0x44 };   // (the 1/30 at +1)
+static uint8_t *find_once(uint8_t *b, size_t n, const uint8_t *nd, size_t nn) {
+    uint8_t *a = memmem(b, n, nd, nn); if (!a) return NULL;
+    return memmem(a + 1, n - (size_t)(a + 1 - b), nd, nn) ? NULL : a;
+}
+static int64_t dm_oodle_wrap(const void *c, int64_t cn, void *r, int64_t rn, int64_t a4, int64_t a5, int64_t a6, void *a7, int64_t a8, void *a9, void *a10, void *a11, int64_t a12, int64_t a13) {
+    int64_t got = g_oodle_orig(c, cn, r, rn, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
+    if (got > 64 && got <= rn && r && !memcmp(r, "\x1bLuaT\0", 6)) {
+        uint8_t *p0 = find_once(r, (size_t)got, LUA_N0, sizeof LUA_N0), *p1 = find_once(r, (size_t)got, LUA_N1, sizeof LUA_N1);
+        if (p0 && p1) { const double st = 1.0 / 60; memcpy(p0 + 21, &st, 8); memcpy(p1 + 1, &st, 8);
+            LOG("60 fps: the main Lua script's two movement steps 1/30 → 1/60 s (%lld bytes)", (long long)got); }
+    }
+    return got;
+}
+// the game's OodleLZ_Decompress made to enter dm_oodle_wrap: its first 4 instructions (none PC-relative) move to a trampoline that goes on at +16. 1 = done
+int dm_oodle_wrap_install(module_t *m, uint64_t off) {
+    uint32_t w[4]; memcpy(w, m->base + off, 16);
+    for (int i = 0; i < 4; i++) { uint32_t x = w[i];
+        if ((x & 0x7c000000u) == 0x14000000u || (x & 0x1f000000u) == 0x10000000u || (x & 0xff000010u) == 0x54000000u || (x & 0x7e000000u) == 0x34000000u ||
+            (x & 0x7e000000u) == 0x36000000u || (x & 0x3b000000u) == 0x18000000u) return 0; }   // (B / BL, ADR / ADRP, B.cond, CBZ / CBNZ, TBZ / TBNZ, LDR literal)
+    long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 4096;
+    uint32_t *t = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (t == MAP_FAILED) return 0;
+    uint64_t back = (uint64_t)(uintptr_t)(m->base + off + 16), to = (uint64_t)(uintptr_t)dm_oodle_wrap;
+    memcpy(t, w, 16); t[4] = 0x58000050u; t[5] = 0xd61f0200u; memcpy(&t[6], &back, 8);   // LDR X16, #8 / BR X16 / .quad back
+    if (mprotect(t, (size_t)pg, PROT_READ | PROT_EXEC)) { munmap(t, (size_t)pg); return 0; }
+    __builtin___clear_cache((char *)t, (char *)t + 32);
+    g_oodle_orig = (oodle_fn)(void *)t;
+    uint32_t h[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)to, (uint32_t)(to >> 32) };
+    memcpy(m->base + off, h, 16); __builtin___clear_cache((char *)(m->base + off), (char *)(m->base + off + 16));
+    return 1;
+}
 
 static uint32_t rd32(FILE *f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) die("DM_OODLE_JOB: the job file ends early"); return v; }
 
