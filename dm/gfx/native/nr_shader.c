@@ -77,7 +77,7 @@ static int spv_get_(const uint8_t key[8], const char *hex, uint32_t **spv, size_
     free(*spv); free(*vkr); return 0;
 }
 // Lighter versions of the heaviest shaders, DM_NR_LIGHT_SHADERS=1 (quality_tier.h: mid and low tiers): patches to the game's own SPIR-V as it is loaded, nothing
-//   of the game's in the repo. nr_spv_pcf.h: any shadow filter of 8+ equal-weight compares, half its samples (found, no table); nr_spv_light.h: the filters
+//   of the game's in the repo. nr_spv_pcf.h: any filter summed as an Fma chain of 8+ equal-weight taps, half its taps (found, no table); nr_spv_light.h: the filters
 //   written as separate compares, by shader (Legends: Arceus). DM_SPV_MOBILE=<folder>: <folder>/<key>.spv in place of the translated SPIR-V, for trying one out
 #include "nr_spv_light.h"
 #include "nr_spv_pcf.h"
