@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <math.h>
 #include "../../host/dm.h"
 #pragma weak module_of
 #pragma weak dm_fault_hook_register
@@ -185,7 +186,8 @@ static void cpuw_flush(void) {
 }
 void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); cpuw_flush(); }
 static void gbar_due_out(void); static int gnarrow_on(void); static uint64_t g_gnarrow, g_gbreak;
-void gr_vk_frame_end(void) { if (g_nr_sub) { gbar_due_out(); nr_sub_commit(); }
+static void tb_log(void);
+void gr_vk_frame_end(void) { if (g_nr_sub) { gbar_due_out(); nr_sub_commit(); } { static int st = -1; if (st < 0) st = getenv("DM_GR_STATS") != NULL; if (st) tb_log(); }
     { static uint64_t f; if (gnarrow_on() && ++f % 1800 == 0) NLOG("[gr] barriers: %llu narrow, %llu passes ended for a vertex-side read", (unsigned long long)g_gnarrow, (unsigned long long)g_gbreak); } }
 void gr_vk_drain(void);
 void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with everything submitted: what waited for it goes now)
@@ -194,14 +196,9 @@ int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
 static struct { int open, rp, pidx, stw, narrow, dsw, dsr; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
-                float scx, scy; int scaled; uint8_t ldskip, cover, drawn; } P;   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
-// ---------- Loads left out (DM_GR_LOADSKIP=1, opt-in until measured on phones): a colour target whose old content the pass never shows is not read in from
-//   memory at its start (LOAD_OP_DONT_CARE: on a tiler, no read of the whole target). Learnt per place in the frame (as the stores left out): the pass's first
-//   draw covers the target (viewport and scissor whole, no blend, every channel written, no depth / stencil test, no discard, at most 6 vertices, one instance).
-//   3 frames so with the same image: left out; once not so: loaded for good (that one frame may show garbage). DM_GR_LOADSKIP=2: magenta instead (PC test)
-enum { LD_P = 1024 };
-static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t bad; } g_ld[LD_P][8];
-static uint64_t g_ld_skipped, g_ld_wrong;
+                float scx, scy; int scaled; int anystw, shrunk; uint16_t none_m, wr_m; int32_t ar[4], u[4]; const void *rtmem[9]; int again; int defer, dsplit, hbad; } P;   // (tile levers, below: slots begun with store NONE, slots written, the render area, the union drawn, a restart's second part)   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
+// ---------- Loads left out (DM_GR_LOADSKIP, ld_cover below; before 12-09 learnt over 3 frames per place, with a wrong frame when a place changed)
+static uint64_t g_ld_skipped;
 static int ldskip_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_LOADSKIP"); v = e ? atoi(e) : 0; if (v) NLOG("[gr] loads left out (DM_GR_LOADSKIP=%d)%s", v, v == 2 ? ": as magenta, a test" : ""); } return v; }
 static int fs_kills(nr_shader *fs) {   // (OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation: some pixels may go unwritten)
     if (!fs || !fs->code) return 1;
@@ -259,24 +256,162 @@ static void cw_draw(nr_prog *pr, const gr_bindings *B) {
             (unsigned long long)(atomic_load(&cw_ring[done].at) & ((uintptr_t)getpagesize() - 1))); }
     if (n < 64 && !atomic_load(&cw_pg)) { uintptr_t ps = (uintptr_t)getpagesize(), pg = w & ~(ps - 1); atomic_store(&cw_lo, w); atomic_store(&cw_pg, pg); mprotect((void *)pg, ps, PROT_READ); }
 }
-static void ld_first_draw(const nr_pkey *k, nr_prog *pr, const VkViewport *v, const VkRect2D *sc, uint32_t count, uint32_t inst, int indirect) {
-    P.drawn = 1; P.cover = 0;
-    if (k->dt || k->st || k->a2c || k->logic_en || P.samples > 1 || indirect || count > 6 || inst != 1 || fs_kills(pr->sh[1])) return;
-    float x0 = v->x, x1 = v->x + v->width, y0 = v->height < 0 ? v->y + v->height : v->y, y1 = v->height < 0 ? v->y : v->y + v->height;
-    if (x0 > 0 || y0 > 0 || x1 < (float)P.w || y1 < (float)P.h) return;
-    if (sc->offset.x > 0 || sc->offset.y > 0 || sc->offset.x + (int64_t)sc->extent.width < (int64_t)P.w || sc->offset.y + (int64_t)sc->extent.height < (int64_t)P.h) return;
-    nr_shader *fs = pr->sh[1];
-    for (int i = 0; i < P.ncolor && i < 8; i++) { if (!P.ax[i] || (k->blend_en >> i & 1)) continue;
-        uint32_t m = k->chmask >> (4 * i) & 0xf, need = fmt_chans(P.cfmt[i]); if (fs && fs->color_known && !(fs->color_mask >> i & 1)) m = 0;
-        if ((m & need) == need) P.cover |= (uint8_t)(1u << i); }
+// ---------- Tile levers (12-09). On a tiler (Mali, PowerVR, mid-range Adreno) every pass loads its targets into tile memory and stores them back; the game was made
+//   for the Switch's immediate GPU, where that costs nothing. Each lever is its own switch, A/B'd on the PC goldens of all three games (the pictures with it on and
+//   off compared byte for byte). The learnt ones are learnt per place in the frame (nr_st_pass_next, as the stores left out) and GUARDED: a draw or clear that
+//   breaks what was learnt ends the pass before it is recorded, and the pass begins again at the same place with what it needs (the restart: what was drawn so
+//   far was stored or left as it was, so nothing is lost and no frame is wrong while the table learns again).
+//   - DM_GR_STORE_NONE (on where the device has store op NONE: Vulkan 1.3, VK_KHR / VK_EXT_load_store_op_none; VK_QCOM_render_pass_store_ops with render passes;
+//     =0 off): an attachment the pass loads and writes nothing into is not written back (STORE_OP_NONE: memory keeps what it held). Read-only depth under sky,
+//     fog, water, particles and transparents over a prepass (Scarlet ~35 passes a frame), the targets of an MRT set a pass leaves alone. Exact by the restart.
+//   - DM_GR_AREA (render area; on, =0 off): the pass begins over the union of what its draws and clears touched at that place before (scissor, and for filled triangles
+//     the viewport, a pixel wider), not the whole target, where smaller; its loads and stores then cover that rectangle only. Not for a pass that clears as it
+//     begins (a clear's load op covers the render area only; the game cleared the whole target).
+//   - Either is left out of a pass whose depth / stencil store is left out (DONT_CARE, the stores-left-out table): a restart there would lose depth written before it.
+//   - With kept secondaries (DM_GR_CACHE) a pass's draws are not seen one by one here: both off.
+static int store_none_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_STORE_NONE"); int dev = N.store_none == 1 || (N.store_none == 2 && nr_rp_on());
+    v = !(e && !strcmp(e, "0")) && dev && gr_vk_inline(); NLOG("[gr] tile: store op NONE for attachments a pass writes nothing into: %s", v ? "on" : !dev ? "off (no store op NONE on this device)" : "off"); } return v; }
+// DM_GR_TILE_TEST=1 (PC test of the restart): every place taken as learnt, with nothing written and nothing drawn but the op beginning the pass, so nearly every
+//   later draw or clear restarts its pass; the pictures must come out the same as with the levers off
+//   =2: nor the op beginning the pass (its first draw or clear restarts it at once; the pass begun again is left to the real table, so it cannot loop)
+static int tile_test(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_TILE_TEST"); v = e ? atoi(e) : 0; if (v) NLOG("[gr] tile: restart test (DM_GR_TILE_TEST=%d)", v); } return v; }
+static int area_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_AREA"); v = !(e && !strcmp(e, "0")) && gr_vk_inline(); if (v) NLOG("[gr] tile: render area from what the passes draw (DM_GR_AREA; =0 off)"); } return v; }
+enum { TL_P = 1024 };
+static struct { const void *mem[9]; uint32_t w, h; uint16_t seen, wrote; uint8_t viol, full, disp, dbad; int32_t u[4]; } g_tl[TL_P];   // (disp: ended by a compute dispatch, dbad: dispatches there that could not go before it)   // (per place: its targets, frames seen, slots ever written, area restarts, the union drawn)
+static struct { int on, pidx; const void *mem[9]; } g_again;   // (a restart: the next pass begun on the same targets takes this place again)
+static struct { const gr_draw_state *S; const p_draw *dw; const p_draw_idx *di; const p_clear_color *cc; const p_clear_ds *cds; } NX;   // (the op that begins the pass: gr_vk_next_op)
+static uint64_t g_tl_none, g_tl_area, g_tl_rw, g_tl_ra, g_tl_unsafe;
+static struct { uint64_t passes, ld, st, ldn, stn, px, pxfull; } TB;   // (this submission's attachment traffic, DM_GR_STATS: bytes as a tiler moves them, over the render area)
+void gr_vk_next_op(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);
+void gr_vk_next_op(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds) { NX.S = S; NX.dw = dw; NX.di = di; NX.cc = cc; NX.cds = cds; }
+static VkRect2D scissor_rect(const gr_draw_state *S); static int draw_writes_ds(const gr_draw_state *S);
+static int rect_empty(const int32_t r[4]) { return r[2] <= r[0] || r[3] <= r[1]; }
+static void rect_join(int32_t u[4], const int32_t r[4]) { if (rect_empty(r)) return; if (rect_empty(u)) { memcpy(u, r, 16); return; }
+    if (r[0] < u[0]) u[0] = r[0]; if (r[1] < u[1]) u[1] = r[1]; if (r[2] > u[2]) u[2] = r[2]; if (r[3] > u[3]) u[3] = r[3]; }
+static int vertex_side_extra(nr_prog *pr) { return pr && (pr->sh[2] || pr->sh[3] || pr->sh[4]); }   // (tessellation / geometry: what is rasterised is not the draw's primitives)
+static int tri_prim(int prim) { return prim >= NVN_DRAW_PRIMITIVE_TRIANGLES && prim <= NVN_DRAW_PRIMITIVE_POLYGON; }
+// what an op of the open pass writes (slots 0-7 colour, 8 depth / stencil) and the pixels it may touch (x0 y0 x1 y1 in the attachments' pixels; empty: none)
+static void op_effect(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds, uint16_t *wm, int32_t r[4]) {
+    VkRect2D sc = scissor_rect(S); r[0] = sc.offset.x; r[1] = sc.offset.y; r[2] = sc.offset.x + (int32_t)sc.extent.width; r[3] = sc.offset.y + (int32_t)sc.extent.height; *wm = 0;
+    if (cc) { if (cc->index >= 0 && cc->index < 8 && P.ax[cc->index]) *wm = (uint16_t)(1u << cc->index); return; }
+    if (cds) { if (P.ax[8] && ((cds->depth_mask && P.hd) || (cds->stencil_mask && P.hs))) *wm = 1u << 8; return; }
+    if (!dw && !di) { *wm = 0x1ff; return; }
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); nr_shader *fs = pr ? pr->sh[1] : NULL;
+    for (int i = 0; i < P.ncolor && i < 8; i++) { if (!P.ax[i]) continue;
+        uint32_t m = S->chmask.mask >> (4 * i) & 0xf; if (fs && fs->color_known && !(fs->color_mask >> i & 1)) m = 0;
+        if (!pr || (m & fmt_chans(P.cfmt[i]))) *wm |= (uint16_t)(1u << i); }
+    if (P.ax[8] && (!pr || draw_writes_ds(S))) *wm |= 1u << 8;
+    if (pr && !vertex_side_extra(pr) && tri_prim(dw ? dw->prim : di->prim) && S->poly.mode == NVN_POLYGON_MODE_FILL && S->nvp > 0) {   // (filled triangles stay inside the viewport: one pixel more each side, for any rounding)
+        float vx = S->vp[0][0], vy = S->vp[0][1], vw = S->vp[0][2], vh = S->vp[0][3]; if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; }
+        float x0 = vw < 0 ? vx + vw : vx, x1 = vw < 0 ? vx : vx + vw, y0 = vh < 0 ? vy + vh : vy, y1 = vh < 0 ? vy : vy + vh;
+        int32_t v[4] = { (int32_t)floorf(x0) - 1, (int32_t)floorf(y0) - 1, (int32_t)ceilf(x1) + 1, (int32_t)ceilf(y1) + 1 };
+        if (v[0] > r[0]) r[0] = v[0]; if (v[1] > r[1]) r[1] = v[1]; if (v[2] < r[2]) r[2] = v[2]; if (v[3] < r[3]) r[3] = v[3]; }
 }
-static void ld_pass_end(void) {
-    if (P.pidx < 0 || P.pidx >= LD_P) return;
-    for (int i = 0; i < 8; i++) { nr_img *x = P.ax[i]; if (!x) continue; __typeof__(g_ld[0][0]) *t = &g_ld[P.pidx][i]; int cov = P.drawn && (P.cover >> i & 1);
-        if ((P.ldskip >> i & 1) && !cov) { g_ld_wrong++; NRED_ONCE(215, "[gr] a load left out was needed after all (pass %d slot %d): loaded from now on", P.pidx, i); }
-        if (t->mem != x->mem || t->fmt != P.cfmt[i]) { t->mem = x->mem; t->fmt = P.cfmt[i]; t->seen = 0; t->bad = 0; }
-        if (!cov) t->bad = 1; else if (t->seen < 60000) t->seen++; }
-    static uint64_t nl = 1; if (g_ld_skipped >= nl) { NLOG("[gr] loads left out: %llu, needed after all: %llu", (unsigned long long)g_ld_skipped, (unsigned long long)g_ld_wrong); nl *= 8; }
+// before a draw or clear in the open pass (gr_exec.c): 1 when it breaks what the pass began with (writes an attachment begun with store NONE, or touches pixels
+//   outside the render area): the caller ends the pass first, and the next begin on these targets takes this place again with the table corrected
+int gr_vk_guard(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);
+int gr_vk_guard(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds) {
+    if (!P.open || P.pidx < 0 || P.pidx >= TL_P || !(store_none_on() || area_on())) return 0;
+    uint16_t wm; int32_t r[4]; op_effect(S, dw, di, cc, cds, &wm, r);
+    int bad = 0; __typeof__(g_tl[0]) *t = &g_tl[P.pidx];
+    if (wm & P.none_m) { t->wrote |= wm; g_tl_rw++; bad = 1; }
+    if (P.shrunk && !rect_empty(r) && (r[0] < P.ar[0] || r[1] < P.ar[1] || r[2] > P.ar[2] || r[3] > P.ar[3])) { rect_join(t->u, r); if (++t->viol >= 4) t->full = 1; g_tl_ra++; bad = 1; }
+    if (bad) { g_again.on = 1; g_again.pidx = P.pidx; memcpy(g_again.mem, P.rtmem, sizeof g_again.mem);
+        static uint64_t nl = 1; if (g_tl_rw + g_tl_ra >= nl) { NLOG("[gr] tile: passes begun again at their place: %llu for a write into a store NONE target, %llu for a draw outside the render area", (unsigned long long)g_tl_rw, (unsigned long long)g_tl_ra); nl *= 4; }
+        return 1; }
+    P.wr_m |= wm; rect_join(P.u, r);
+    return 0;
+}
+// ---------- Dispatches before the pass (DM_GR_HOIST=1; 12-09): a compute dispatch ends the open pass (Vulkan has none inside a pass), and the game draws on into the
+//   same targets after it: Scarlet's 960x540 particles (14 passes of one draw each, a dispatch between: an emitter's simulation), Legends: Arceus's 2560x1440
+//   HDR + mask + depth (12 passes of 2-6 draws). On a tiler each split is a store and a load of the whole target set. Where a place was split so the frame before
+//   (table: disp), its pass is recorded into a secondary and begun on the primary only when it ends; a dispatch while it is open is recorded on the primary at once,
+//   before the pass's begin, when that changes nothing the draws see: the dispatch writes no image and no storage the pass's draws so far read (buffer ranges of
+//   their uniform, storage, vertex, index and indirect buffers and the memory of their textures, generously sized), samples none of the pass's targets, and the
+//   draws wrote no storage (a draw after the dispatch saw its writes before and still does; the draws before it ran before it, and read nothing it writes). Else
+//   the pass ends there as before (dbad; four such and the place is no longer deferred). Not with carried clears waiting (they would move after the dispatch)
+static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *r, const nr_how *h);
+//   Opt-in though identical on every golden: each deferred place costs a real secondary command buffer a frame, which on Adreno has been measured dear (CPU);
+//   whether the store + load a merged split saves is worth more than that has to be measured on the phones (Mali, Adreno), not assumed
+static int hoist_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_HOIST"); v = e && atoi(e) > 0 && gr_vk_inline(); if (v) NLOG("[gr] tile: dispatches recorded before the pass they split (DM_GR_HOIST)"); } return v; }
+enum { HR_N = 1024 };
+static struct { uint64_t a, b; } HR[HR_N]; static int g_nhr;
+static struct { VkRenderingAttachmentInfo ca[8], da, sa; VkRenderingInfo ri; gr_vk_cb *sec[256]; int nsec; } DP;   // (the deferred pass's begin, its secondaries)
+static uint64_t g_hoisted, g_hoist_no, g_deferred;
+static void hr_add(uint64_t a, uint64_t n) { if (!a) return; if (!n) n = 1;   // (a range already held, or inside one, is not added again: the draws of a pass bind mostly the same)
+    for (int k = g_nhr - 1; k >= 0; k--) if (HR[k].a <= a && a + n <= HR[k].b) return;
+    if (g_nhr >= HR_N) { P.hbad = 1; return; } HR[g_nhr].a = a; HR[g_nhr].b = a + n; g_nhr++; }
+static uint64_t img_span(const nr_img *x) { uint64_t n = (uint64_t)(x->w ? x->w : 1) * (x->h ? x->h : 1) * (x->depth ? x->depth : 1) * (x->layers ? x->layers : 1) * 16;   // (16 bytes a texel, mips and samples doubled: more than any layout)
+    return n * 2 * (x->samples > 1 ? x->samples : 1) + 65536; }
+static void hoist_note_draw(nr_prog *pr, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {   // (gr_vk_draw, a deferred pass: what the draw reads)
+    if (P.hbad) return;
+    for (int st = 0; st < 5; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue;
+        for (int q = 0; q < 16; q++) { hr_add(B->ubo[st][q].addr, B->ubo[st][q].size); hr_add(B->ssbo[st][q].addr, B->ssbo[st][q].size); }
+        static gr_vk_cb scratch;
+        for (int i = 0; i < sh->nres; i++) { const spv_res *r = &sh->res[i]; const nr_how *h = &sh->how[i];
+            if ((r->kind == SPV_RES_UBO || r->kind == SPV_RES_SSBO) && h->what == NW_SBUFU) { P.hbad = 1; return; }   // (an address read from a uniform: anywhere)
+            int tid = r->kind == SPV_RES_TBUF ? (h->reg < GR_NTEX ? (int)(B->tex[st][h->reg] & 0xfffff) : 0) : r->kind == SPV_RES_IBUF ? (h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0) : res_tid_gr(&scratch, B, st, r, h);
+            if (!tid) continue; nr_img *x = nr_tex_img(tid); if (!x || !x->mem) { P.hbad = 1; return; }
+            hr_add((uint64_t)(uintptr_t)x->mem, img_span(x)); } }
+    for (int q = 0; q < 16; q++) hr_add(B->vbuf[q], B->vbuf_size[q] ? B->vbuf_size[q] : (1u << 20));
+    if (di) { hr_add(di->ibuf, (uint64_t)(di->count > 0 ? di->count : 1) * 4 + 64); hr_add(di->ind, 20 * 64); }
+    if (dw) hr_add(dw->ind, 16 * 64);
+    uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; if (mdi) { hr_add(mdi, 8); uint32_t pd = dw ? (uint32_t)dw->pad : (uint32_t)di->pad; hr_add(dw ? dw->ind : di->ind, (uint64_t)(pd & 0xffffu) * (pd >> 16) + 64); }
+}
+// gr_exec.c, a dispatch while a pass is open: 1 = recorded before the pass (the caller then runs gr_vk_dispatch with the pass left open), 0 = the pass ends as before
+int gr_vk_hoist_ok(const gr_draw_state *S, const gr_bindings *B, int carried);
+int gr_vk_hoist_ok(const gr_draw_state *S, const gr_bindings *B, int carried) {
+    if (!P.open) return 0;
+    if (!P.defer) { P.dsplit = 1; return 0; }   // (noted for the place: deferred from the next frame)
+    int ok = !P.hbad && !P.anystw && !carried;
+    const prog_t *cp = S->bst[5]; const prog_t *only[6] = { NULL, NULL, NULL, NULL, NULL, cp }; nr_prog *pr = cp ? nr_prog_get(only) : NULL; nr_shader *sh = pr ? pr->sh[5] : NULL;
+    if (!sh) ok = 0;
+    static gr_vk_cb scratch;
+    for (int i = 0; ok && i < sh->nres; i++) { const spv_res *r = &sh->res[i]; const nr_how *h = &sh->how[i];
+        if (r->kind == SPV_RES_IMG || r->kind == SPV_RES_IBUF || ((r->kind == SPV_RES_UBO || r->kind == SPV_RES_SSBO) && h->what == NW_SBUFU)) ok = 0;   // (writes an image, or storage at an address from a uniform)
+        else if (r->kind == SPV_RES_TEX || r->kind == SPV_RES_SIMG || r->kind == SPV_RES_TBUF) {   // (samples a target of the pass)
+            int tid = r->kind == SPV_RES_TBUF ? (h->reg < GR_NTEX ? (int)(B->tex[5][h->reg] & 0xfffff) : 0) : res_tid_gr(&scratch, B, 5, r, h); nr_img *x = tid ? nr_tex_img(tid) : NULL;
+            if (tid && !x) ok = 0;
+            for (int k = 0; x && k < 9; k++) if (P.ax[k] && (P.ax[k] == x || P.ax[k]->mem == x->mem)) ok = 0; } }
+    for (int i = 0; ok && i < sh->nres; i++) { const spv_res *r = &sh->res[i]; const nr_how *h = &sh->how[i];   // (the storage it writes: its storage bindings the shader writes, by reflection)
+        if (r->kind != SPV_RES_SSBO || !h->rw) continue;
+        if (h->what != NW_SSBO || h->reg >= 16) { ok = 0; break; }
+        int q = h->reg; uint64_t a = B->ssbo[5][q].addr, b = a + (B->ssbo[5][q].size ? B->ssbo[5][q].size : 1);
+        if (!a) continue; for (int k = 0; k < g_nhr; k++) if (a < HR[k].b && HR[k].a < b) { ok = 0;
+            { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_HOIST_LOG") != NULL; if (lg) NLOG("[gr] hoist: compute storage %d %#llx+%llu overlaps a draw's read %#llx+%llu", q, (unsigned long long)a, (unsigned long long)(b - a), (unsigned long long)HR[k].a, (unsigned long long)(HR[k].b - HR[k].a)); }
+            break; } }
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_HOIST_LOG") != NULL; if (lg) NLOG("[gr] hoist: place %d: %s (hbad %d anystw %d carried %d, %d reads)", P.pidx, ok ? "before the pass" : "the pass ends", P.hbad, P.anystw, carried, g_nhr); }
+    if (!ok) { g_hoist_no++; P.dsplit = 1; if (P.pidx >= 0 && P.pidx < TL_P && g_tl[P.pidx].dbad < 255) g_tl[P.pidx].dbad++; return 0; }
+    g_hoisted++; return 1;
+}
+// A colour target the pass's first draw covers whole is not loaded (DM_GR_LOADSKIP=1, opt-in; 2: cleared to magenta instead, a PC test of the rule on the goldens).
+//   Decided at the begin from that draw itself (passes begin at their first draw): filled triangles, 3 to 6 vertices, one instance, not indirect, no tessellation
+//   or geometry, no culling, viewport and scissor over the whole target, no depth / stencil test, no blend, logic op or alpha to coverage, every channel written,
+//   no discard in the fragment shader, one sample. Not proven: a vertex shader can still place those vertices inside the target (hence opt-in), and a draw the
+//   renderer then leaves out (a pipeline not ready) leaves the target undefined
+static uint8_t ld_cover(void) {
+    const gr_draw_state *S = NX.S; const p_draw *dw = NX.dw; const p_draw_idx *di = NX.di; if (!S || (!dw && !di)) return 0;
+    int prim = dw ? dw->prim : di->prim, cnt = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances; if (!inst) inst = 1;
+    if ((dw ? dw->ind || dw->mdi_cnt : di->ind || di->mdi_cnt) || cnt < 3 || cnt > 6 || inst != 1 || P.samples > 1 || !tri_prim(prim)) return 0;
+    if (S->poly.mode != NVN_POLYGON_MODE_FILL || S->poly.cull != NVN_FACE_NONE || S->rast_discard || S->ms.a2c || S->color.logic_op != NVN_LOGIC_OP_COPY) return 0;
+    if ((P.hd && S->ds.dt) || (P.hs && S->ds.st)) return 0;
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); if (!pr || vertex_side_extra(pr) || fs_kills(pr->sh[1])) return 0;
+    if (S->nvp < 1) return 0;
+    float vx = S->vp[0][0], vy = S->vp[0][1], vw = S->vp[0][2], vh = S->vp[0][3]; if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; }
+    float x0 = vw < 0 ? vx + vw : vx, x1 = vw < 0 ? vx : vx + vw, y0 = vh < 0 ? vy + vh : vy, y1 = vh < 0 ? vy : vy + vh;
+    if (x0 > 0 || y0 > 0 || x1 < (float)P.w || y1 < (float)P.h) return 0;
+    VkRect2D sc = scissor_rect(S); if (sc.offset.x > 0 || sc.offset.y > 0 || sc.offset.x + (int64_t)sc.extent.width < (int64_t)P.w || sc.offset.y + (int64_t)sc.extent.height < (int64_t)P.h) return 0;
+    nr_shader *fs = pr->sh[1]; uint8_t cov = 0;
+    for (int i = 0; i < P.ncolor && i < 8; i++) { if (!P.ax[i] || (S->color.blend_en >> i & 1)) continue;
+        uint32_t m = S->chmask.mask >> (4 * i) & 0xf, need = fmt_chans(P.cfmt[i]); if (fs && fs->color_known && !(fs->color_mask >> i & 1)) m = 0;
+        if ((m & need) == need) cov |= (uint8_t)(1u << i); }
+    return cov;
+}
+static uint32_t fmt_bytes(uint32_t f) {   // (bytes per pixel of an attachment format, for the traffic count; depth + stencil as stored together)
+    if (f >= 9 && f <= 15) return 1; if (f >= 16 && f <= 22) return 2; if (f >= 37 && f <= 69) return 4; if (f >= 70 && f <= 76) return 2; if (f >= 77 && f <= 83) return 4;
+    if (f >= 91 && f <= 97) return 8; if (f >= 98 && f <= 100) return 4; if (f >= 101 && f <= 103) return 8; if (f >= 107 && f <= 109) return 16;
+    switch (f) { case 2: case 3: case 4: case 5: case 6: case 7: case 8: return 2; case 122: case 123: return 4; case 124: return 2; case 125: case 126: return 4; case 127: return 1;
+        case 128: return 3; case 129: return 4; case 130: return 5; default: return 4; }
 }
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
@@ -333,12 +468,16 @@ static void gbar_due_out(void) { if (g_gbar && PRI()) gbar_full(PRI()); }   // (
 void gr_vk_want_full(void) { if (gnarrow_on()) g_gbar = 1; }   // (after gr_vk_narrow_check said so and the pass ended)
 static void dc_forget(void);   // (the draw state cache, below gr_vk_draw)
 static uint64_t g_gr_draws, g_pass_draws0;   // (draws recorded, for the pass timings' counts)
-int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
+static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds);
+int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) { int r = pass_begin_(rt, clears, nclear, cds); memset(&NX, 0, sizeof NX); return r; }   // (the op hint is for this begin only)
+static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
-    P.stw = 0; P.ldskip = P.cover = P.drawn = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
+    P.stw = 0; P.anystw = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
     memset(P.cfmt, 0, sizeof P.cfmt); P.dfmt = 0; P.ncolor = 0; P.hd = P.hs = 0; P.w = P.h = 0xffffffffu; P.layers = 0xffffffffu; P.samples = 1; memset(P.ax, 0, sizeof P.ax);
+    memset(P.rtmem, 0, sizeof P.rtmem); for (int i = 0; rt && i < rt->n && i < 8; i++) P.rtmem[i] = rt->color[i] ? rt->color[i]->mem : NULL; P.rtmem[8] = rt && rt->depth ? rt->depth->mem : NULL;
+    P.again = g_again.on && !memcmp(g_again.mem, P.rtmem, sizeof P.rtmem); g_again.on = 0;   // (a restart: this place again, not a new one)
     { extern int gr_rt_is_shadow(const p_set_rt *rt) __attribute__((weak));   // (a shadow map: no place in the table; drawn every other frame (gr_exec.c shadow_skip), it would shift every later pass's place)
-      P.pidx = gr_rt_is_shadow && gr_rt_is_shadow(rt) ? -1 : nr_st_pass_next(); } memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
+      P.pidx = P.again ? g_again.pidx : gr_rt_is_shadow && gr_rt_is_shadow(rt) ? -1 : nr_st_pass_next(); } memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
     VkRenderingAttachmentInfo ca[8], da, sa; memset(ca, 0, sizeof ca);
     for (int i = 0; rt && i < rt->n && i < 8; i++) {
         ca[i] = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
@@ -347,11 +486,6 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples; P.ax[i] = x; P.aw[i] = w; P.ah[i] = h; P.al[i] = l;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
         for (int k = 0; k < nclear; k++) if (clears[k].index == i) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, clears[k].rgba); }
-        if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && ldskip_mode() && P.pidx >= 0 && P.pidx < LD_P) { const __typeof__(g_ld[0][0]) *t = &g_ld[P.pidx][i];
-            if (t->mem == x->mem && t->fmt == f && t->seen >= 3 && !t->bad) { P.ldskip |= (uint8_t)(1u << i); g_ld_skipped++;
-                { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOADSKIP_LOG") != NULL; if (lg) NLOG("[gr] load left out: pass %d slot %d %ux%u fmt %u", P.pidx, i, w, h, f); }
-                if (ldskip_mode() == 2) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, (const float[4]){ 1, 0, 1, 1 }); } else ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; } }
-        if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) nr_img_read(x);   // (loaded: what drew it before is needed)
         if (nr_st_skip_at(P.pidx, i, x, f)) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[i] = 1; }   // (nothing reads what this pass leaves in it: on a tiler, not written back)
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
@@ -374,21 +508,85 @@ int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear
     if (P.ax[8] && ((P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))) nr_img_read(P.ax[8]);
     P.dsw = (P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR); P.dsr = 0;   // (gr_vk_hazard: depth / stencil written in this pass, sampled in it)
     if (P.ax[8] && nr_st_skip_at(P.pidx, 8, P.ax[8], P.dfmt)) { da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[8] = 1; }
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = gr_vk_inline() ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, .renderArea = { { 0, 0 }, { P.w, P.h } },
+    // loads left out where the first draw covers the target (ld_cover; DM_GR_LOADSKIP)
+    if (ldskip_mode()) { uint8_t cov = ld_cover();
+        for (int i = 0; i < P.ncolor; i++) if ((cov >> i & 1) && ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { g_ld_skipped++;
+            { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOADSKIP_LOG") != NULL; if (lg) NLOG("[gr] load left out: pass %d slot %d %ux%u fmt %u", P.pidx, i, P.aw[i], P.ah[i], P.cfmt[i]); }
+            if (ldskip_mode() == 2) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(P.cfmt[i], (const float[4]){ 1, 0, 1, 1 }); } else ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; } }
+    for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) nr_img_read(P.ax[i]);   // (loaded: what drew it before is needed)
+    // tile levers (store NONE, render area): from this place's table and the op beginning the pass, unless a restart could lose depth
+    P.none_m = 0; P.wr_m = 0; P.shrunk = 0; memset(P.u, 0, sizeof P.u); P.ar[0] = P.ar[1] = 0; P.ar[2] = (int32_t)P.w; P.ar[3] = (int32_t)P.h;
+    { uint16_t lw = 0; int clr = 0;   // (what the begin itself writes: cleared or not-loaded targets)
+      for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) { lw |= (uint16_t)(1u << i); clr |= ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; }
+      if (P.ax[8] && ((P.hd && da.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD))) { lw |= 1u << 8; clr |= (P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR); }
+      P.wr_m = lw;
+      P.defer = 0; P.dsplit = 0; P.hbad = 0; g_nhr = 0;
+      if (P.pidx >= 0 && P.pidx < TL_P && hoist_on()) { __typeof__(g_tl[0]) *t = &g_tl[P.pidx];   // (dispatches before the pass: deferred where one split it the frame before)
+        if (t->w == P.w && t->h == P.h && !memcmp(t->mem, P.rtmem, sizeof t->mem) && t->disp && t->dbad < 4) { P.defer = 1; g_deferred++; } }
+      if (P.pidx >= 0 && P.pidx < TL_P && (store_none_on() || area_on())) { __typeof__(g_tl[0]) *t = &g_tl[P.pidx];
+        int same = t->w == P.w && t->h == P.h && !memcmp(t->mem, P.rtmem, sizeof t->mem);
+        uint16_t nw = 0; int32_t nr_[4] = { 0, 0, 0, 0 }; if (NX.S) op_effect(NX.S, NX.dw, NX.di, NX.cc, NX.cds, &nw, nr_);
+        __typeof__(g_tl[0]) tt; if (tile_test() && !P.again) { tt = *t; tt.wrote = 0; tt.full = 0; tt.seen = 2; memcpy(tt.u, nr_, 16); if (rect_empty(tt.u) || tile_test() == 2) { memset(tt.u, 0, 16); tt.u[2] = tt.u[3] = 1; } if (tile_test() == 2) { nw = 0; memset(nr_, 0, 16); } t = &tt; same = 1; }
+        if (same && t->seen >= 2 && P.ax[8] && P.skip[8]) g_tl_unsafe++;
+        else if (same && t->seen >= 2) {
+            if (store_none_on()) {
+                for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && !((t->wrote | lw | nw) >> i & 1) && ca[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_NONE; P.none_m |= (uint16_t)(1u << i); }
+                if (P.ax[8] && !((t->wrote | lw | nw) >> 8 & 1) && da.storeOp == VK_ATTACHMENT_STORE_OP_STORE) { da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_NONE; P.none_m |= 1u << 8; }
+                if (P.none_m) g_tl_none++; }
+            if (area_on() && !clr && !t->full && !rect_empty(t->u)) { int32_t u[4]; memcpy(u, t->u, 16); rect_join(u, nr_);
+                if (u[0] < 0) u[0] = 0; if (u[1] < 0) u[1] = 0; if (u[2] > (int32_t)P.w) u[2] = (int32_t)P.w; if (u[3] > (int32_t)P.h) u[3] = (int32_t)P.h;
+                if (!rect_empty(u) && (uint64_t)(u[2] - u[0]) * (uint64_t)(u[3] - u[1]) < (uint64_t)P.w * P.h) { memcpy(P.ar, u, 16); P.shrunk = 1; g_tl_area++; } } } } }
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = gr_vk_inline() && !P.defer ? 0 : VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+                           .renderArea = { { P.ar[0], P.ar[1] }, { (uint32_t)(P.ar[2] - P.ar[0]), (uint32_t)(P.ar[3] - P.ar[1]) } },
                            .layerCount = P.layers, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachments = ca, .pDepthAttachment = P.hd ? &da : NULL, .pStencilAttachment = P.hs ? &sa : NULL };
+    {   // (DM_GR_STATS: the attachment traffic a tiler has for this pass, over its render area)
+      uint64_t px = (uint64_t)ri.renderArea.extent.width * ri.renderArea.extent.height * P.layers * (P.samples ? P.samples : 1); TB.passes++; TB.px += px; TB.pxfull += (uint64_t)P.w * P.h * P.layers * (P.samples ? P.samples : 1);
+      for (int i = 0; i < P.ncolor; i++) if (P.ax[i]) { uint64_t b = px * fmt_bytes(P.cfmt[i]); if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { TB.ld += b; TB.ldn++; } if (ca[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE) { TB.st += b; TB.stn++; } }
+      if (P.ax[8]) { uint64_t b = px * fmt_bytes(P.dfmt); if ((P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)) { TB.ld += b; TB.ldn++; }
+                     if (da.storeOp == VK_ATTACHMENT_STORE_OP_STORE) { TB.st += b; TB.stn++; } } }
     P.rp = nr_rp_on();   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
     nr_pass_ts_begin(PRI(), P.w, P.h, P.cfmt[0], P.dfmt); g_pass_draws0 = g_gr_draws;   // (DM_NR_PASSGPU=1: each pass's GPU time, nr_core.c)
-    if (P.rp && !nr_rp_begin(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); nr_pass_ts_end(PRI(), 0); return 0; }
+    if (P.defer) {   // (DM_GR_HOIST: begun at its end, gr_vk_pass_end; its contents into secondaries meanwhile)
+        memcpy(DP.ca, ca, sizeof ca); DP.da = da; DP.sa = sa; DP.ri = ri; DP.ri.pColorAttachments = DP.ca; DP.ri.pDepthAttachment = P.hd ? &DP.da : NULL; DP.ri.pStencilAttachment = P.hs ? &DP.sa : NULL; DP.nsec = 0;
+        P.open = 1; dc_forget(); return 1; }
+    if (P.rp && !nr_rp_begin_fb(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS, P.w, P.h)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); nr_pass_ts_end(PRI(), 0); return 0; }
     if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
-    if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1);
+    if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d; place %d%s, store NONE %#x, area %d,%d-%d,%d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1,
+        P.pidx, P.again ? " (again)" : "", P.none_m, P.ar[0], P.ar[1], P.ar[2], P.ar[3]);
     P.open = 1; dc_forget();
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; dc_forget(); if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI()); nr_pass_ts_end(PRI(), (uint32_t)(g_gr_draws - g_pass_draws0)); nr_report_flush(PRI());
+void gr_vk_pass_end(void) { if (!P.open) return; dc_forget();
+    if (P.defer) {   // (the deferred pass: begun now, after the dispatches recorded while it was open, its secondaries run in it)
+        int ok = 1; if (P.rp) ok = nr_rp_begin_fb(PRI(), &DP.ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS, P.w, P.h); else nrv.vkCmdBeginRendering(PRI(), &DP.ri);
+        if (!ok) NRED_ONCE(217, "DM_GR=2: a deferred render pass could not begin: its draws left out");
+        else { for (int i = 0; i < DP.nsec; i++) p_vkCmdExecuteCommands(PRI(), 1, &DP.sec[i]->cb); }
+        DP.nsec = 0; if (!ok) goto ended; }
+    if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI());
+    ended: nr_pass_ts_end(PRI(), (uint32_t)(g_gr_draws - g_pass_draws0)); nr_report_flush(PRI());   // (nr_report_flush: the timestamps of the counter reports recorded in it)
     if (gnarrow_on() && !P.stw) { g_gbar = 2; for (int k = 0; k < 9; k++) if (P.ax[k]) P.ax[k]->att_gen = g_gfull; } else gbar_full(PRI());
-    P.open = 0; if (ldskip_mode()) ld_pass_end();
-    for (int k = 0; k < 9; k++) if (P.ax[k]) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out)   // (nr_report_flush: the timestamps of the counter reports recorded in it)
+    P.open = 0;
+    if (P.pidx >= 0 && P.pidx < TL_P && (store_none_on() || area_on() || hoist_on())) { __typeof__(g_tl[0]) *t = &g_tl[P.pidx];   // (the tile levers' table: what this place drew)
+        if (t->w != P.w || t->h != P.h || memcmp(t->mem, P.rtmem, sizeof t->mem)) { memset(t, 0, sizeof *t); memcpy(t->mem, P.rtmem, sizeof t->mem); t->w = P.w; t->h = P.h; }
+        else if (!P.again && t->seen < 60000) t->seen++;
+        t->wrote |= P.wr_m; rect_join(t->u, P.u); if (P.dsplit) t->disp = 1; }
+    P.defer = 0;
+    for (int k = 0; k < 9; k++) if (P.ax[k] && !(P.none_m >> k & 1)) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out; a target left as it was (store NONE) still holds what its last writer stored)
+// gr_exec.c: a barrier while the pass is open (DM_GR_BARKEEP): 1 when the pass may stay open over it, the barrier then due at its end. Inside a pass the GPU keeps
+//   draw order for attachment writes, depth / stencil tests and blending; what a barrier between draws is still for is a later draw reading what an earlier one
+//   wrote other than through the attachments: as a texture (gr_vk_hazard ends the pass for any read of the open pass's own targets) or as storage (a pass in
+//   which a draw writes storage is not kept open)
+int gr_vk_barrier_keeps(void);
+int gr_vk_barrier_keeps(void) { return P.open && !P.anystw && gr_vk_inline(); }
+// DM_GR_STATS: this submission's attachment traffic (gr_vk_frame_end)
+static void tb_log(void) {
+    if (!TB.passes) return;
+    NLOG("[gr] tile: %llu passes; attachment loads %llu (%.1f MB), stores %llu (%.1f MB), together %.1f MB; render area %.1f of %.1f Mpx; store NONE in %llu passes, area smaller in %llu, restarts %llu + %llu, left alone (depth not stored) %llu; loads left out %llu; deferred %llu, dispatches before the pass %llu, not %llu (totals)",
+         (unsigned long long)TB.passes, (unsigned long long)TB.ldn, TB.ld / 1e6, (unsigned long long)TB.stn, TB.st / 1e6, (TB.ld + TB.st) / 1e6, TB.px / 1e6, TB.pxfull / 1e6,
+         (unsigned long long)g_tl_none, (unsigned long long)g_tl_area, (unsigned long long)g_tl_rw, (unsigned long long)g_tl_ra, (unsigned long long)g_tl_unsafe, (unsigned long long)g_ld_skipped, (unsigned long long)g_deferred, (unsigned long long)g_hoisted, (unsigned long long)g_hoist_no);
+    memset(&TB, 0, sizeof TB);
+}
 void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
 // ---------- Inline mode (the default without kept secondaries, DM_GR_CACHE / DM_GR_NVN_CACHE): passes take their draws inline, recorded straight into the
 //   submission's primary; no secondary is begun, reset or executed per pass. On the S25+ (Scarlet field, 140 passes and their clears a frame) the secondaries'
@@ -401,13 +599,13 @@ static uint32_t g_c_epoch;   // (each pass's gr_vk_cb: its sets are its own, so 
 gr_vk_cb *gr_vk_secondary_begin(void) {
     if (!P.open || !g_pool) return NULL;
     dc_forget(); g_c_epoch++;
-    if (gr_vk_inline()) { gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
+    if (gr_vk_inline() && !P.defer) { gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
         c->cb = PRI(); c->prim = 1; gr_vk_live++; return c; }
     gr_vk_cb *c = g_ncbs_free ? g_cbs_free[--g_ncbs_free] : calloc(1, sizeof *c); if (!c) return NULL;
     VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY, .commandBufferCount = 1 };
     if (g_ncb_free) c->cb = g_cb_free[--g_ncb_free];
     else if (nrv.vkAllocateCommandBuffers(N.dev, &ai, &c->cb) != VK_SUCCESS) { if (g_ncbs_free < CB_KEEP) g_cbs_free[g_ncbs_free++] = c; else { free(c->sets); free(c); } return NULL; }
-    gr_vk_live++;
+    gr_vk_live++; c->prim = 0;   // (a wrapper of the inline mode's, reused: a real secondary now)
     VkFormat cf[8]; for (int i = 0; i < 8; i++) cf[i] = (VkFormat)P.cfmt[i];
     VkCommandBufferInheritanceRenderingInfo ir = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, .colorAttachmentCount = (uint32_t)P.ncolor, .pColorAttachmentFormats = cf,
         .depthAttachmentFormat = P.hd ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = P.hs ? (VkFormat)P.dfmt : VK_FORMAT_UNDEFINED,
@@ -421,7 +619,7 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
     return c;
 }
 void gr_vk_secondary_end(gr_vk_cb *c) { if (c && !c->prim) nrv.vkEndCommandBuffer(c->cb); }
-void gr_vk_execute(gr_vk_cb *c) { if (c && !c->prim && P.open) { p_vkCmdExecuteCommands(PRI(), 1, &c->cb); dc_forget(); } }   // (the primary's state is undefined after it)
+void gr_vk_execute(gr_vk_cb *c) { if (c && !c->prim && P.open) { if (P.defer) { if (DP.nsec < 256) DP.sec[DP.nsec++] = c; else NRED_ONCE(216, "[gr] a deferred pass with more than 256 secondaries: some left out"); dc_forget(); return; } p_vkCmdExecuteCommands(PRI(), 1, &c->cb); dc_forget(); } }   // (a deferred pass: run at its end, DM_GR_HOIST)   // (the primary's state is undefined after it)
 void gr_vk_secondary_free(gr_vk_cb *c) { if (!c) return; c->fence = g_nr_sub ? g_frame_fence : nr_last_fence(); c->next = g_dead; g_dead = c; gr_vk_dead_n++; }
 
 // ---------- Descriptors (nr_exec.c's stage_writes, on gr's bindings and the secondary's own sets and memory) ----------
@@ -794,7 +992,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) GRET0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
     nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); GRET0; }
-    if (gnarrow_on() && gprog_stw(pr)) P.stw = 1;   // (its shaders write storage: a full barrier after this pass)
+    if (gprog_stw(pr)) { P.anystw = 1; if (gnarrow_on()) P.stw = 1; }
+    if (P.defer) hoist_note_draw(pr, B, dw, di);   // (its shaders write storage: a full barrier after this pass; no barrier kept inside it, gr_vk_barrier_keeps)
     int prim = dw ? dw->prim : di->prim;
     nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;
     memcpy(k.cfmt, P.cfmt, sizeof k.cfmt); k.dfmt = P.dfmt; k.samples = (uint8_t)P.samples;
@@ -876,7 +1075,6 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
         if (chg) { DC.vb[b] = vb; DC.vo[b] = vo; DC.vb_ok |= 1u << b; } } }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     cw_draw(pr, B);
-    if (!P.drawn && ldskip_mode()) ld_first_draw(&k, pr, &v, &sc, (uint32_t)(dw ? dw->count : di->count), inst, mgroup || (dw ? dw->ind != 0 : di->ind != 0) || mdi);   // (loads left out: what the pass's first draw covers)
     if (dw) {
         if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL) || quads) GRET0; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) GRET0; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
         else if (quads) {

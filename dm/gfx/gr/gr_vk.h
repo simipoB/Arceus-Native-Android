@@ -52,6 +52,10 @@ __attribute__((weak)) void gr_vk_report_counter(const void *rec);   // an NVN co
 __attribute__((weak)) int  gr_vk_bounce_prepare(const gr_draw_state *st, const gr_bindings *b, int dry);   // misaligned writable storage buffers: count (dry), or copied to aligned slots outside the pass
 __attribute__((weak)) void gr_vk_bounce_finish(void);   // after such a draw, the pass ended: the slots copied back
 __attribute__((weak)) int  gr_vk_ds_sampled(void);   // 1: a draw of the open pass sampled its depth / stencil target (gr_vk_hazard kept it open)
+__attribute__((weak)) int  gr_vk_guard(const gr_draw_state *st, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);   // tile levers: 1 = the draw / clear breaks what the open pass began with: end it first (it begins again at its place)
+__attribute__((weak)) void gr_vk_next_op(const gr_draw_state *st, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);   // the draw / clear about to begin a pass (read by that begin only)
+__attribute__((weak)) int  gr_vk_barrier_keeps(void);
+__attribute__((weak)) int  gr_vk_hoist_ok(const gr_draw_state *st, const gr_bindings *b, int carried);   // DM_GR_HOIST: 1 = a dispatch while the pass is open is recorded before it (the pass stays open)   // DM_GR_BARKEEP: 1 = the open pass may stay open over a barrier (no draw in it wrote storage)
 __attribute__((weak)) int  gr_vk_hazard(const gr_draw_state *st, const gr_bindings *b);   // 1: the draw samples an image the open pass draws into (DM_NR_HAZARD): the pass ends first
 __attribute__((weak)) void gr_vk_dispatch(const gr_draw_state *st, const gr_bindings *b, const p_dispatch *d);
 __attribute__((weak)) void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t size);

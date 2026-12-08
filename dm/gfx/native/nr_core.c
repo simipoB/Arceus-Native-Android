@@ -145,6 +145,11 @@ static void init_once(void) {
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
     if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
     if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
+    // store op NONE (gr_vk.c: an attachment a pass writes nothing into is not written back): core in Vulkan 1.3, else one of its extensions; Qualcomm's own covers render passes only
+    if (N.props.apiVersion >= VK_API_VERSION_1_3) N.store_none = 1;
+    else if (has_ext(ep, ne, "VK_KHR_load_store_op_none")) { N.store_none = 1; dext[nde++] = "VK_KHR_load_store_op_none"; }
+    else if (has_ext(ep, ne, "VK_EXT_load_store_op_none")) { N.store_none = 1; dext[nde++] = "VK_EXT_load_store_op_none"; }
+    else if (has_ext(ep, ne, "VK_QCOM_render_pass_store_ops")) { N.store_none = 2; dext[nde++] = "VK_QCOM_render_pass_store_ops"; }
     if ((N.divisor = has_ext(ep, ne, "VK_EXT_vertex_attribute_divisor"))) dext[nde++] = "VK_EXT_vertex_attribute_divisor";
     { const char *e = getenv("DM_NR_PUSH"); if ((N.maxpush = has_ext(ep, ne, "VK_KHR_push_descriptor") && !(e && !strcmp(e, "0")))) dext[nde++] = "VK_KHR_push_descriptor"; }
     // Float controls (the Switch's float rules kept by the driver, nr_shader.c spv_norm): core in 1.2, an extension on 1.1 (Mali-G52 / G72 / G76 phones list it there)

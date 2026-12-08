@@ -32,7 +32,9 @@ int nr_rp_on(void) {
     return v;
 }
 
-typedef struct { uint32_t cfmt[8], ncolor, dfmt, samples; uint8_t ld[8], st[8], dld, dst, sld, sst; } rp_key;   // (ops all 0 for a compatible pass)
+typedef struct { uint32_t cfmt[8], ncolor, dfmt, samples; uint8_t ld[8], st[8], dld, dst, sld, sst; } rp_key;   // (ops all 0 for a compatible pass; a store op NONE kept as 3: op8/op_vk)
+static uint8_t op8(uint32_t op) { return op == VK_ATTACHMENT_STORE_OP_NONE ? 3 : (uint8_t)op; }
+static VkAttachmentStoreOp st_vk(uint8_t op) { return op == 3 ? VK_ATTACHMENT_STORE_OP_NONE : (VkAttachmentStoreOp)op; }
 typedef struct rp_ent { rp_key k; VkRenderPass rp; struct rp_ent *next; } rp_ent;
 enum { RPH = 256 };
 static rp_ent *g_rp[RPH];
@@ -45,15 +47,15 @@ static VkRenderPass rp_make(const rp_key *k) {
     for (uint32_t i = 0; i < k->ncolor; i++) {
         if (!k->cfmt[i]) { cr[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL }; continue; }
         ad[na] = (VkAttachmentDescription){ .format = (VkFormat)k->cfmt[i], .samples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1),
-            .loadOp = (VkAttachmentLoadOp)k->ld[i], .storeOp = (VkAttachmentStoreOp)k->st[i], .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .loadOp = (VkAttachmentLoadOp)k->ld[i], .storeOp = st_vk(k->st[i]), .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
         cr[i] = (VkAttachmentReference){ na++, VK_IMAGE_LAYOUT_GENERAL };
     }
     int hasds = k->dfmt && (fmt_has_depth(k->dfmt) || fmt_has_stencil(k->dfmt));
     if (hasds) {
         ad[na] = (VkAttachmentDescription){ .format = (VkFormat)k->dfmt, .samples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1),
-            .loadOp = fmt_has_depth(k->dfmt) ? (VkAttachmentLoadOp)k->dld : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = fmt_has_depth(k->dfmt) ? (VkAttachmentStoreOp)k->dst : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .stencilLoadOp = fmt_has_stencil(k->dfmt) ? (VkAttachmentLoadOp)k->sld : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = fmt_has_stencil(k->dfmt) ? (VkAttachmentStoreOp)k->sst : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .loadOp = fmt_has_depth(k->dfmt) ? (VkAttachmentLoadOp)k->dld : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = fmt_has_depth(k->dfmt) ? st_vk(k->dst) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilLoadOp = fmt_has_stencil(k->dfmt) ? (VkAttachmentLoadOp)k->sld : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = fmt_has_stencil(k->dfmt) ? st_vk(k->sst) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
         dr = (VkAttachmentReference){ na++, VK_IMAGE_LAYOUT_GENERAL };
     }
@@ -162,19 +164,24 @@ static void att_desc(fb_att *a, const nr_img *x, uint32_t fmt, uint32_t w, uint3
 // 0: not begun (the caller begins dynamic rendering instead).
 int nr_rp_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *cfmt, uint32_t dfmt, uint32_t samples, nr_img *const ax[9],
                 const uint32_t aw[9], const uint32_t ah[9], const uint32_t al[9], VkSubpassContents contents) {
+    return nr_rp_begin_fb(cb, ri, cfmt, dfmt, samples, ax, aw, ah, al, contents, 0, 0);
+}
+// fbw / fbh: the framebuffer's size when the render area is smaller than the pass (gr_vk.c DM_GR_AREA); 0: the render area's (offset 0)
+int nr_rp_begin_fb(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *cfmt, uint32_t dfmt, uint32_t samples, nr_img *const ax[9],
+                   const uint32_t aw[9], const uint32_t ah[9], const uint32_t al[9], VkSubpassContents contents, uint32_t fbw, uint32_t fbh) {
     rp_key k; uint32_t ncolor = ri->colorAttachmentCount;
     uint32_t cf[8] = { 0 }; for (uint32_t i = 0; i < ncolor && i < 8; i++) cf[i] = ri->pColorAttachments[i].imageView && ax[i] ? cfmt[i] : 0;
     const VkRenderingAttachmentInfo *dsa = ri->pDepthAttachment ? ri->pDepthAttachment : ri->pStencilAttachment;
     uint32_t df = dsa && dsa->imageView && ax[8] ? dfmt : 0;
     key_shape(&k, cf, ncolor, df, samples);
-    for (uint32_t i = 0; i < k.ncolor; i++) if (k.cfmt[i]) { k.ld[i] = (uint8_t)ri->pColorAttachments[i].loadOp; k.st[i] = (uint8_t)ri->pColorAttachments[i].storeOp; }
+    for (uint32_t i = 0; i < k.ncolor; i++) if (k.cfmt[i]) { k.ld[i] = (uint8_t)ri->pColorAttachments[i].loadOp; k.st[i] = op8(ri->pColorAttachments[i].storeOp); }
     if (k.dfmt) {
         const VkRenderingAttachmentInfo *d = ri->pDepthAttachment ? ri->pDepthAttachment : dsa, *s = ri->pStencilAttachment ? ri->pStencilAttachment : dsa;
-        k.dld = (uint8_t)d->loadOp; k.dst = (uint8_t)d->storeOp; k.sld = (uint8_t)s->loadOp; k.sst = (uint8_t)s->storeOp;
+        k.dld = (uint8_t)d->loadOp; k.dst = op8(d->storeOp); k.sld = (uint8_t)s->loadOp; k.sst = op8(s->storeOp);
     }
     VkRenderPass rp = rp_get(&k), crp = nr_rp_compat(cf, k.ncolor, k.dfmt, k.samples); if (!rp || !crp) return 0;
     fb_key fk; memset(&fk, 0, sizeof fk);
-    fk.rp = crp; fk.w = ri->renderArea.extent.width; fk.h = ri->renderArea.extent.height; fk.layers = ri->layerCount ? ri->layerCount : 1;
+    fk.rp = crp; fk.w = fbw ? fbw : ri->renderArea.extent.width; fk.h = fbh ? fbh : ri->renderArea.extent.height; fk.layers = ri->layerCount ? ri->layerCount : 1;
     VkImageView views[9]; VkClearValue cv[9]; uint32_t na = 0;
     for (uint32_t i = 0; i < k.ncolor; i++) if (k.cfmt[i]) {
         att_desc(&fk.a[na], ax[i], k.cfmt[i], aw[i], ah[i], al[i]); views[na] = ri->pColorAttachments[i].imageView; cv[na] = ri->pColorAttachments[i].clearValue; na++; }

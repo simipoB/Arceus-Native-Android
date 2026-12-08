@@ -79,6 +79,7 @@ typedef struct {
     int vstores;              // vertexPipelineStoresAndAtomics (transform feedback captures store from the vertex shader; else as points, nr_tfp.c)
     int fctl;                 // shaders may ask for SignedZeroInfNanPreserve on 32-bit floats (Vulkan 1.2, or VK_KHR_shader_float_controls enabled): nr_shader.c spv_norm
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
+    int store_none;           // VK_ATTACHMENT_STORE_OP_NONE: 1 Vulkan 1.3 or VK_KHR / VK_EXT_load_store_op_none (both pass kinds), 2 VK_QCOM_render_pass_store_ops only (render passes only), 0 none
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
     VkBuffer zero_buf;        // 64 KB of zeros: unbound buffers and vertex attributes read 0, as on the Switch
@@ -212,6 +213,8 @@ int nr_rp_on(void);
 VkRenderPass nr_rp_compat(const uint32_t *cfmt, uint32_t ncolor, uint32_t dfmt, uint32_t samples);   // (pipelines and secondaries: load / store ops do not matter)
 int nr_rp_begin(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *cfmt, uint32_t dfmt, uint32_t samples, nr_img *const ax[9],
                 const uint32_t aw[9], const uint32_t ah[9], const uint32_t al[9], VkSubpassContents contents);   // 0: not begun (begin dynamic rendering)
+int nr_rp_begin_fb(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t *cfmt, uint32_t dfmt, uint32_t samples, nr_img *const ax[9],
+                   const uint32_t aw[9], const uint32_t ah[9], const uint32_t al[9], VkSubpassContents contents, uint32_t fbw, uint32_t fbh);   // (the framebuffer's size apart: a render area smaller than the targets)
 void nr_rp_end(VkCommandBuffer cb);
 void nr_tex_cpu_written(const tex_t *t);
 void nr_tex_init(const tex_t *t);
