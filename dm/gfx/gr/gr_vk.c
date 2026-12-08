@@ -333,7 +333,11 @@ int gr_vk_guard(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, 
 static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *r, const nr_how *h);
 //   Opt-in though identical on every golden: each deferred place costs a real secondary command buffer a frame, which on Adreno has been measured dear (CPU);
 //   whether the store + load a merged split saves is worth more than that has to be measured on the phones (Mali, Adreno), not assumed
-static int hoist_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_HOIST"); v = e && atoi(e) > 0 && gr_vk_inline(); if (v) NLOG("[gr] tile: dispatches recorded before the pass they split (DM_GR_HOIST)"); } return v; }
+//   12-08: on by default on Arm's Mali (DM_GR_HOIST=0 off there; =1 on any GPU): the Mali cost model (dm/gfx/tools/mali_model.py, last of 4 repeated golden frames,
+//   G615 class) puts it at Arceus field 37.4 -> 23.4 ms (12 of its passes were split by a particle dispatch between effect draws, each a store and load of
+//   2560x1440 targets), Scarlet field3 13.0 -> 10.4, Shield route4 10.9 -> 10.0; pictures identical. Adreno stays opt-in (the secondary's CPU cost)
+static int hoist_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_HOIST"); v = (e && *e ? atoi(e) > 0 : N.props.vendorID == 0x13B5) && gr_vk_inline();
+    if (v) NLOG("[gr] tile: dispatches recorded before the pass they split (DM_GR_HOIST%s)", e && *e ? "" : ": default on Arm's Mali"); } return v; }
 enum { HR_N = 1024 };
 static struct { uint64_t a, b; } HR[HR_N]; static int g_nhr;
 static struct { VkRenderingAttachmentInfo ca[8], da, sa; VkRenderingInfo ri; gr_vk_cb *sec[256]; int nsec; } DP;   // (the deferred pass's begin, its secondaries)
