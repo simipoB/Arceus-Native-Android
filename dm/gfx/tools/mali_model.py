@@ -37,7 +37,7 @@ def parse(path, frame=None):   # frame: None all; -1 the last (after the last "f
     lines = open(path).read().split("\n")
     if frame is not None:
         marks = [i for i, l in enumerate(lines) if l == "frame"]
-        if marks: k = marks[frame] if frame < 0 else marks[frame - 1] if frame > 0 else -1; nxt = [m for m in marks if m > k]; lines = lines[k + 1:nxt[0] if nxt else len(lines)]
+        if marks: k = marks[frame] if frame < 0 else marks[frame - 1] if frame > 0 else -1; nxt = [m for m in marks if m > k]; seg = lines[k + 1:nxt[0] if nxt else len(lines)]; ids = {l.split()[1] for l in seg if l.startswith("pass ")}; lines = [l for l in seg if not l.startswith("draw ")] + [l for l in lines if l.startswith("draw ") and l.split()[1] in ids]   # (draw counts are written at the submission end, maybe after the next mark: by their pass)
     for ln in lines:
         t = ln.split()
         if not t: continue
@@ -72,13 +72,13 @@ def malioc_one(mo, core, spv, stage, out):
     with open(out) as f: d = json.load(f)
     if 'error' in d: return None
     s = d['shaders'][0]; names = [p['name'] for p in s['hardware']['pipelines']]
-    def bound(perf, alt=None):   # the busiest pipe; arithmetic as its total (a path malioc can not bound, loops: None, the total instead)
-        cc = dict(zip(names, perf['cycle_count']))
-        if alt is not None and any(v is None for k, v in cc.items() if k in ('arith_total', 'load_store', 'varying', 'texture')): return bound(alt)
+    def bound(perf, alt=None, nm=None):   # the busiest pipe; arithmetic as its total (a path malioc can not bound, loops: None, the total instead)
+        cc = dict(zip(nm or names, perf['cycle_count']))   # (the variant's own pipeline order: it differs from the hardware list's)
+        if alt is not None and any(v is None for k, v in cc.items() if k in ('arith_total', 'load_store', 'varying', 'texture')): return bound(alt, None, nm)
         return max((v or 0) for k, v in cc.items() if k in ('arith_total', 'load_store', 'varying', 'texture')), cc
     cyc, tex, ls, ar, h16 = 0.0, 0.0, 0.0, 0.0, None
     for v in s['variants']:
-        pf = v['performance']; lo, cl = bound(pf['longest_path_cycles'], pf['total_cycles']); sh, _ = bound(pf['shortest_path_cycles'], pf['total_cycles'])
+        pf = v['performance']; nm = pf.get('pipelines'); lo, cl = bound(pf['longest_path_cycles'], pf['total_cycles'], nm); sh, _ = bound(pf['shortest_path_cycles'], pf['total_cycles'], nm)
         cyc += (lo + sh) / 2; tex += cl.get('texture', 0); ls += cl.get('load_store', 0); ar += cl.get('arith_total', 0)
         for p in v.get('properties', []):
             if p['name'] == 'fp16_arithmetic': h16 = p['value']
