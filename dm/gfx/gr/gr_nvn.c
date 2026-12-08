@@ -4,7 +4,9 @@
 //   served by hle_nvn.c is logged once ("[gr] still from the NVN layer: ...") with a running count, so a run's log lists exactly what is left to move.
 // Moved so far:
 //   - the functions that only read or write the object they are given: state objects, builders, views, getters (gr_nvn_pure.inc, generated verbatim
-//     from hle_nvn.c by gr_nvn_gen.py: the same code, so nothing to compare)
+//     from hle_nvn.c by gr_nvn_gen.py: the same code, so nothing to compare), and all command recording, descriptor pools, textures, programs, pools
+//   - the frame driver (2026-12-07): queue submission, the game's fences and sync waits, the window, acquire and present with their pacing. Not copied: it moved
+//     out of hle_nvn.c into dm/gfx/nvn/nvn_frame.c, which both renderers call and which lists those functions in this table itself (its NVN_FRAME entries)
 #include "../../host/hle.h"
 #include "../nvn/nvn_protos.h"
 #include "../nvn/nvn_obj.h"
@@ -45,17 +47,18 @@ typedef struct { const char *name; void *fn; } gr_own_fn;
 #define WB(b) ((win_builder_t *)(b))
 void mtl_set_origin_lower_left(int on); void mtl_set_depth_zero(int on); void mtl_xv_window_tex(uint64_t serial);   // (the backend: dm/gfx/native/nr_shim.c)
 void mtl_set_tex_pool_n(int n);
-// Descriptor registrations go to the replay's ID tables through the NVN layer's queue, in order with the submissions it carries (hle_nvn.c), until the queue moves here
-void nvn_rq_reg_tex(int id, const tex_t *t, const view_t *v); void nvn_rq_reg_samp(int id, const samp_par *s);
+// Descriptor registrations go to the replay's ID tables through the frame driver's queue, in order with the submissions it carries (nvn_frame.c); serials,
+//   rq_drain (a finalize waits for what is queued) from there too
+#include "../nvn/nvn_frame.h"
 #define rq_reg_tex nvn_rq_reg_tex
 #define rq_reg_samp nvn_rq_reg_samp
-// Textures and programs: the backend's objects (nvn_mtl.h, the native renderer's shim), serials from the NVN layer's counter (one numbering for both, while the game
-//   itself may still make NVN objects), and a finalize waits for the NVN layer's queue (rq_drain) until the queue moves here
+// Textures and programs: the backend's objects (nvn_mtl.h, the native renderer's shim), serials from the frame driver's counter (one numbering for both, while
+//   the game itself may still make NVN objects)
 #include "../nvn/nvn_mtl.h"
 #include "../tex/nvn_deswizzle.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CommonCrypto/CommonDigest.h>
-uint64_t nvn_new_serial(void); void rq_drain(void); void dm_guest_write_prepare(void *p, uint64_t n);
+void dm_guest_write_prepare(void *p, uint64_t n);
 __attribute__((weak)) void gr_note_cpu_written(const tex_t *t);
 // The CPU-filled texture tracking (hle_nvn.c ft_*: profiles tex_flush_upload / tex_dirty_upload, Tears of the Kingdom) is off for every game the game renderer runs
 #if DM_GAME_TEX_FLUSH_UPLOAD || DM_GAME_TEX_DIRTY_UPLOAD
