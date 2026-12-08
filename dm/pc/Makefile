@@ -12,7 +12,7 @@ GEN = $(OUT)/gen/game_profile.h
 NVN = ../gfx/nvn
 CFLAGS = -O2 -g -fPIC -MMD -MP -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format -Wno-misleading-indentation -fno-omit-frame-pointer \
          -include compat/pc_compat.h -Icompat $(if $(VULKAN_INC),-I$(VULKAN_INC)) -I$(NVN) -I$(NVN)/include -I$(OUT)/gen $(addprefix -I,$(GAME_DIRS))
-LIBSRC = $(NVN)/nvn_vk.c $(NVN)/nvn_spv.c $(NVN)/nvn_tex.c $(NVN)/nvn_dirty.c $(NVN)/framecap_zip.c $(NVN)/golden_rec.c \
+LIBSRC = $(NVN)/nvn_vk.c $(NVN)/gfx_state.c $(NVN)/nvn_spv.c $(NVN)/nvn_tex.c $(NVN)/nvn_dirty.c $(NVN)/framecap_zip.c $(NVN)/golden_rec.c \
          $(filter-out ../gfx/tex/nvn_fmt_mtl.c,$(wildcard ../gfx/tex/*.c)) pc_host.c
 LIBOBJ = $(patsubst %.c,$(OUT)/obj/%.o,$(notdir $(LIBSRC)))
 LIBS = -lz -lm -ldl -lpthread -lstdc++
