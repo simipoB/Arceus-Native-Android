@@ -26,6 +26,7 @@ void spv_io_masks(const uint32_t *code, size_t words, uint64_t *in_mask, uint64_
 // A copy (malloc'd, *out_words long) in which the Input variables at the locations in drop become Private variables holding (0, 0, 0, 1): for a fragment shader reading
 // varyings the previous stage never writes (undefined values on the Switch, a pipeline error on Vulkan). NULL if there is nothing to drop or the code cannot be read
 uint32_t *spv_drop_inputs(const uint32_t *code, size_t words, uint64_t drop, size_t *out_words);
+uint32_t *spv_drop_outputs(const uint32_t *code, size_t words, uint64_t drop, size_t *out_words);   // vertex outputs the next stage never reads become Private (dead stores)
 // A copy in which every user vector output of the entry point starts at the value an unwritten Maxwell attribute reads, (0, 0, 0, 1): vertex / tessellation evaluation
 // shaders that write only some components (or none) of an output the next stage reads (dmsh_build.py vs_init / vs_pad on the Metal side). NULL if nothing to do
 uint32_t *spv_init_outputs(const uint32_t *code, size_t words, size_t *out_words);

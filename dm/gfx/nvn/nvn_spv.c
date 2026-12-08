@@ -142,7 +142,14 @@ static uint32_t emit_default(uint32_t *o, size_t *w, const uint32_t *code, size_
     }
     uint32_t v = (*nb)++; o[(*w)++] = 3u << 16 | OpConstantNull; o[(*w)++] = ty; o[(*w)++] = v; return v;
 }
-uint32_t *spv_drop_inputs(const uint32_t *code, size_t words, uint64_t drop, size_t *out_words) {
+static uint32_t *drop_io(const uint32_t *code, size_t words, uint64_t drop, uint32_t sc, size_t *out_words);
+uint32_t *spv_drop_inputs(const uint32_t *code, size_t words, uint64_t drop, size_t *out_words) { return drop_io(code, words, drop, SC_Input, out_words); }
+// Vertex outputs the paired fragment stage never reads (drop: their locations): each such Output variable becomes a Private one, so the stores into it are dead code
+//   the driver's compiler removes and no varying is set aside for it. On Mali every varying a vertex writes goes out to memory and is read back by the tiler; a
+//   pipeline links its stages, but nothing obliges a driver to cut what the next stage leaves unread. A variable is dropped only when every location it spans is
+//   in drop (arrays, matrices). Built-ins (Position, PointSize) are never touched. NULL when nothing is dropped
+uint32_t *spv_drop_outputs(const uint32_t *code, size_t words, uint64_t drop, size_t *out_words) { return drop_io(code, words, drop, SC_Output, out_words); }
+static uint32_t *drop_io(const uint32_t *code, size_t words, uint64_t drop, uint32_t sc, size_t *out_words) {
     if (!drop || words < 5 || code[0] != 0x07230203u) return NULL;
     uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
     int32_t *loc = malloc(sizeof(int32_t) * bound); uint8_t *bi = calloc(bound, 1), *dv = calloc(bound, 1); uint32_t *pp = calloc(bound, 4), *pn = calloc(bound, 4);
@@ -152,7 +159,10 @@ uint32_t *spv_drop_inputs(const uint32_t *code, size_t words, uint64_t drop, siz
         i += n; }
     int any = 0;   // dv: dropped variables; pp[input pointer type] = its Private twin (made below), pn[pointee] = OpConstantNull of it
     for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) break; const uint32_t *x = code + i;
-        if (op == OpVariable && n >= 4 && x[2] < bound && x[1] < bound && x[3] == SC_Input && loc[x[2]] >= 0 && loc[x[2]] < 64 && !bi[x[2]] && (drop >> loc[x[2]] & 1)) { dv[x[2]] = 1; pp[x[1]] = 1; any = 1; }
+        if (op == OpVariable && n >= 4 && x[2] < bound && x[1] < bound && x[3] == sc && loc[x[2]] >= 0 && loc[x[2]] < 64 && !bi[x[2]] && (drop >> loc[x[2]] & 1)) {
+            int all = 1; if (sc == SC_Output) { const uint32_t *p = def_of(code, words, x[1]); uint32_t k = p && (p[0] & 0xffff) == OpTypePointer ? slots_of(code, words, p[3], 0) : 1;
+                for (uint32_t s = 0; s < k; s++) if (loc[x[2]] + s >= 64 || !(drop >> (loc[x[2]] + s) & 1)) all = 0; }   // (an output spanning a read location stays)
+            if (all) { dv[x[2]] = 1; pp[x[1]] = 1; any = 1; } }
         else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && n >= 4 && x[1] < bound && x[2] < bound && x[3] < bound && dv[x[3]]) { dv[x[2]] = 2; pp[x[1]] = 1; }   // pointers into them
         i += n; }
     if (!any) { free(loc); free(bi); free(dv); free(pp); free(pn); return NULL; }

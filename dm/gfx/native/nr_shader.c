@@ -531,14 +531,25 @@ static int vfmt_int(VkFormat f) {   // 1 an 8 / 16-bit UINT vertex format, 2 SIN
 // (nvn_spv.c spv_vin_raw), as the older engine does on Arm's GPUs (nvn_vk.c intbits: the Mali white picture); DM_VK_VFMT_INTBITS=1 / 0 on any GPU / off
 static int intbits_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_VFMT_INTBITS"); v = e && *e ? *e != '0' : N.props.vendorID == 0x13B5;
     NLOG("vertex attributes: 8 / 16-bit integer formats under float inputs %s", v ? "read as integers and bitcast in the vertex shader" : "left as they are (Arm's GPUs only; DM_VK_VFMT_INTBITS=1 on any)"); } return v; }
-static VkShaderModule vraw_module(nr_shader *vs, int gl, uint32_t um, uint32_t sm) {   // (under g_vrmu: pipelines are made on several threads)
+// Vertex outputs the fragment stage never reads, dropped (spv_drop_outputs): on every GPU, DM_NR_VDROP=0 off. The game's vertex shaders write every attribute
+//   their material might need (nine vec4 in Pikachu's); a pipeline whose fragment shader reads fewer then has no varying memory spent on the rest (Mali writes
+//   each one out per vertex). The picture cannot change: what is dropped is never read
+static int vdrop_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_VDROP"); v = !(e && *e == '0'); } return v; }
+static _Atomic unsigned g_vdrop_n, g_vdrop_slots;
+// the vertex module variant a pipeline gets: integer reads (um / sm) and dropped outputs (drop), made once per combination, kept per shader (16 at most:
+//   past that a drop-only variant is not made, the shader's own module serves; an integer-read one is made and not kept, as before)
+static VkShaderModule vraw_module(nr_shader *vs, int gl, uint32_t um, uint32_t sm, uint64_t drop) {   // (under g_vrmu: pipelines are made on several threads)
     static pthread_mutex_t g_vrmu = PTHREAD_MUTEX_INITIALIZER; VkShaderModule m = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_vrmu);
-    for (int i = 0; i < vs->nvraw; i++) if (vs->vraw[i].um == um && vs->vraw[i].sm == sm && vs->vraw[i].gl == gl) { m = vs->vraw[i].m; pthread_mutex_unlock(&g_vrmu); return m; }
-    const uint32_t *c = gl ? vs->glcode : vs->vcode; size_t cw = gl ? vs->glnw : vs->vnw, nw = 0; uint32_t *rc = c ? spv_vin_raw(c, cw, 0, um, sm, &nw) : NULL;
-    if (rc) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = rc }; if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = VK_NULL_HANDLE; free(rc); }
-    if (!m) NRED_ONCE(147, "vertex shader %s: integer-read variant not made: the integer formats read as they are", vs->hex);
-    if (vs->nvraw < 8) { vs->vraw[vs->nvraw].um = um; vs->vraw[vs->nvraw].sm = sm; vs->vraw[vs->nvraw].gl = gl; vs->vraw[vs->nvraw++].m = m; }
+    for (int i = 0; i < vs->nvraw; i++) if (vs->vraw[i].um == um && vs->vraw[i].sm == sm && vs->vraw[i].gl == gl && vs->vraw[i].drop == drop) { m = vs->vraw[i].m; pthread_mutex_unlock(&g_vrmu); return m; }
+    if (!(um | sm) && vs->nvraw >= 16) { pthread_mutex_unlock(&g_vrmu); return VK_NULL_HANDLE; }
+    const uint32_t *c = gl ? vs->glcode : vs->vcode; size_t cw = gl ? vs->glnw : vs->vnw, nw = 0; uint32_t *rc = NULL;
+    if (c && (um | sm)) { rc = spv_vin_raw(c, cw, 0, um, sm, &nw); if (!rc) NRED_ONCE(147, "vertex shader %s: integer-read variant not made: the integer formats read as they are", vs->hex); }
+    if (c && drop) { size_t n2; uint32_t *d = spv_drop_outputs(rc ? rc : c, rc ? nw : cw, drop, &n2);
+        if (d) { free(rc); rc = d; nw = n2; g_vdrop_n++; g_vdrop_slots += (unsigned)__builtin_popcountll(drop);
+                 unsigned n = g_vdrop_n; if (n == 16 || n == 256 || n == 2048) NLOG("vertex shaders: %u pipelines' variants without the outputs their fragment shader never reads (%.1f slots each)", n, (double)g_vdrop_slots / n); } }
+    if (rc) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = rc }; spv_dump(rc, nw * 4); if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = VK_NULL_HANDLE; free(rc); }
+    if (vs->nvraw < 16) { vs->vraw[vs->nvraw].um = um; vs->vraw[vs->nvraw].sm = sm; vs->vraw[vs->nvraw].gl = gl; vs->vraw[vs->nvraw].drop = drop; vs->vraw[vs->nvraw++].m = m; }
     pthread_mutex_unlock(&g_vrmu);
     return m;
 }
@@ -608,7 +619,9 @@ static VkPipeline pso_make(const nr_pkey *k) {
         if ((i == 2 && !N.geom) || ((i == 3 || i == 4) && !N.tess)) { NRED_ONCE(44, "a program with a geometry / tessellation stage this device lacks: not drawn"); return VK_NULL_HANDLE; }
         VkShaderModule m = i == 1 ? frag_module(s, written, k->cfmt) : s->mod;
         if (i == 0 && glv) m = s->glmod;   // (GL depth on a GPU without clip control: the vertex stage's variant)
-        if (i == 0 && (raw_u | raw_s)) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s); if (rm) m = rm; }   // (its integer-read variant)
+        if (i == 0) { uint64_t vdrop = 0;   // (outputs the fragment stage never reads; a program with tessellation / geometry stages keeps them all)
+            if (vdrop_on() && pr->sh[1] && !k->discard && !pr->sh[2] && !pr->sh[3] && !pr->sh[4]) vdrop = s->out_mask & ~pr->sh[1]->in_mask;
+            if (raw_u | raw_s | vdrop) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s, vdrop); if (rm) m = rm; } }   // (its integer-read / fewer-outputs variant)
         st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main" }; }
     VkPipelineTessellationStateCreateInfo ts = { .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = 3 };
     VkFormat dsf = (VkFormat)k->dfmt;
