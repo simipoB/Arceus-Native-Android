@@ -1682,6 +1682,13 @@ static void host_start(void) {
     { pthread_t lt; if (!pthread_create(&lt, NULL, log_mirror, NULL)) pthread_detach(lt); }
     { pthread_t it; if (!pthread_create(&it, NULL, inspector_main, NULL)) pthread_detach(it); }   // the memory inspector (scan.req / peek.req)
     snprintf(p, sizeof p, "%s/env.txt", g_files); mali_env_migrate(p); env_file(p, "env", NULL, 0);
+    // The native renderer is the default (the owner's call, 2026-12-08): the game renderer (dm/gfx/gr, the game's own drawing functions recorded as Vulkan, no NVN)
+    //   on the native renderer's device (dm/gfx/native). After env.txt, so a player's DM_RENDERER=old (or any value but native) keeps the NVN->Vulkan engine
+    //   and DM_GR=0 keeps the native renderer without the game renderer
+    { const char *rr = getenv("DM_RENDERER"); if (!rr || !*rr) setenv("DM_RENDERER", "native", 1);
+      rr = getenv("DM_RENDERER"); if (!strcmp(rr, "native")) { const char *g = getenv("DM_GR"); if (!g || !*g) setenv("DM_GR", "2", 1); }
+      fprintf(stderr, "boot: renderer %s%s (DM_RENDERER=%s DM_GR=%s)\n", !strcmp(rr, "native") ? "native" : "NVN->Vulkan (older engine)",
+              !strcmp(rr, "native") && atoi(getenv("DM_GR")) == 2 ? ", the game renderer drawing" : "", rr, getenv("DM_GR") ? getenv("DM_GR") : "unset"); }
     // the Mali white-screen check's state (nvn_vk.c mali_white_vk.inc), one file per phone: in the app's files folder itself, which Sword and Shield share
     //   (MaliLadder.java reads it there for the PanVK offer); env.txt may name another
     { const char *root = g_app->activity->externalDataPath; snprintf(q, sizeof q, "%s/mali_ladder.txt", root ? root : g_files); setenv("DM_MALI_LADDER_FILE", q, 0); }

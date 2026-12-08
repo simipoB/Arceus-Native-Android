@@ -376,7 +376,7 @@ public final class GameMenu {
         // a slider (the user, 2026-11-19): the leftmost position Auto, then 35 % (Sword / Shield: budget GPUs such as the Adreno 610 / 613 or Mali-G52; Legends: Arceus
         //   from 50 %, as low as its own setting goes) to 100 % in steps of 5; stored as before ("" Auto, "0.85"), so env.txt and the engine are unchanged
         // Scarlet / Violet: only on the native renderer (its own target scale, nr_res_host; the older engine has no scale for them). Legends: Arceus from 35 % there too
-        final boolean nrs = "native".equals(GameSettings.get(a, "DM_RENDERER"));
+        final String rnd = GameSettings.get(a, "DM_RENDERER"); final boolean nrs = rnd == null || rnd.isEmpty() || "native".equals(rnd);   // (native is the default: android_main.c)
         if (!GameSettings.paldea(a) || nrs) {
             final int lo = GameSettings.arceus(a) && !nrs ? 10 : 7, auto = lo - 1;   // (position v = v * 5 %)
             slider(a, t(a, "3D render scale"), "DM_RES_CAP", auto, 20, auto, v -> v == auto ? t(a, "Auto") : (v * 5) + " %",
