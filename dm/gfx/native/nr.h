@@ -250,6 +250,8 @@ enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage'
 typedef struct nr_prog {
     nr_shader *sh[6]; int compute, tf, push, stw, dyn;   // dyn: its uniform buffers are dynamic ones (DM_NR_DYNUBO, nr_dyn_fix): that many, at bindings dynb (in order)
     uint16_t dynb[64];   // (stw: nr_exec.c prog_stw)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    VkShaderStageFlags pcst;   // the stages of its push constant range (a capture program of the vertex stage alone under nr_tfc_on: vertex + compute, 64 bytes, and
+                               //   every binding visible to compute, with the vertex streams at NR_TFC_VB); vkCmdPushConstants must name exactly these
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
     VkPipeline cpipe;                          // compute
     struct nr_prog *next;
@@ -277,6 +279,15 @@ VkPipeline nr_cpso_get(nr_prog *p);
 // Captures as points (nr_tfp.c): on drivers without working vertex shader stores (Arm's own Mali driver). tf_draw / gr_vk_tf_draw: nr_tfp_fit → nr_tfp_key →
 //   the pipeline → nr_tfp_begin (targets, pass, viewport) → bind, push { first, rows }, draw → nr_tfp_end (pass end, compute copy into the capture buffers)
 int nr_tfp_on(void);
+// Captures as compute (nr_tfc.c), on every GPU: the capture variant as a compute shader (spv_tf_compute) fetching the vertex inputs from the vertex streams bound as
+//   storage buffers NR_TFC_VB + slot. tf_draw / gr_vk_tf_draw: nr_tfc_on → nr_prog_of_vs → nr_tfc_prep (the fetch list from the capture's pipeline key) → nr_tfc_pso →
+//   bind, the capture buffers + nr_tfc_vb per slot, push { first, base[4], count, base_instance, vbase[4] } (pcst, 64 bytes), dispatch of NR_TFC_LOCAL-wide groups
+enum { NR_TFC_VB = NR_TF_BIND + 4, NR_TFC_NVB = 2, NR_TFC_LOCAL = 64 };
+typedef struct { spv_vfetch vf[32]; int nvf, nslot; uint8_t stream[NR_TFC_NVB], pad_[6]; } nr_tfc_fetch;   // (zeroed, then filled: compared as bytes)
+int nr_tfc_on(void);
+int nr_tfc_prep(const nr_pkey *k, nr_tfc_fetch *f);           // 0: not for this route (the vertex route then)
+VkPipeline nr_tfc_pso(nr_prog *pr, const nr_tfc_fetch *f);    // nr_shader.c: made once per capture program and fetch list; VK_NULL_HANDLE: the vertex route
+void nr_tfc_vb(uint64_t addr, VkDescriptorBufferInfo *bi, uint32_t *vbase);   // a vertex stream as bound, and where in that range it starts
 uint32_t nr_tfp_width(void);
 VkShaderModule nr_tfp_frag(int n);
 int nr_tfp_fit(const nr_shader *vs, int count);   // targets needed (1-4), 0: this capture can't go as points

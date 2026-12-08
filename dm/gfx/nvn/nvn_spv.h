@@ -65,6 +65,10 @@ uint32_t *spv_vin_raw(const uint32_t *code, size_t words, uint32_t hmask, uint32
 // at word (VertexIndex - first) * components + base[b], first and base[4] in push constants (5 uints). NULL if not possible
 uint32_t *spv_tf_variant(const uint32_t *code, size_t words, const int tf[4][2], uint32_t binding0, size_t *out_words);
 uint32_t *spv_tf_points_variant(const uint32_t *code, size_t words, const int tf[4][2], uint32_t w_px, size_t *out_words);   // the point route for drivers without vertex stores
+// The capture variant (spv_tf_variant's output) as a compute shader (the compute route, nr_tfc.c): each vertex input fetched from its vertex buffer, bound as a storage
+// buffer (vb_binding0 + slot), and decoded by its format (VkFormat values); push constants { first, base[4], count, base_instance, vbase[4], pad[5] } (64 bytes)
+typedef struct { uint32_t loc, fmt, off, stride; uint8_t slot, inst, zero, pad; } spv_vfetch;   // zero: unbound (reads 0); inst: per instance (reads base_instance's)
+uint32_t *spv_tf_compute(const uint32_t *code, size_t words, const spv_vfetch *vf, int nvf, uint32_t tf_binding0, uint32_t vb_binding0, uint32_t local_x, size_t *out_words);
 // A copy that declares StorageImageWriteWithoutFormat / StorageImageReadWithoutFormat where the shader writes / reads a storage image of format Unknown without them. NULL if none is missing
 uint32_t *spv_image_caps(const uint32_t *code, size_t words, size_t *out_words);
 // Image declarations of SPIR-V ImageFormat from changed to to, in place (R11fG11fB10f 8 → Rgba16f 2: DM_VK_B10_AS_RGBA16's stand-in); texel buffers (Dim Buffer) are

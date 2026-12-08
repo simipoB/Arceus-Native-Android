@@ -406,6 +406,16 @@ static nr_prog *prog_for(nr_shader *const shin[6]) {
         for (int i = 0; i < s->nres && n < 384; i++) b[n++] = (VkDescriptorSetLayoutBinding){ s->res[i].binding + s->shift, desc_type(s->res[i].kind), s->res[i].count ? s->res[i].count : 1, s->vkstage, NULL }; }
     o->tf = o->sh[0] && (o->sh[0]->tfmod || o->sh[0]->ptsmod);
     if (o->tf) for (int k = 0; k < 4 && n < 384; k++) if (o->sh[0]->tf_stride[k]) b[n++] = (VkDescriptorSetLayoutBinding){ NR_TF_BIND + (uint32_t)k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
+    // a capture program (the vertex stage alone, nr_prog_of_vs) under the compute route (nr_tfc.c): the same layout serves its compute variants, so every binding is
+    // visible to compute too, the vertex streams are storage buffers NR_TFC_VB + slot, and the push constants 64 bytes for both stages. (Not the programs that draw:
+    // their fragment shader's resources would count against compute's per-stage limits)
+    int tfc = o->tf && !o->sh[1] && !o->sh[2] && !o->sh[3] && !o->sh[4] && !o->sh[5] && o->sh[0]->vcode && nr_tfc_on();
+    if (tfc) { uint32_t nsb = NR_TFC_NVB; for (uint32_t i = 0; i < n; i++) if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) nsb += b[i].descriptorCount;   // (Vulkan promises only 4 a stage)
+        if (nsb > N.props.limits.maxPerStageDescriptorStorageBuffers || nsb > N.props.limits.maxDescriptorSetStorageBuffers) {
+            tfc = 0; NRED_ONCE(156, "vertex %s's capture as compute would bind %u storage buffers, past this GPU's %u: the vertex route", o->sh[0]->hex, nsb, N.props.limits.maxPerStageDescriptorStorageBuffers); } }
+    if (tfc) { for (uint32_t i = 0; i < n; i++) b[i].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+        for (uint32_t s = 0; s < NR_TFC_NVB && n < 384; s++) b[n++] = (VkDescriptorSetLayoutBinding){ NR_TFC_VB + s, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL }; }
+    o->pcst = VK_SHADER_STAGE_VERTEX_BIT | (tfc ? VK_SHADER_STAGE_COMPUTE_BIT : 0);
     uint32_t nd = 0; for (uint32_t i = 0; i < n; i++) nd += b[i].descriptorCount;
     // DM_NR_DYNUBO=1: uniform buffers as dynamic ones. A draw then binds the set the draw before made (most of a frame's draws differ only in where their constants
     //   are) with its offsets, rather than pushing or writing every descriptor again (gr_vk.c wg_commit, nr_exec.c desc_bind). Programs with more than the device's
@@ -418,7 +428,7 @@ static nr_prog *prog_for(nr_shader *const shin[6]) {
     o->push = N.maxpush && nd <= N.maxpush && !o->dyn;   // (its descriptors pushed into the command buffer, no set: nr_exec.c desc_bind; a layout with dynamic ones cannot be pushed)
     for (uint32_t i = 1; i < n; i++) { VkDescriptorSetLayoutBinding t = b[i]; uint32_t j = i; while (j > 0 && b[j - 1].binding > t.binding) { b[j] = b[j - 1]; j--; } b[j] = t; }   // (binding order: one layout per kind of set)
     VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = o->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0, .bindingCount = n, .pBindings = b };
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 20 };   // (a capture: the first vertex and each buffer's starting word)
+    VkPushConstantRange pcr = { o->pcst, 0, tfc ? 64u : 20u };   // (a capture: the first vertex and each buffer's starting word; the compute route's, nr_tfc.c, past them)
     VkPipelineLayoutCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &o->dsl, .pushConstantRangeCount = o->tf ? 1u : 0u, .pPushConstantRanges = &pcr };
     if (!layout_shared(b, n, o)) { nrv.vkCreateDescriptorSetLayout(N.dev, &dci, NULL, &o->dsl); nrv.vkCreatePipelineLayout(N.dev, &pci, NULL, &o->pl); layout_keep(b, n, o); }
     pthread_mutex_lock(&g_shmu);
@@ -859,6 +869,39 @@ VkPipeline nr_cpso_get(nr_prog *pr) {
     if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &pr->cpipe)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); pr->cpipe = VK_NULL_HANDLE; }
     pso_count(t0);
     return pr->cpipe;
+}
+// ---------- Captures as compute (nr_tfc.c): the capture variant of a program's vertex shader as a compute shader reading the vertex streams in f (spv_tf_compute), made
+// once per program layout and fetch list (a capture's formats rarely change: Arceus's field recording has one); a failure is remembered too, and that capture goes
+// the vertex route. Synchronous, as the vertex route's capture pipelines are (a capture left out would leave its buffers stale for the draws that read them) ----------
+typedef struct tfc_ent { nr_shader *vs; VkPipelineLayout pl; nr_tfc_fetch f; VkShaderModule m; VkPipeline p; struct tfc_ent *next; } tfc_ent;
+static tfc_ent *g_tfc[256]; static pthread_mutex_t g_tfc_mu = PTHREAD_MUTEX_INITIALIZER;
+VkPipeline nr_tfc_pso(nr_prog *pr, const nr_tfc_fetch *f) {
+    nr_shader *vs = pr ? pr->sh[0] : NULL; if (!vs || !vs->vcode || !(pr->pcst & VK_SHADER_STAGE_COMPUTE_BIT)) return VK_NULL_HANDLE;
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)(uintptr_t)vs ^ (uint64_t)(uintptr_t)pr->pl * 31; const uint8_t *fb = (const uint8_t *)f;
+    for (size_t i = 0; i < sizeof *f; i++) { h ^= fb[i]; h *= 1099511628211ull; }
+    h ^= h >> 29; tfc_ent **head = &g_tfc[h & 255];
+    pthread_mutex_lock(&g_tfc_mu);
+    for (tfc_ent *e = *head; e; e = e->next) if (e->vs == vs && e->pl == pr->pl && !memcmp(&e->f, f, sizeof *f)) { pthread_mutex_unlock(&g_tfc_mu); return e->p; }
+    tfc_ent *e = calloc(1, sizeof *e); if (!e) { pthread_mutex_unlock(&g_tfc_mu); return VK_NULL_HANDLE; }
+    e->vs = vs; e->pl = pr->pl; e->f = *f;
+    size_t tw = 0, cw = 0; uint32_t *tc = spv_tf_variant(vs->vcode, vs->vnw, (const int (*)[2])vs->tf, NR_TF_BIND, &tw), *cc = tc ? spv_tf_compute(tc, tw, f->vf, f->nvf, NR_TF_BIND, NR_TFC_VB, NR_TFC_LOCAL, &cw) : NULL;
+    { const char *d = getenv("DM_NR_TFC_DUMP");   // (diagnosis: the variants as files, <dir>/<shader>.tf.spv and .tfc.spv, for spirv-val / spirv-dis)
+      if (d && *d) { char p[1100]; FILE *fo; snprintf(p, sizeof p, "%s/%s.tf.spv", d, vs->hex); if (tc && (fo = fopen(p, "wb"))) { fwrite(tc, 4, tw, fo); fclose(fo); }
+                     snprintf(p, sizeof p, "%s/%s.tfc.spv", d, vs->hex); if (cc && (fo = fopen(p, "wb"))) { fwrite(cc, 4, cw, fo); fclose(fo); } } }
+    if (cc) { VkShaderModuleCreateInfo mi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = cw * 4, .pCode = cc };
+        if (!nrv.vkCreateShaderModule(N.dev, &mi, NULL, &e->m)) {
+            VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pr->pl,
+                .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = e->m, .pName = "main" } };
+            pthread_once(&g_pc_once, pcache_open);
+            uint64_t t0 = pso_clock();
+            if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &e->p)) e->p = VK_NULL_HANDLE;
+            pso_count(t0); } }
+    free(tc); free(cc);
+    if (e->p) NLOG("transform feedback: vertex %s's capture as compute made (%d inputs, %d streams)", vs->hex, f->nvf, f->nslot);
+    else NLOG("[RED] transform feedback: vertex %s's capture as compute %s: the vertex route for it", vs->hex, !tc ? "has no capture variant" : !cc ? "could not be made from it (a format or built-in it does not know)" : "was refused by the driver");
+    e->next = *head; *head = e;
+    pthread_mutex_unlock(&g_tfc_mu);
+    return e->p;
 }
 // a capture's program: its vertex shader alone (the capture runs only that stage; the fragment shader the game left bound made one capture many pipeline keys)
 nr_prog *nr_prog_of_vs(nr_shader *vs) { nr_shader *sh[6] = { vs, NULL, NULL, NULL, NULL, NULL }; return vs ? prog_for(sh) : NULL; }

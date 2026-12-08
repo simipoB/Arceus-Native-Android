@@ -8,6 +8,7 @@
 // target into its capture buffer at the right stride and offset (tf_repack.comp). The same route the old engine took (dm/gfx/nvn/tf_points.h), on nr's passes.
 //
 // On when: DM_NR_TF_POINTS=0 / 1 decides on any GPU; else when the driver has no vertex shader stores, or it is Arm's own driver (where they may write nothing).
+// Since the compute route (nr_tfc.c, the default on every GPU) it draws only the captures that route does not take, or all of them with DM_NR_TF_COMPUTE=0.
 #include "nr.h"
 #include "../nvn/tf_points_spv.h"
 #include <pthread.h>

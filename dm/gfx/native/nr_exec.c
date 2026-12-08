@@ -524,8 +524,29 @@ static nr_prog *cur_prog(void) {
     return S.prog;
 }
 
-// ---------- Transform feedback: a draw with rasterizer discard while capturing (Legends: Arceus / Z-A skin their characters so): the vertex shader's capture
-// variant stores its outputs into the bound buffers (spv_tf_variant), in an empty pass of its own; each buffer's write position moves on by what was captured ----------
+// The compute route (nr_tfc.c): the capture as one dispatch of the vertex shader's compute variant, outside any pass, between full barriers (the draws after it read the
+// buffers as vertex input); the vertex streams it reads bound as storage buffers. 0: not taken (a stream too many, a format or variant it cannot do): the vertex route
+static int tfc_capture(const p_draw *dw, nr_shader *vs, nr_prog *pr, const nr_pkey *k, const VkBuffer *tb, const VkDeviceSize *to, const VkDeviceSize *tr, const uint32_t *pc5) {
+    nr_tfc_fetch f; if (!nr_tfc_prep(k, &f)) return 0;
+    VkPipeline p = nr_tfc_pso(pr, &f); if (!p) return 0;
+    pass_end(); VkCommandBuffer cb = CB(); bar_full(cb);
+    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    uint32_t pc[16] = { 0 }; memcpy(pc, pc5, 5 * sizeof *pc); pc[5] = (uint32_t)dw->count; pc[6] = (uint32_t)dw->base_instance;
+    WR.n = 0; stage_writes(vs, 0, VK_NULL_HANDLE);
+    for (int b = 0; b < 4; b++) if (tb[b] && WR.n < NWMAX) { uint32_t nw = WR.n++; WR.bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
+        WR.w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &WR.bi[nw] }; }
+    for (int s = 0; s < f.nslot && WR.n < NWMAX; s++) { uint32_t nw = WR.n++; nr_tfc_vb(S.vbuf[f.stream[s]].address, &WR.bi[nw], &pc[7 + s]);
+        WR.w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = NR_TFC_VB + (uint32_t)s, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &WR.bi[nw] }; }
+    desc_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr);
+    nrv.vkCmdPushConstants(cb, pr->pl, pr->pcst, 0, sizeof pc, pc);
+    nrv.vkCmdDispatch(cb, ((uint32_t)dw->count + NR_TFC_LOCAL - 1) / NR_TFC_LOCAL, 1, 1);
+    bar_full(cb);
+    { static _Atomic int once; if (!once++) NLOG("transform feedback: first capture as compute (vertex %s, %d vertices)", vs->hex, dw->count); }
+    return 1;
+}
+// ---------- Transform feedback: a draw with rasterizer discard while capturing (Legends: Arceus / Z-A skin their characters so): as a dispatch of the vertex shader's
+// compute variant (tfc_capture above, the default); else the vertex shader's capture variant stores its outputs into the bound buffers (spv_tf_variant), in an empty
+// pass of its own (or as points, nr_tfp.c); each buffer's write position moves on by what was captured ----------
 static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     if (!dw || dw->ind || dw->mdi_cnt || dw->instances > 1 || dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLE_FAN || dw->prim == NVN_DRAW_PRIMITIVE_QUADS) {
         (void)di; NRED_ONCE(110, "a transform feedback draw that is indexed, indirect, instanced or a fan / quad list: not captured"); return; }
@@ -533,7 +554,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     nr_prog *pr = cur_prog(); if (!pr || !pr->sh[0] || !pr->tf) { NRED_ONCE(111, "transform feedback with a vertex shader that has no capture variant: not captured"); return; }
     nr_shader *vs = pr->sh[0];
     pr = nr_prog_of_vs(vs); if (!pr || !pr->tf) return;   // (the vertex stage alone: the bound fragment shader takes no part in a capture)
-    int tn = 0; if (nr_tfp_on() && !(tn = nr_tfp_fit(vs, dw->count))) return;   // (as points, nr_tfp.c: into tn targets)
+    int tn = 0;
     VkBuffer tb[4] = {0}; VkDeviceSize to[4] = {0}, tr[4] = {0}; uint32_t pc[5] = { (uint32_t)dw->first, 0, 0, 0, 0 };
     VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment ? N.props.limits.minStorageBufferOffsetAlignment : 256;
     for (int b = 0; b < 4; b++) { if (!vs->tf_stride[b]) continue;
@@ -551,6 +572,8 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
                                       k.stride[a.stream] = S.stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
+    if (nr_tfc_on() && tfc_capture(dw, vs, pr, &k, tb, to, tr, pc)) { for (int b = 0; b < 4; b++) if (tb[b]) S.tf_off[b] += (uint64_t)dw->count * vs->tf_stride[b]; return; }
+    if (nr_tfp_on() && !(tn = nr_tfp_fit(vs, dw->count))) return;   // (as points, nr_tfp.c: into tn targets)
     int cbnd = const_bind(&k, &vbm);
     if (tn) nr_tfp_key(&k, tn);
     VkPipeline pipe = nr_pso_get(&k); if (!pipe) return;
@@ -566,7 +589,7 @@ static void tf_draw(const p_draw *dw, const p_draw_idx *di) {
     for (int b = 0; b < 4; b++) if (tb[b] && WR.n < NWMAX) { uint32_t nw = WR.n++; WR.bi[nw] = (VkDescriptorBufferInfo){ tb[b], to[b], tr[b] };
         WR.w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = NR_TF_BIND + (uint32_t)b, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &WR.bi[nw] }; }
     dyn_fresh(); desc_bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr);
-    nrv.vkCmdPushConstants(cb, pr->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+    nrv.vkCmdPushConstants(cb, pr->pl, pr->pcst, 0, sizeof pc, pc);
     if (!tn) { VkViewport v = { 0, 0, 1, 1, 0, 1 }; VkRect2D sc = { { 0, 0 }, { 1, 1 } }; nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc); }   // (points: nr_tfp_begin set them)
     nrv.vkCmdSetDepthBias(cb, 0, 0, 0); float bc[4] = {0}; nrv.vkCmdSetBlendConstants(cb, bc);
     // (no stencil values: the capture pipeline has no stencil target, and setting them there is invalid, VUID 08608)

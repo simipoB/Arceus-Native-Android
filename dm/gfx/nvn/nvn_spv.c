@@ -639,6 +639,218 @@ uint32_t *spv_tf_points_variant(const uint32_t *code, size_t words, const int tf
     return o;
 }
 
+// Transform feedback capture as a compute shader (nr_tfc.c): spv_tf_variant's capture variant (code) made into a GLCompute entry point of local_x x 1 x 1
+//   invocations, so that a capture runs where every GPU can store into buffers. Compute storage writes are core Vulkan on every device; vertex shader stores
+//   (vertexPipelineStoresAndAtomics) are not: Arm's own Mali driver has none or writes nothing through them, which is why captures went as points there (nr_tfp.c).
+//   Invocation i stands for vertex first + i; past pc.count it returns at once. Every Input and Output variable becomes a Private one. The inputs are filled at the
+//   start of the entry function: built-ins from the invocation (VertexIndex = first + i, InstanceIndex / BaseInstance = pc.base_instance, BaseVertex = first,
+//   DrawIndex 0), each vertex attribute fetched from its vertex buffer, bound as storage buffer vb_binding0 + slot in set 0, and decoded by its Vulkan format as the
+//   vertex input stage would (vf[]: location, format, offset, stride, per instance, slot; zero: an attribute the draw left unbound, which reads the zero buffer; a
+//   location vf does not name reads 0 too). The outputs (Position and the rest) become plain values that the capture stores read before each return, so nothing
+//   is rasterized. Push constants { uint first; uint base[4]; uint count; uint base_instance; uint vbase[4]; uint pad[5]; } (64 bytes, spv_tf_variant's 20 at their
+//   start); vbase[s]: the byte of slot s's bound range where its vertex 0 starts. Each word read is clamped to the bound range (OpArrayLength) and may sit at any
+//   byte (two words combined). NULL if anything is not understood (a format or built-in it does not know, decoration groups, an entry point that is not a vertex
+//   shader): the caller keeps the vertex route for that capture
+typedef struct { uint32_t *w; size_t n, cap; int bad; } spv_wb;
+static void wb_put(spv_wb *b, const uint32_t *x, size_t k) {
+    if (b->n + k > b->cap) { size_t c = (b->cap + k) * 2 + 64; uint32_t *nw = realloc(b->w, 4 * c); if (!nw) { b->bad = 1; return; } b->w = nw; b->cap = c; }
+    memcpy(b->w + b->n, x, 4 * k); b->n += k;
+}
+#define WB(b, ...) do { uint32_t e_[] = { __VA_ARGS__ }; wb_put((b), e_, sizeof e_ / 4); } while (0)
+// a vertex format (its VkFormat value): bits a component (10: 2-10-10-10 packed, alpha 2), components, kind (0 unorm, 1 snorm, 2 uscaled, 3 sscaled, 4 uint,
+// 5 sint, 6 float); 0 when not one of these (sRGB, BGRA orders, 64-bit, B10G11R11: the vertex route then)
+static int tfc_fmt(uint32_t f, int *bits, int *nc, int *kind) {
+    static const uint16_t b8[4] = { 9, 16, 23, 37 }, b16[4] = { 70, 77, 84, 91 }, b32[4] = { 98, 101, 104, 107 };
+    for (int c = 0; c < 4; c++) {
+        if (f >= b8[c] && f < b8[c] + 6u) { *bits = 8; *nc = c + 1; *kind = (int)(f - b8[c]); return 1; }
+        if (f >= b16[c] && f < b16[c] + 7u) { *bits = 16; *nc = c + 1; *kind = (int)(f - b16[c]); return 1; }
+        if (f >= b32[c] && f < b32[c] + 3u) { *bits = 32; *nc = c + 1; *kind = 4 + (int)(f - b32[c]); return 1; } }
+    if (f >= 64 && f <= 69) { *bits = 10; *nc = 4; *kind = (int)(f - 64); return 1; }
+    return 0;
+}
+typedef struct {
+    uint32_t nb; spv_wb d, p;                  // next id; d: new types, constants and variables (before the first function); p: the entry function's prologue
+    uint32_t t[3], t_b, vec[3][5], glsl;        // scalars by class (0 float, 1 uint, 2 int), bool, vectors by class and size, the GLSL.std.450 import
+    uint32_t cv[48], cid[48], cty[48]; int nc;  // constants made (value, id, type)
+    int glsl_new;
+} tfc_ctx;
+static uint32_t tc_ty(tfc_ctx *c, int cls) {
+    if (!c->t[cls]) { c->t[cls] = c->nb++; if (cls == 0) WB(&c->d, 3u << 16 | OpTypeFloat, c->t[0], 32); else WB(&c->d, 4u << 16 | OpTypeInt, c->t[cls], 32, cls == 2 ? 1u : 0u); }
+    return c->t[cls];
+}
+static uint32_t tc_vec(tfc_ctx *c, int cls, int n) {
+    uint32_t s = tc_ty(c, cls); if (n <= 1) return s;
+    if (!c->vec[cls][n]) { c->vec[cls][n] = c->nb++; WB(&c->d, 4u << 16 | OpTypeVector, c->vec[cls][n], s, (uint32_t)n); }
+    return c->vec[cls][n];
+}
+static uint32_t tc_bool(tfc_ctx *c) { if (!c->t_b) { c->t_b = c->nb++; WB(&c->d, 2u << 16 | OpTypeBool, c->t_b); } return c->t_b; }
+static uint32_t tc_k(tfc_ctx *c, int cls, uint32_t bits) {   // a constant of a scalar class, by its bits
+    uint32_t ty = tc_ty(c, cls);
+    for (int i = 0; i < c->nc; i++) if (c->cv[i] == bits && c->cty[i] == ty) return c->cid[i];
+    uint32_t id = c->nb++; WB(&c->d, 4u << 16 | OpConstant, ty, id, bits);
+    if (c->nc < 48) { c->cv[c->nc] = bits; c->cid[c->nc] = id; c->cty[c->nc++] = ty; }
+    return id;
+}
+static uint32_t tc_cu(tfc_ctx *c, uint32_t v) { return tc_k(c, 1, v); }
+static uint32_t tc_cf(tfc_ctx *c, float f) { union { float f; uint32_t u; } x; x.f = f; return tc_k(c, 0, x.u); }
+static uint32_t tc_op1(tfc_ctx *c, uint32_t op, uint32_t ty, uint32_t a) { uint32_t id = c->nb++; WB(&c->p, 4u << 16 | op, ty, id, a); return id; }
+static uint32_t tc_op2(tfc_ctx *c, uint32_t op, uint32_t ty, uint32_t a, uint32_t b) { uint32_t id = c->nb++; WB(&c->p, 5u << 16 | op, ty, id, a, b); return id; }
+static uint32_t tc_op3(tfc_ctx *c, uint32_t op, uint32_t ty, uint32_t a, uint32_t b, uint32_t d) { uint32_t id = c->nb++; WB(&c->p, 6u << 16 | op, ty, id, a, b, d); return id; }
+enum { TOpLoad = 61, TOpStore = 62, TOpAccessChain = 65, TOpArrayLength = 68, TOpCompositeConstruct = 80, TOpCompositeExtract = 81, TOpConvertSToF = 111, TOpConvertUToF = 112,
+       TOpBitcast = 124, TOpIAdd = 128, TOpISub = 130, TOpIMul = 132, TOpFDiv = 136, TOpFMul = 133, TOpSelect = 169, TOpIEqual = 170, TOpULessThan = 176, TOpFOrdLessThan = 184,
+       TOpShr = 194, TOpShl = 196, TOpOr = 197, TOpAnd = 199, TOpSExtract = 202, TOpUExtract = 203, TOpExtInst = 12 };
+// the 32-bit word at byte a of a slot's range (any alignment: the two words around it combined; each index clamped to the range's last word)
+static uint32_t tc_word(tfc_ctx *c, uint32_t var, uint32_t len, uint32_t t_pu, uint32_t a) {
+    uint32_t u = tc_ty(c, 1), b = tc_bool(c), w[2];
+    uint32_t q = tc_op2(c, TOpShr, u, a, tc_cu(c, 2)), sh = tc_op2(c, TOpShl, u, tc_op2(c, TOpAnd, u, a, tc_cu(c, 3)), tc_cu(c, 3)), last = tc_op2(c, TOpISub, u, len, tc_cu(c, 1));
+    for (int k = 0; k < 2; k++) {
+        uint32_t qi = k ? tc_op2(c, TOpIAdd, u, q, tc_cu(c, 1)) : q, qc = tc_op3(c, TOpSelect, u, tc_op2(c, TOpULessThan, b, qi, len), qi, last), p = c->nb++;
+        WB(&c->p, 6u << 16 | TOpAccessChain, t_pu, p, var, tc_cu(c, 0), qc);
+        w[k] = tc_op1(c, TOpLoad, u, p); }
+    uint32_t lo = tc_op2(c, TOpShr, u, w[0], sh), hi = tc_op2(c, TOpShl, u, w[1], tc_op2(c, TOpISub, u, tc_cu(c, 32), sh)), cmb = tc_op2(c, TOpOr, u, lo, hi);
+    return tc_op3(c, TOpSelect, u, tc_op2(c, TOpIEqual, b, sh, tc_cu(c, 0)), w[0], cmb);   // (a shift by 32 is undefined: the aligned case takes the word itself)
+}
+// one attribute's value as the shader's input type (cls, vn components): its format's components decoded, the missing ones (0, 0, 0, 1). Normalized formats as
+// c * (1 / (2^b - 1)) (snorm: c * (1 / (2^(b-1) - 1)), at least -1), not the quotient itself: that is how Mesa's vertex fetch converts (lavapipe: the quotient
+// differed in the last bit from the vertex route for about half the values, t_tf_compute.sh; the product matches it bit for bit). A GPU's fixed-function fetch may
+// round the quotient instead: then the two routes differ by at most one unit in the last place there, far below anything a picture shows
+static uint32_t tc_fetch(tfc_ctx *c, const spv_vfetch *f, int cls, int vn, uint32_t idx, uint32_t vbase, uint32_t var, uint32_t len, uint32_t t_pu) {
+    int bits, nc, kind; if (!tfc_fmt(f->fmt, &bits, &nc, &kind)) return 0;
+    uint32_t u = tc_ty(c, 1), fl = tc_ty(c, 0), si = tc_ty(c, 2), comp[4] = { 0 }, wd[4] = { 0 };
+    uint32_t a = tc_op2(c, TOpIAdd, u, tc_op2(c, TOpIAdd, u, vbase, tc_op2(c, TOpIMul, u, idx, tc_cu(c, f->stride))), tc_cu(c, f->off));
+    for (int k = 0; k < vn && k < 4; k++) {
+        if (k >= nc) { comp[k] = tc_k(c, cls, cls == 0 ? (k == 3 ? 0x3f800000u : 0u) : (k == 3 ? 1u : 0u)); continue; }
+        int wi = bits == 32 ? k : bits == 16 ? k / 2 : 0, bo = bits == 32 ? 0 : bits == 16 ? 16 * (k & 1) : bits == 8 ? 8 * k : 10 * k, nbits = bits == 10 ? (k == 3 ? 2 : 10) : bits;
+        if (!wd[wi]) wd[wi] = tc_word(c, var, len, t_pu, wi ? tc_op2(c, TOpIAdd, u, a, tc_cu(c, 4u * (uint32_t)wi)) : a);
+        uint32_t w = wd[wi], v; int vc;
+        if (kind == 6 && bits == 32) { v = tc_op1(c, TOpBitcast, fl, w); vc = 0; }
+        else if (kind == 6) {   // half: GLSL.std.450 UnpackHalf2x16, the low half first
+            if (!c->glsl) { c->glsl = c->nb++; c->glsl_new = 1; }
+            uint32_t h2 = c->nb++; WB(&c->p, 6u << 16 | TOpExtInst, tc_vec(c, 0, 2), h2, c->glsl, 62 /* UnpackHalf2x16 */, w);
+            v = tc_op2(c, TOpCompositeExtract, fl, h2, bo ? 1u : 0u); vc = 0; }
+        else if (kind == 1 || kind == 3 || kind == 5) {   // signed: sign-extended
+            uint32_t s = tc_op1(c, TOpBitcast, si, w); if (nbits < 32) s = tc_op3(c, TOpSExtract, si, s, tc_cu(c, (uint32_t)bo), tc_cu(c, (uint32_t)nbits));
+            if (kind == 5) { v = s; vc = 2; }
+            else { v = tc_op1(c, TOpConvertSToF, fl, s); vc = 0;
+                   if (kind == 1) { uint32_t m1 = tc_cf(c, -1.0f); v = tc_op2(c, TOpFMul, fl, v, tc_cf(c, 1.0f / (float)((1u << (nbits - 1)) - 1)));   // (snorm, at least -1)
+                                    v = tc_op3(c, TOpSelect, fl, tc_op2(c, TOpFOrdLessThan, tc_bool(c), v, m1), m1, v); } } }
+        else { uint32_t x = nbits < 32 ? tc_op3(c, TOpUExtract, u, w, tc_cu(c, (uint32_t)bo), tc_cu(c, (uint32_t)nbits)) : w;
+            if (kind == 4) { v = x; vc = 1; }
+            else { v = tc_op1(c, TOpConvertUToF, fl, x); vc = 0; if (kind == 0) v = tc_op2(c, TOpFMul, fl, v, tc_cf(c, 1.0f / (float)((1u << nbits) - 1))); } }   // (unorm)
+        if (vc != cls) v = tc_op1(c, TOpBitcast, tc_ty(c, cls), v);   // (a format of another class than the input: its bits, as the integer-read variant does)
+        comp[k] = v; }
+    if (vn == 1) return comp[0];
+    uint32_t id = c->nb++; WB(&c->p, (uint32_t)(3 + vn) << 16 | TOpCompositeConstruct, tc_vec(c, cls, vn), id); for (int k = 0; k < vn; k++) wb_put(&c->p, &comp[k], 1);
+    return id;
+}
+uint32_t *spv_tf_compute(const uint32_t *code, size_t words, const spv_vfetch *vf, int nvf, uint32_t tf_binding0, uint32_t vb_binding0, uint32_t local_x, size_t *out_words) {
+    enum { OpExtInstImport = 11, OpMemoryModel = 14, OpCapability = 17, OpExtension = 10, OpMemberDecorate = 72, OpGroupDecorate = 74, OpGroupMemberDecorate = 75,
+           OpDecorateId = 332, OpDecorateString = 5632, OpMemberDecorateString = 5633, OpExecutionModeId = 331, OpFunction = 54, OpLabel = 248, OpLine = 8, OpNoLine = 317,
+           OpSelectionMerge = 247, OpBranchConditional = 250, OpReturn = 253, SC_PushConstant = 9 };
+    if (words < 5 || code[0] != 0x07230203u || nvf < 0 || nvf > 32 || !local_x) return NULL;
+    uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
+    int32_t *loc = malloc(sizeof(int32_t) * bound); uint32_t *bi = calloc(bound, 4), *ptee = calloc(bound, 4), *vty = calloc(bound, 4), *bind = calloc(bound, 4);
+    uint8_t *conv = calloc(bound, 1), *bist = calloc(bound, 1), *psc = calloc(bound, 1), *tyc = calloc(bound, 1);   // conv: 1 an Input variable, 2 an Output one; tyc: class + 1 | size << 4
+    uint32_t *res = NULL; tfc_ctx c; memset(&c, 0, sizeof c);
+    if (!loc || !bi || !ptee || !vty || !bind || !conv || !bist || !psc || !tyc) goto out;
+    for (uint32_t i = 0; i < bound; i++) loc[i] = -1;
+    uint32_t entry = 0, model = 99, first_label = 0, v_pc = 0, v_tf = 0, t_ui = 0; int fn_seen = 0, in_entry = 0, nentry = 0;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) goto out; const uint32_t *x = code + i;
+        if (op == OpGroupDecorate || op == OpGroupMemberDecorate) goto out;
+        else if (op == OpEntryPoint && n >= 3) { nentry++; if (!entry) { entry = x[2]; model = x[1]; } }
+        else if (op == OpExtInstImport && n >= 3 && !strncmp((const char *)(x + 2), "GLSL.std.450", 4 * (n - 2))) c.glsl = x[1];
+        else if (op == OpDecorate && n >= 4 && x[1] < bound) { if (x[2] == DecLocation) loc[x[1]] = (int32_t)x[3]; else if (x[2] == DecBuiltIn) bi[x[1]] = x[3] + 1; else if (x[2] == DecBinding) bind[x[1]] = x[3] + 1; }
+        else if (op == OpMemberDecorate && n >= 5 && x[1] < bound && x[3] == DecBuiltIn) bist[x[1]] = 1;
+        else if (op == OpTypeFloat && n >= 3 && x[2] == 32) { if (!c.t[0]) c.t[0] = x[1]; if (x[1] < bound) tyc[x[1]] = 1 | 1 << 4; }
+        else if (op == OpTypeInt && n >= 4 && x[2] == 32) { int k = x[3] ? 2 : 1; if (!c.t[k]) c.t[k] = x[1]; if (x[1] < bound) tyc[x[1]] = (uint8_t)((k + 1) | 1 << 4); }
+        else if (op == OpTypeBool && n >= 2) { if (!c.t_b) c.t_b = x[1]; }
+        else if (op == OpTypeVector && n >= 4 && x[1] < bound && x[2] < bound && tyc[x[2]] && x[3] >= 2 && x[3] <= 4) { int k = (tyc[x[2]] & 15) - 1; if (!c.vec[k][x[3]]) c.vec[k][x[3]] = x[1]; tyc[x[1]] = (uint8_t)((k + 1) | x[3] << 4); }
+        else if (op == OpTypePointer && n >= 4 && x[1] < bound) { ptee[x[1]] = x[3]; psc[x[1]] = (uint8_t)(x[2] + 1); }
+        else if (op == OpVariable && n >= 4 && x[2] < bound && !fn_seen) { vty[x[2]] = x[1] < bound ? ptee[x[1]] : 0;
+            if (x[3] == SC_Input) conv[x[2]] = 1; else if (x[3] == SC_Output) conv[x[2]] = 2; else if (x[3] == SC_PushConstant) v_pc = x[2];
+            else if (bind[x[2]] > tf_binding0 && bind[x[2]] <= tf_binding0 + 4 && !v_tf) { v_tf = x[2]; t_ui = x[1]; } }
+        else if (op == OpFunction && n >= 3) { fn_seen = 1; in_entry = x[2] == entry; }
+        else if (op == OpLabel && in_entry && !first_label) first_label = x[1];
+        i += n; }
+    if (!entry || model != 0 || nentry != 1 || !first_label || !v_pc || !v_tf || !c.t[1]) goto out;   // (one vertex entry point, the capture variant's push constants and buffers)
+    uint32_t t_pcs = 0; { const uint32_t *p = NULL;
+        for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i; if (op == OpVariable && n >= 4 && x[2] == v_pc) { p = x; break; } i += n; }
+        if (!p || p[1] >= bound) goto out;
+        t_pcs = ptee[p[1]]; }
+    { const uint32_t *s = def_of(code, words, t_pcs); if (!s || (s[0] & 0xffff) != OpTypeStruct || (s[0] >> 16) != 7) goto out; }   // (spv_tf_variant's: 5 uints)
+    uint32_t sc = psc[t_ui] ? psc[t_ui] - 1u : 0, t_psbs = t_ui; if (sc != SC_StorageBuffer && sc != SC_Uniform) goto out;
+    int pre14 = code[1] < 0x00010400u;
+    c.nb = bound;
+    // the new types, variables and the prologue
+    uint32_t u = tc_ty(&c, 1), t_ppu = c.nb++, t_pu = c.nb++, t_v3u = tc_vec(&c, 1, 3), t_piv = c.nb++, v_gid = c.nb++, v_vb[4] = { 0 }, nslot = 0;
+    WB(&c.d, 4u << 16 | OpTypePointer, t_ppu, SC_PushConstant, u); WB(&c.d, 4u << 16 | OpTypePointer, t_pu, sc, u);
+    WB(&c.d, 4u << 16 | OpTypePointer, t_piv, SC_Input, t_v3u); WB(&c.d, 4u << 16 | OpVariable, t_piv, v_gid, SC_Input);
+    for (int i = 0; i < nvf; i++) if (!vf[i].zero) { if (vf[i].slot >= 4) goto out; if (vf[i].slot + 1u > nslot) nslot = vf[i].slot + 1u; }
+    for (uint32_t s = 0; s < nslot; s++) { v_vb[s] = c.nb++; WB(&c.d, 4u << 16 | OpVariable, t_psbs, v_vb[s], sc); }
+    uint32_t l0 = c.nb++, lret = c.nb++;
+    #define PCW(k) tc_op1(&c, TOpLoad, u, tc_op2(&c, TOpAccessChain, t_ppu, v_pc, tc_cu(&c, (k))))
+    uint32_t g = tc_op1(&c, TOpLoad, t_v3u, v_gid), gx = tc_op2(&c, TOpCompositeExtract, u, g, 0), cnt = PCW(5u);
+    uint32_t inr = tc_op2(&c, TOpULessThan, tc_bool(&c), gx, cnt);
+    WB(&c.p, 3u << 16 | OpSelectionMerge, first_label, 0); WB(&c.p, 4u << 16 | OpBranchConditional, inr, first_label, lret);
+    WB(&c.p, 2u << 16 | OpLabel, lret); WB(&c.p, 1u << 16 | OpReturn); WB(&c.p, 2u << 16 | OpLabel, first_label);
+    uint32_t first = PCW(0u), vx = tc_op2(&c, TOpIAdd, u, gx, first), binst = PCW(6u), vbase[4] = { 0 }, len[4] = { 0 };
+    for (uint32_t s = 0; s < nslot; s++) { vbase[s] = PCW(7u + s); len[s] = tc_op2(&c, TOpArrayLength, u, v_vb[s], 0); }
+    #undef PCW
+    for (uint32_t v = 0; v < bound && !c.p.bad; v++) { if (conv[v] != 1) continue;
+        uint32_t ty = vty[v], tc = ty < bound ? tyc[ty] : 0; int cls = (tc & 15) - 1, vn = tc >> 4;
+        if (bi[v]) {   // built-in inputs: from the invocation
+            uint32_t b = bi[v] - 1, val = b == 42 ? vx : b == 43 || b == 4425 ? binst : b == 4424 ? first : b == 4426 ? tc_cu(&c, 0) : 0;
+            if (!val || vn != 1 || cls < 1) goto out;
+            if (cls == 2) val = tc_op1(&c, TOpBitcast, tc_ty(&c, 2), val);
+            WB(&c.p, 3u << 16 | TOpStore, v, val); continue; }
+        if (loc[v] < 0) goto out;
+        const spv_vfetch *f = NULL; for (int i = 0; i < nvf; i++) if (vf[i].loc == (uint32_t)loc[v]) f = &vf[i];
+        uint32_t val = 0;
+        if (f && !f->zero) { if (cls < 0 || vn < 1) goto out; val = tc_fetch(&c, f, cls, vn, f->inst ? binst : vx, vbase[f->slot], v_vb[f->slot], len[f->slot], t_pu); if (!val) goto out; }
+        else { if (!ty) goto out; val = c.nb++; WB(&c.d, 3u << 16 | OpConstantNull, ty, val); }   // (unbound: zeros, as the zero buffer gives)
+        WB(&c.p, 3u << 16 | TOpStore, v, val); }
+    if (c.d.bad || c.p.bad) goto out;
+    // the copy
+    spv_wb o = { 0 }; wb_put(&o, code, 5);
+    int typed = 0, decorated = 0, em_done = 0, ep_done = 0, at_first = 0, pro_done = 0; in_entry = 0;
+    for (size_t i = 5; i < words && !o.bad;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i; i += n;
+        if (op == OpMemoryModel && c.glsl_new) { uint32_t s[4] = { 0 }; memcpy(s, "GLSL.std.450", 12); WB(&o, 6u << 16 | OpExtInstImport, c.glsl, s[0], s[1], s[2], s[3]); }
+        if (ep_done && !em_done && op != OpEntryPoint) { em_done = 1; WB(&o, 6u << 16 | OpExecutionMode, entry, 17 /* LocalSize */, local_x, 1, 1); }
+        if (op == OpEntryPoint && x[2] == entry) {   // GLCompute; the interface: before SPIR-V 1.4 Input / Output variables only (now the invocation id alone), from 1.4 every global used
+            size_t at = o.n; uint32_t k = 3; while (k < n && !(((x[k] >> 24) == 0) || ((x[k] >> 16 & 0xff) == 0) || ((x[k] >> 8 & 0xff) == 0) || ((x[k] & 0xff) == 0))) k++;
+            k++; if (k > n) goto out_o;
+            wb_put(&o, x, k); o.w[at + 1] = 5 /* GLCompute */;
+            if (!pre14) { wb_put(&o, x + k, n - k); for (uint32_t s = 0; s < nslot; s++) wb_put(&o, &v_vb[s], 1); }
+            wb_put(&o, &v_gid, 1); o.w[at] = (uint32_t)(o.n - at) << 16 | OpEntryPoint; ep_done = 1; continue; }
+        if ((op == OpExecutionMode || op == OpExecutionModeId) && n >= 2 && x[1] == entry) continue;   // (a vertex shader's modes: none applies to compute)
+        if ((op == OpDecorate || op == OpDecorateId || op == OpDecorateString) && n >= 2 && x[1] < bound && (conv[x[1]] || bist[x[1]])) continue;   // (locations, built-ins, Block of gl_PerVertex)
+        if ((op == OpMemberDecorate || op == OpMemberDecorateString) && n >= 2 && x[1] < bound && bist[x[1]]) continue;
+        if (!decorated && op >= 19 && op <= 39) {   // the first type: annotations end here
+            decorated = 1;
+            WB(&o, 4u << 16 | OpDecorate, v_gid, DecBuiltIn, 28 /* GlobalInvocationId */);
+            for (uint32_t s = 0; s < nslot; s++) { WB(&o, 4u << 16 | OpDecorate, v_vb[s], DecDescriptorSet, 0); WB(&o, 4u << 16 | OpDecorate, v_vb[s], DecBinding, vb_binding0 + s); WB(&o, 3u << 16 | OpDecorate, v_vb[s], 24 /* NonWritable */); }
+            for (uint32_t m = 5; m < 16; m++) WB(&o, 5u << 16 | OpMemberDecorate, t_pcs, m, 35 /* Offset */, 4 * m);
+        }
+        if (op == OpTypeStruct && x[1] == t_pcs) { WB(&o, 18u << 16 | OpTypeStruct, t_pcs); for (int m = 0; m < 16; m++) wb_put(&o, &u, 1); continue; }
+        if (op == OpTypePointer && n >= 4 && (x[2] == SC_Input || x[2] == SC_Output)) { WB(&o, 4u << 16 | OpTypePointer, x[1], SC_Private, x[3]); continue; }
+        if (op == OpVariable && n >= 4 && x[2] < bound && conv[x[2]] && !typed) { wb_put(&o, x, n); o.w[o.n - n + 3] = SC_Private; continue; }
+        if (op == OpFunction && !typed) { typed = 1; wb_put(&o, c.d.w, c.d.n); }
+        if (op == OpFunction && n >= 3) { in_entry = x[2] == entry; at_first = 0; }
+        if (in_entry && !pro_done) {
+            if (op == OpLabel && x[1] == first_label) { WB(&o, 2u << 16 | OpLabel, l0); at_first = 1; continue; }   // (the entry block gets a label of its own: the original one now heads the rest)
+            if (at_first && op != OpVariable && op != OpLine && op != OpNoLine) { wb_put(&o, c.p.w, c.p.n); pro_done = 1; } }
+        wb_put(&o, x, n);
+    }
+    if (o.bad || !typed || !decorated || !pro_done || !em_done) goto out_o;
+    o.w[3] = c.nb; *out_words = o.n; res = o.w; o.w = NULL;
+out_o:
+    free(o.w);
+out:
+    free(loc); free(bi); free(ptee); free(vty); free(bind); free(conv); free(bist); free(psc); free(tyc); free(c.d.w); free(c.p.w);
+    return res;
+}
+#undef WB
+
 // Storage images without a format that the shader writes / reads need StorageImageWriteWithoutFormat / StorageImageReadWithoutFormat, which the translator does not always
 // declare (Pokémon Legends: Arceus compute shaders: spirv-val error on OpImageWrite; a strict driver may refuse the module). A copy with the missing ones added; NULL if none is missing
 uint32_t *spv_image_caps(const uint32_t *code, size_t words, size_t *out_words) {
