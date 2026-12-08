@@ -387,8 +387,10 @@ int gr_vk_hoist_ok(const gr_draw_state *S, const gr_bindings *B, int carried) {
 // A colour target the pass's first draw covers whole is not loaded (DM_GR_LOADSKIP=1, opt-in; 2: cleared to magenta instead, a PC test of the rule on the goldens).
 //   Decided at the begin from that draw itself (passes begin at their first draw): filled triangles, 3 to 6 vertices, one instance, not indirect, no tessellation
 //   or geometry, no culling, viewport and scissor over the whole target, no depth / stencil test, no blend, logic op or alpha to coverage, every channel written,
-//   no discard in the fragment shader, one sample. Not proven: a vertex shader can still place those vertices inside the target (hence opt-in), and a draw the
-//   renderer then leaves out (a pipeline not ready) leaves the target undefined
+//   no discard in the fragment shader, one sample. Not proven: a vertex shader can still place those vertices inside the target (hence opt-in).
+//   The target is cleared to zero rather than left undefined (DONT_CARE): on a tiler a clear reads no memory either, and a first draw the renderer leaves out
+//   (its pipeline still being made, nr_shader.c async) then shows black for that frame, not whatever the memory held.
+//   (Note: quality_tier.h sets DM_GR_LOADSKIP=1 on every tier since 12-07; this rule replaced the learnt one on 12-08.)
 static uint8_t ld_cover(void) {
     const gr_draw_state *S = NX.S; const p_draw *dw = NX.dw; const p_draw_idx *di = NX.di; if (!S || (!dw && !di)) return 0;
     int prim = dw ? dw->prim : di->prim, cnt = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances; if (!inst) inst = 1;
@@ -512,7 +514,7 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
     if (ldskip_mode()) { uint8_t cov = ld_cover();
         for (int i = 0; i < P.ncolor; i++) if ((cov >> i & 1) && ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { g_ld_skipped++;
             { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_LOADSKIP_LOG") != NULL; if (lg) NLOG("[gr] load left out: pass %d slot %d %ux%u fmt %u", P.pidx, i, P.aw[i], P.ah[i], P.cfmt[i]); }
-            if (ldskip_mode() == 2) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(P.cfmt[i], (const float[4]){ 1, 0, 1, 1 }); } else ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; } }
+            ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(P.cfmt[i], ldskip_mode() == 2 ? (const float[4]){ 1, 0, 1, 1 } : (const float[4]){ 0, 0, 0, 0 }); } }
     for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) nr_img_read(P.ax[i]);   // (loaded: what drew it before is needed)
     // tile levers (store NONE, render area): from this place's table and the op beginning the pass, unless a restart could lose depth
     P.none_m = 0; P.wr_m = 0; P.shrunk = 0; memset(P.u, 0, sizeof P.u); P.ar[0] = P.ar[1] = 0; P.ar[2] = (int32_t)P.w; P.ar[3] = (int32_t)P.h;
