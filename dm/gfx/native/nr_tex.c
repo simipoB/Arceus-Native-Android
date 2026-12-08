@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <math.h>   // (log2f: the mip bias under the resolution scale)
 
 static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -259,6 +260,7 @@ nr_img *nr_img_for(const tex_t *t) {
 //   memory only growing (#422: a 4 GB phone closed by Android after a while). Only plain textures: never a render target, an image the GPU wrote, a
 //   resolution-scaled one or its twin (other parts keep pointers to those); their memory goes to the grave (freed some frames later)
 void nr_grave_add(int kind, uint64_t h, uint64_t h2);   // (below: freed some frames later)
+static void pre_used(nr_img *x);   // (below: an image uploaded ahead and never drawn gives its bytes back to the worker's budget)
 void nr_tex_pool_gone(const void *base, uint64_t size) {
     if (!N.dev || !size) return;
     uint64_t freed = 0, kept = 0; int n = 0;
@@ -268,6 +270,7 @@ void nr_tex_pool_gone(const void *base, uint64_t size) {
         if (!(x->mem >= lo && x->mem < hi)) { pp = &x->next; continue; }
         if (x->gpu || x->elig || x->twin_img || (x->scaled && !x->drop) || (x->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) && x->wr_p) { kept++; pp = &x->next; continue; }
         pre_wait_locked(x);
+        pre_used(x);   // (uploaded ahead, never drawn, now gone: before 12-08 its bytes stayed on the budget for good and later areas' textures went to their first draw)
         *pp = x->next;
         if (x->img) nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
         for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
@@ -447,7 +450,7 @@ static uint64_t pre_budget(void) {
     static uint64_t b; if (b) return b;
     const char *e = getenv("DM_NR_PREUPLOAD_MB"); long mb = e ? atol(e) : 0;
     if (!e || mb <= 0) { long kb = 0; FILE *f = fopen("/proc/meminfo", "r"); char ln[128]; while (f && fgets(ln, sizeof ln, f)) if (sscanf(ln, "MemTotal: %ld kB", &kb) == 1) break; if (f) fclose(f);
-        double gb = kb / 1048576.0; mb = gb >= 11.0 ? 512 : gb >= 7.0 ? 256 : 96; }
+        double gb = kb / 1048576.0; mb = gb >= 9.5 ? 512 : gb >= 6.8 ? 256 : 96; }   // (MemTotal is under the sold size: a 12 GB S25+ reports 10.7 GiB, 8 GB phones 7.2-7.5)
     b = (uint64_t)mb << 20; NLOG("packaged textures: up to %ld MB uploaded ahead and not drawn yet", mb); return b;
 }
 static void pre_used(nr_img *x) { uint64_t n = __atomic_exchange_n(&x->pre_bytes, 0, __ATOMIC_RELAXED); if (n) __atomic_sub_fetch(&g_pre_unused, n, __ATOMIC_RELAXED); }
@@ -606,7 +609,7 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
 // x: the registration's image once nr_img_for found it (images are never dropped, so it holds until the ID is registered again; gen tells a store that raced a new registration)
 typedef struct { int ok, has_v; tex_t t; view_t v; nr_img *x; uint32_t gen; } treg_t;
 static treg_t *g_treg; static int g_ntreg;
-typedef struct { int ok; samp_par p; VkSampler s, sn; } sreg_t;
+typedef struct { int ok; samp_par p; VkSampler s, sn; float sb; } sreg_t;   // (sb: the scale bias s / sn were made with)
 static sreg_t *g_sreg; static int g_nsreg;
 void nr_reg_tex(int id, const tex_t *t, const view_t *v) {
     nr_init();
@@ -660,6 +663,14 @@ static VkSamplerAddressMode wrapm(int w) {
                  case 4: case 5: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; case 6: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; }
     return VK_SAMPLER_ADDRESS_MODE_REPEAT;
 }
+// Mip bias while the 3D is drawn under 100 % (DM_NR_RES_SCALE, auto included): log2(scale) on mip-mapped linear samplers, so textures keep the sharpness of the
+//   full resolution instead of a level picked for the smaller target (75 %: -0.42). Quantized to 1/8 so a scale step remakes samplers once. Not for shadow
+//   compares or min/max reductions. DM_NR_RES_MIPBIAS=0: the game's bias alone
+static float samp_scale_bias(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_RES_MIPBIAS"); on = !(e && !strcmp(e, "0")); }
+    if (!on) return 0; float f = nr_res_scale(); if (!(f > 0) || f >= 0.999f) return 0;
+    float b = log2f(f); if (b < -1) b = -1; return roundf(b * 8) / 8;
+}
 static VkSampler samp_make(const samp_par *p, int nearest) {
     VkSamplerCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     ci.magFilter = p->magf && !nearest ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -670,7 +681,8 @@ static VkSampler samp_make(const samp_par *p, int nearest) {
     //   (VUID-VkSamplerCreateInfo-maxLod-01973); passing the game's values unchanged left the result to the driver. NaN reads as 0
     { float lo = p->lod_min > 0 ? p->lod_min : 0, hi = p->lod_max > lo ? p->lod_max : lo;
       if (p->minf <= 1) { hi = 0.25f; if (lo > hi) lo = hi; }
-      ci.minLod = lo; ci.maxLod = hi; } ci.mipLodBias = p->lod_bias;   // (no mip filter: the base level only)
+      ci.minLod = lo; ci.maxLod = hi; } ci.mipLodBias = p->lod_bias;
+    if (p->minf >= 4 && !nearest && !p->cmp_mode && !p->reduction) ci.mipLodBias += samp_scale_bias();   // (no mip filter: the base level only)
     // anisotropic filtering capped at 8x (DM_VK_MAX_ANISO, as the older engine): past 8x the texture units fetch far more at glancing angles for little to see
     { static float cap = -1; if (cap < 0) { const char *e = getenv("DM_VK_MAX_ANISO"); cap = e ? (float)atof(e) : 8.0f; if (cap < 1) cap = 1; }
       float want = p->aniso > cap ? cap : p->aniso;
@@ -693,7 +705,9 @@ static VkSampler samp_make(const samp_par *p, int nearest) {
 }
 VkSampler nr_samp(int id, int nearest) {
     VkSampler s = VK_NULL_HANDLE; pthread_mutex_lock(&g_tmu);
-    if (id >= 0 && id < g_nsreg && g_sreg[id].ok) { sreg_t *e = &g_sreg[id]; VkSampler *p = nearest ? &e->sn : &e->s; if (!*p) *p = samp_make(&e->p, nearest); s = *p; }
+    if (id >= 0 && id < g_nsreg && g_sreg[id].ok) { sreg_t *e = &g_sreg[id]; float sb = samp_scale_bias();
+        if (sb != e->sb) { e->s = e->sn = VK_NULL_HANDLE; e->sb = sb; }   // (the scale moved: made again; the old ones are kept, a pending draw may hold them)
+        VkSampler *p = nearest ? &e->sn : &e->s; if (!*p) *p = samp_make(&e->p, nearest); s = *p; }
     pthread_mutex_unlock(&g_tmu); return s;
 }
 

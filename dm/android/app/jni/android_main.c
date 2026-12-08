@@ -1094,6 +1094,12 @@ static int g_heat_st = -1; static float g_heat_hr = -1.0f;   // the last check's
 static int heat_now(int saver, float cs, int *calm) {
     static heat_trig h; static int was; static uint64_t said;
     int sus = heat_sustain(), st = g_th_st(g_th_mgr); float hr = th_headroom(sus ? 0 : 10);
+    // Under the native renderer a GPU clock limit of 25 % or more is not heat by itself (12-08): the S25+ holds 44 % on a cool phone at 30 fps (the power policy,
+    //   thermal status 0), and the 720p step it took cut Shield to 65 % in the middle of a load and never came back (calm wants 90 %). The native renderer's
+    //   automatic resolution already steps down when the GPU's time is over its budget; the status, the headroom and a limit under 25 % still count.
+    //   DM_HEAT_CAP_NATIVE=1: the limit counts as before
+    { static int keep = -1; if (keep < 0) { const char *e = getenv("DM_HEAT_CAP_NATIVE"); const char *r = getenv("DM_RENDERER"); keep = (e && !strcmp(e, "1")) || !(r && !strcmp(r, "native")); }
+      if (!keep && cs >= 0.25f) cs = 1.0f; }
     int why = heat_check(&h, st, hr, cs, saver, sus, calm);
     g_heat_st = st; g_heat_hr = hr == hr ? hr : -1.0f;
     // the automatic resolution's budget (nr_tex.c nr_res_heat): full under 0.7 of the headroom, down to 70 % at 0.95; no headroom here: 85 % from status light.

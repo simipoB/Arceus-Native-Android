@@ -134,6 +134,7 @@ int nr_fps_target(void);
 static vk_pacer g_vkp; static uint64_t g_refresh, g_pid;
 static PFN_vkGetRefreshCycleDurationGOOGLE p_refresh; static PFN_vkGetPastPresentationTimingGOOGLE p_past;
 static struct { uint64_t last_log, n, uneven, pauses, sum, nsum, prev; } PS;
+_Atomic uint64_t g_nr_shown_total, g_nr_uneven_total;   // (running totals of the same: nr_tex.c nr_res_frame steps the scale down for uneven frames)
 extern int dm_fps_live __attribute__((weak));   // (loader.c: the live target the in-game menu switches)
 static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 uint64_t nr_display_refresh_ns(void) { return g_refresh; }   // (nvn_vk.c dm_display_refresh_ns under the native renderer: the game's vsync timer follows the display)
@@ -158,6 +159,27 @@ static uint64_t want_frame_ns(void) {
     int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
     return 1000000000ull / (uint64_t)(fps > 0 ? fps : 30);
 }
+// The gate's phase from what the frames did (12-08): the present thread notes each frame's fence at its gate (busy: the GPU not done when the frame is handed
+//   over, so it can miss its refresh). Every 60 presents: over 10 % busy with over 5 % of the frames shown unevenly (nr_api.c display timing) moves the grid one
+//   refresh later; a clean window (none busy, under 1 % uneven) after the hold tries one refresh earlier (less delay), and a failed try doubles the hold
+//   (20 s .. 320 s). Within the frame's interval only (at most k-1 refreshes later than the grid's start). No queue is added. DM_NR_PACE_PHASE=0: off
+static _Atomic int g_pace_shift; static uint64_t g_gate_r;   // (g_gate_r: the refresh the last gate used, for the present job)
+static void pace_phase_note(int busy, uint64_t iv, uint64_t r) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_PACE_PHASE"); on = !(e && !strcmp(e, "0")); }
+    if (!on || !r || iv < 2 * r) return;
+    static int n, nb, net, probing; static uint64_t sh0, un0, hold_ns = 20000000000ull, hold_until;
+    n++; nb += busy; if (n < 60) return;
+    uint64_t sh = atomic_load(&g_nr_shown_total), un = atomic_load(&g_nr_uneven_total), ds = sh - sh0, du = un - un0, now = mono(); sh0 = sh; un0 = un;
+    int k = (int)(iv / r), bad = nb * 10 > n && du * 20 > ds, clean = nb == 0 && du * 100 <= ds;
+    if (bad && net < k - 1) { atomic_fetch_add(&g_pace_shift, 1); net++;
+        if (probing) { hold_ns = hold_ns * 2 > 320000000000ull ? 320000000000ull : hold_ns * 2; probing = 0; }
+        hold_until = now + hold_ns;
+        NLOG("frame pacing (vsync): %d of %d frames' GPU busy at the gate, %llu of %llu shown unevenly: the grid a refresh later (%d)", nb, n, (unsigned long long)du, (unsigned long long)ds, net); }
+    else if (clean && net > 0 && now >= hold_until) { atomic_fetch_add(&g_pace_shift, -1); net--; probing = 1; hold_until = now + hold_ns;
+        NLOG("frame pacing (vsync): a clean %d frames: the grid a refresh earlier (%d), less delay", n, net); }
+    else if (clean) probing = 0;
+    n = nb = 0;
+}
 static uint64_t vsync_gate(uint64_t *iv_out) {
     uint64_t now = mono(), vs = 0, r = 0;
     if (!nr_vsync_get(&vs, &r) || !r) { r = 16666667ull; vs = 0; }
@@ -167,7 +189,7 @@ static uint64_t vsync_gate(uint64_t *iv_out) {
     //   DM_NR_PACE_GATE_US: microseconds after that vsync (kept under a refresh)
     static int64_t geps = -1; if (geps < 0) { const char *e = getenv("DM_NR_PACE_GATE_US"); geps = e && *e ? (int64_t)strtoll(e, NULL, 10) * 1000 : 1000000; if (geps < 0) geps = 0;
         NLOG("frame pacing (vsync): hand-over %.1f ms after the vsync before the frame's place", geps / 1e6); }
-    uint64_t iv = k * r, eps = (uint64_t)geps + 500000ull < r ? (uint64_t)geps : r - 500000ull; *iv_out = iv;
+    uint64_t iv = k * r, eps = (uint64_t)geps + 500000ull < r ? (uint64_t)geps : r - 500000ull; *iv_out = iv; g_gate_r = r;
     if (k < 2) return 0;   // (the display's own rate: FIFO paces it)
     uint64_t t = VG.tgt ? VG.tgt + iv : 0;
     if (t && vs) { int64_t m = ((int64_t)(t - vs) + (int64_t)r / 2) / (int64_t)r; t = vs + (uint64_t)(m * (int64_t)r); }   // (on a vsync the display reported: no drift)
@@ -175,10 +197,17 @@ static uint64_t vsync_gate(uint64_t *iv_out) {
     // first it could make, so a later frame that comes up to an interval late (the game's own work, 40-60 ms frames on the S25+) still makes its place and the
     // screen does not show the hitch. Costs an interval of input delay. DM_NR_PACE_LEAD=0: the first place it can make, no lead.
     static int lead = -1; if (lead < 0) { const char *e = getenv("DM_NR_PACE_LEAD"); lead = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "2") ? 2 : 1; }
-    if (!t || t - r + eps < now) {   // late (or the first): the first place it can still make, plus the lead
+    // the phase controller's step (present thread, pace_phase_note): the grid one refresh later or earlier
+    { int sh = atomic_exchange(&g_pace_shift, 0); if (sh && t) t += (uint64_t)((int64_t)sh * (int64_t)r); }
+    // A late frame keeps the grid's phase (12-08): it skips whole intervals. Before, it took the first refresh it could still make, so each hitch picked
+    //   the phase by chance: one with the GPU done at the gate (even, an interval of extra delay) or one where it was still busy (30-65 % of the frames a
+    //   refresh late), flipping at 100-150 ms hitches either way (S25+ Shield, 12-08). The phase is the controller's. DM_NR_PACE_KEEPPHASE=0: as before
+    static int keep = -1; if (keep < 0) { const char *e = getenv("DM_NR_PACE_KEEPPHASE"); keep = !(e && !strcmp(e, "0")); }
+    if (t && keep && t - r + eps < now) { VG.late++; while (t - r + eps < now) t += iv; }
+    else if (!t || t - r + eps < now) {   // late (or the first): the first place it can still make, plus the lead
         if (t) VG.late++;
         uint64_t base = vs ? vs : now; t = base + ((now + r - eps - base) / r + 1) * r; while (t - r + eps < now) t += r;
-        if (lead == 2 || (lead && !VG.tgt)) t += iv; }   // (DM_NR_PACE_LEAD=2: the lead again after every late frame; on the S25+ (Shield Route 4, 12-04) a late frame in the load left play
+        if (lead == 2 || (lead && !VG.tgt && !keep)) t += iv; }   // (no start lead while the phase is kept: it would stay as an interval of delay until a hitch)   // (DM_NR_PACE_LEAD=2: the lead again after every late frame; on the S25+ (Shield Route 4, 12-04) a late frame in the load left play
                                                          //   with ~15 ms at the gate instead of ~30, and a 19-21 ms GPU frame then missed its refresh 5-13 % of the time)
         // (the lead once, when the grid starts: after a late frame the first place it can make, no lead again: a restart then shows a 3-4 refresh gap, not 5 (scratchpad sim/gate2.c))
     VG.tgt = t;
@@ -221,7 +250,7 @@ static void pl_log(uint64_t now) {
     PL.last = now; pthread_mutex_unlock(&PL.mu);
     NLOG("%s", b);
 }
-typedef struct { uint32_t idx; VkSemaphore sem; int timed; VkPresentTimeGOOGLE pt; uint64_t gate; VkFence f; } pjob;
+typedef struct { uint32_t idx; VkSemaphore sem; int timed; VkPresentTimeGOOGLE pt; uint64_t gate; VkFence f; uint64_t iv, r; } pjob;
 static struct { pjob q[8]; int head, tail, busy, lost, started, on; pthread_mutex_t mu; pthread_cond_t cv; } PT = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 static void *present_main(void *a) {
     (void)a;
@@ -244,7 +273,11 @@ static void *present_main(void *a) {
         VkPresentTimesInfoGOOGLE pti = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &j.pt };
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = j.timed ? &pti : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &j.sem, .swapchainCount = 1, .pSwapchains = &W.sc, .pImageIndices = &j.idx };
         VkResult r = VK_ERROR_OUT_OF_DATE_KHR;
-        if (!PT.lost && pl_on() && j.f) { int busy = nrv.vkGetFenceStatus(N.dev, j.f) != VK_SUCCESS; pl_add(8, busy); if (busy) { uint64_t w0 = mono(); nrv.vkWaitForFences(N.dev, 1, &j.f, VK_TRUE, 100000000ull); pl_add(9, (mono() - w0) / 1e6); } }   // (DM_NR_PRESENTLOG: the frame's GPU work still running at its present? busy = fraction, gpuw = the wait for it)
+        // the GPU at the gate: the phase controller's input; the present log records it, and waits for the frame only with DM_NR_PRESENTLOG_WAIT=1 (before 12-08
+        //   it always waited, so every logged run paced differently from a player's)
+        if (!PT.lost && j.f && j.gate) pace_phase_note(nrv.vkGetFenceStatus(N.dev, j.f) != VK_SUCCESS, j.iv, j.r);
+        static int plw = -1; if (plw < 0) { const char *e = getenv("DM_NR_PRESENTLOG_WAIT"); plw = e && !strcmp(e, "1"); }
+        if (!PT.lost && pl_on() && j.f) { int busy = nrv.vkGetFenceStatus(N.dev, j.f) != VK_SUCCESS; pl_add(8, busy); if (busy && plw) { uint64_t w0 = mono(); nrv.vkWaitForFences(N.dev, 1, &j.f, VK_TRUE, 100000000ull); pl_add(9, (mono() - w0) / 1e6); } }   // (DM_NR_PRESENTLOG: the frame's GPU work still running at its present? busy = fraction, gpuw = the wait for it)
         if (!PT.lost) { uint64_t t0 = pl_on() ? mono() : 0; pthread_mutex_lock(&g_scmu); r = nr_queue_present(&pi); pthread_mutex_unlock(&g_scmu);
             if (t0) { pl_add(4, (mono() - t0) / 1e6); if (j.timed) pl_sent(j.pt.presentID, t0); pl_log(t0); } }
         pthread_mutex_lock(&PT.mu);
@@ -306,11 +339,11 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     uint64_t iv = k * r;
     if (p_past) { uint32_t n = 0;
         if (!p_past(N.dev, sc, &n, NULL) && n) { VkPastPresentationTimingGOOGLE t[16]; if (n > 16) n = 16;
-            if (p_past(N.dev, sc, &n, t) >= 0) for (uint32_t i = 0; i < n; i++) { uint64_t a = t[i].actualPresentTime; if (!a) continue; PS.n++; g_vkp.vs = a;
+            if (p_past(N.dev, sc, &n, t) >= 0) for (uint32_t i = 0; i < n; i++) { uint64_t a = t[i].actualPresentTime; if (!a) continue; PS.n++; atomic_fetch_add(&g_nr_shown_total, 1); g_vkp.vs = a;
                 if (pl_on()) { uint64_t e = t[i].earliestPresentTime, s0 = pl_sent_at(t[i].presentID);
                     if (e && a >= e) pl_add(5, (a - e) / 1e6);
                     if (s0) { if (e && e >= s0) pl_add(6, (e - s0) / 1e6); if (a >= s0) pl_add(7, (a - s0) / 1e6); } }
-                if (PS.prev && a > PS.prev) { uint64_t dd = a - PS.prev, ivs = iv / (uint64_t)g_fg_shown; if (dd > 4 * iv) PS.pauses++; else { PS.sum += dd; PS.nsum++; if (dd + r / 2 < ivs || dd > ivs + r / 2) PS.uneven++; } }
+                if (PS.prev && a > PS.prev) { uint64_t dd = a - PS.prev, ivs = iv / (uint64_t)g_fg_shown; if (dd > 4 * iv) PS.pauses++; else { PS.sum += dd; PS.nsum++; if (dd + r / 2 < ivs || dd > ivs + r / 2) { PS.uneven++; atomic_fetch_add(&g_nr_uneven_total, 1); } } }
                 PS.prev = a; } } }
     if (now - PS.last_log >= 10000000000ull) {
         if (PS.last_log && PS.n) NLOG("frame pacing: %llu frames shown in 10 s, %llu uneven, %llu pauses, mean interval %.2f ms (target %.2f ms = %llu refreshes of %.2f ms)",
@@ -415,7 +448,7 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
     pthread_mutex_unlock(&g_nr_qmu);
     r = VK_SUCCESS;
     for (int j = 0; j < nshow && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR); j++) {
-        pjob jb = { .idx = order[j], .sem = ssem[j], .timed = timed, .pt = pt, .gate = gate ? gate + (uint64_t)j * sp : 0, .f = W.fence[s] };
+        pjob jb = { .idx = order[j], .sem = ssem[j], .timed = timed, .pt = pt, .gate = gate ? gate + (uint64_t)j * sp : 0, .f = W.fence[s], .iv = g_iv, .r = g_gate_r };
         if (j && timed) { jb.pt.presentID = (uint32_t)++g_pid; jb.pt.desiredPresentTime = pt.desiredPresentTime ? pt.desiredPresentTime + (uint64_t)j * sp : 0; }
         if (PT.on) { present_push(&jb); continue; }
         if (jb.gate) { struct timespec ts = { (time_t)(jb.gate / 1000000000ull), (long)(jb.gate % 1000000000ull) }; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) ; }

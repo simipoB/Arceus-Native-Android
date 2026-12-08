@@ -316,6 +316,8 @@ static int gprog_stw(nr_prog *pr) {   // a graphics stage writes storage (cached
         for (int i = 0; i < sh->nres; i++) if ((sh->res[i].kind == SPV_RES_SSBO && sh->how[i].rw) || sh->res[i].kind == SPV_RES_IMG || sh->res[i].kind == SPV_RES_IBUF) pr->stw = 2; } }
     return pr->stw == 2;
 }
+// gr_exec.c draw_in: whether the draw's program writes storage in a graphics stage (unknown program: yes)
+int gr_vk_writes_storage(const gr_draw_state *S) { const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); return !pr || gprog_stw(pr); }
 // before a draw (gr_exec.c draw_in): 1 when its vertex side samples an image drawn since the last full barrier: the open pass must end, and a full barrier comes next
 int gr_vk_narrow_check(const gr_draw_state *S, const gr_bindings *B) {
     if (!gnarrow_on() || !(g_gbar == 2 || (P.open && P.narrow))) return 0;

@@ -10,7 +10,8 @@
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
 #include "nvn_work.h"   // a frame's work for the hint and the guard (perf-1124 G2')
-static __thread uint64_t t_sync_ns, t_acq_ns;   // this thread's sync waits and acquire sleeps, never reset (nvn_work_own: taken out of the presenting thread's frame)
+static _Atomic uint64_t t_sync_ns, t_acq_ns;   // the game's sync waits and acquire sleeps on any thread, never reset (nvn_work_own: taken out of the presenting thread's frame).
+//   Per process, not per thread (12-08): Sword / Shield acquire on one thread and present on another, so a per-thread count left the acquire sleep in the frame's work (~26 ms)
 #include "nvn_fstep.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"

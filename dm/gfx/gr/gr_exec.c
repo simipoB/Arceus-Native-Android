@@ -175,9 +175,19 @@ static int shadow_skip(const p_set_rt *rt) {
     if (g_sm[i].skip) for (int j = 0; j < g_ncr; ) { if (CR[j].ds ? CR[j].rt.depth && CR[j].rt.depth->mem == mem : CR[j].rt.color[0] && CR[j].rt.color[0]->mem == mem) CR[j] = CR[--g_ncr]; else j++; }   // (its carried clears go too)
     return g_sm[i].skip;
 }
-static uint64_t g_rt_merged;
+static uint64_t g_rt_merged, g_noout_skipped;
+// The same targets: the same memory, format, size and views, whatever texture objects name them (12-08: Scarlet hands a new object for the same memory on
+//   almost every bind, so a byte compare of the set split passes that draw into one target set: its sky / fog / clouds, water, terrain blend, transparents).
+//   DM_GR_RT_BYMEM=0: the byte compare as before
+static int rt_same(const p_set_rt *a, const p_set_rt *b) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_GR_RT_BYMEM"); on = !(e && !strcmp(e, "0")); }
+    if (!on) return !memcmp(a, b, sizeof *a);
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n && i < 8; i++) if (!tex_same(a->color[i], b->color[i]) || !view_same(&a->cview[i], a->has_cview[i], &b->cview[i], b->has_cview[i])) return 0;
+    return tex_same(a->depth, b->depth) && view_same(&a->dview, a->has_dview, &b->dview, b->has_dview);
+}
 static void set_rt(const p_set_rt *rt) {   // (the same targets again: the pass stays open, as nr_exec.c's, no store, barrier and load in between)
-    if (P.open && P.rt_set && !memcmp(rt, &P.rt, sizeof *rt)) { g_rt_merged++; return; }
+    if (P.open && P.rt_set && rt_same(rt, &P.rt)) { g_rt_merged++; return; }
     pass_end();
     if (g_rt_skip) { PD.cn = 0; PD.dson = 0; }   // (a skipped shadow map's waiting clears: dropped)
     if (pend_any() && memcmp(rt, &P.rt, sizeof *rt)) pend_to_carry();
@@ -352,6 +362,18 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
         if (into) { static int once; if (!once++) LOG("[RED] DM_GR=2: a transform feedback capture inside a kept secondary: left out"); return; }
         pass_end(); if (gr_vk_tf_draw) gr_vk_tf_draw(&S, &B, dw); g_draws++; return; }
     if (into) { gr_vk_draw(into, &S, &B, dw, di); g_draws++; return; }
+    // A draw that writes nothing is left out (12-08): no colour channel on a bound target, no depth or stencil write, no shader stage that writes storage (its
+    //   reflection). Scarlet's occlusion-test boxes (503 of ~1340 draws a field frame) are such draws; their counters read visible here (OP_REPORT_COUNTER),
+    //   so drawing them only cost the GPU and the recording thread. DM_GR_SKIP_NOOUT=0: drawn as before
+    { extern int gr_vk_writes_storage(const gr_draw_state *S) __attribute__((weak));
+      static int on = -1; if (on < 0) { const char *e = getenv("DM_GR_SKIP_NOOUT"); on = !(e && !strcmp(e, "0")); }
+      if (on && P.rt_set) { int w = 0;
+        for (int i = 0; i < P.rt.n && i < 8 && !w; i++) if (P.rt.color[i] && ((S.chmask.mask >> (4 * i)) & 0xf)) w = 1;
+        if (!w && P.rt.depth && S.ds.dt && S.ds.dw) w = 1;
+        if (!w && P.rt.depth && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])) w = 1;
+        if (!w && (S.tf_on || !gr_vk_writes_storage || gr_vk_writes_storage(&S))) w = 1;   // (a shader stage that writes storage, by its reflection: bindings stay
+                                                                                           //   bound from earlier draws, so what is bound says nothing)
+        if (!w) { g_noout_skipped++; return; } } }
     if (gr_vk_sgsr && gr_vk_sgsr(&P.rt, &S, &B, 1)) { pass_end(); gr_vk_sgsr(&P.rt, &S, &B, 0); }   // (DM_NR_SGSR: the scaled images this draw samples upscaled first, outside the pass)
     if (P.open && gr_vk_hazard && gr_vk_hazard(&S, &B)) pass_end();
     if (gr_vk_narrow_check && gr_vk_narrow_check(&S, &B)) { pass_end(); gr_vk_want_full(); }   // (narrow barriers: its vertex side reads what a pass just drew)
@@ -727,6 +749,11 @@ void gr_exec_nvn_end(void) {
       LOG("[gr] descriptors: %llu draws pushed or bound a set (%llu of them a set the pass had made already), %llu bound the draw before's set with other offsets, %llu kept the draw before's as it was",
           (unsigned long long)gr_vk_desc_sent(), (unsigned long long)gr_vk_desc_cached(), (unsigned long long)gr_vk_desc_rebound(), (unsigned long long)gr_vk_desc_skipped());
       extern uint64_t g_gr_dsread_kept; LOG("[gr] depth / stencil sampled by its own pass, kept open: %llu draws (DM_GR_DSREAD=0: none)", (unsigned long long)g_gr_dsread_kept); }
+    { static uint64_t last, m0, k0, p0, d0; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;   // (every 10 s: the 12-08 pass and draw savings)
+      if (!last) { last = now; m0 = g_rt_merged; k0 = g_noout_skipped; p0 = g_passes; d0 = g_draws; }
+      else if (now - last >= 10000000000ull) { LOG("[gr] 10 s: %llu passes, %llu draws; kept open for the same targets %llu times, %llu draws writing nothing left out",
+          (unsigned long long)(g_passes - p0), (unsigned long long)(g_draws - d0), (unsigned long long)(g_rt_merged - m0), (unsigned long long)(g_noout_skipped - k0));
+          last = now; m0 = g_rt_merged; k0 = g_noout_skipped; p0 = g_passes; d0 = g_draws; } }
     if (getenv("DM_GR_STATS")) LOG("[gr] clears: %llu passes began with waiting clears as their load, %llu carried, %llu done as passes of their own; %llu passes", (unsigned long long)g_pend_folded, (unsigned long long)g_carried, (unsigned long long)g_carry_flushed, (unsigned long long)g_passes);
 }
 void gr_exec_submit_nvn(const uint8_t *handle) {
