@@ -102,8 +102,14 @@ void nr_res_host(float s) {
     if (old != b) NLOG("resolution scale: %d %% asked by the game's settings", (int)(s * 100 + 0.5f));
 }
 static float res_host(void) { uint32_t b = __atomic_load_n(&g_res_host_bits, __ATOMIC_RELAXED); float f; memcpy(&f, &b, 4); return b ? f : -1; }
+// ---------- One target at half the 3D targets' scale (nr_img_half; gr_vk.c DM_GR_HALF: a costly full-screen pass's own target, Legends: Arceus's R8 shadow mask):
+//   marked by the draw, made again at the frame's end (res_remake: its content blitted over) and kept so through every later change of scale (res_apply_with).
+//   The passes reading it get its scale through the render-scale support, as any scaled target ----------
+static _Atomic int g_half_want; static uint64_t g_nhalf;
+void nr_img_half(nr_img *x) { if (!x || x->half) return; x->half = 1; g_nhalf++; atomic_store(&g_half_want, 1); }
+static float img_f(const nr_img *x, float f) { if (!x->elig) f = 1; if (x->half) { f *= 0.5f; if (f < 0.25f) f = 0.25f; } return f; }
 static uint64_t g_ndrop;   // (textures made a level smaller, DM_NR_TEX_LOD: the shaders' per-draw scales are needed for them too)
-int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1 || res_host() > 0 || g_ndrop; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
+int nr_res_on(void) { if (g_res_cur < 0) res_init(); return g_res_auto || g_res_cur < 1 || res_host() > 0 || g_ndrop || g_nhalf; }   // (the scale can be other than 1 at some point: the per-draw work is needed)
 static int cpu_written(uint64_t serial);
 static uint64_t g_nscaled;
 static int res_eligible(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {   // (asked of every image, scale or not: a scale set later remakes the eligible ones)
@@ -928,10 +934,10 @@ static void res_apply_with(float f, int use_pre) {
     VkCommandBuffer cb = nr_once_begin();
     int n = 0, pre_used = 0;
     for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) {
-        if (!x->elig || !x->img) continue;
+        if (!(x->elig || x->half) || !x->img) continue;
         nr_img *pre = NULL; if (use_pre) for (int i = 0; i < g_rp.n; i++) if (g_rp.x[i] == x) { pre = g_rp.nn[i]; g_rp.nn[i] = NULL; break; }
         if (pre) pre_used++;
-        n += res_remake(x, f, cb, pre); }
+        n += res_remake(x, img_f(x, f), cb, pre); }
     if (use_pre) { for (int i = 0; i < g_rp.n; i++) img_unmade(g_rp.nn[i]); free(g_rp.x); free(g_rp.nn); g_rp.x = g_rp.nn = NULL; g_rp.n = 0; atomic_store(&g_rp.state, 0); }
     clock_gettime(CLOCK_MONOTONIC, &m);
     nr_once_end(cb);
@@ -981,6 +987,11 @@ void nr_res_heat(float f) { if (f > 0.5f && f <= 1.0f) atomic_store(&g_res_heat,
 void nr_res_frame(void) {
     g_res_frames++; grave_tick();
     if (g_nr_sub || !N.dev) return;
+    if (atomic_exchange(&g_half_want, 0)) {   // (targets newly marked half: made so now, at half of the current scale)
+        float f = g_res_cur < 0 ? 1 : g_res_cur; VkCommandBuffer cb = nr_once_begin(); int n = 0;
+        for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) if (x->half && x->img) n += res_remake(x, img_f(x, f), cb, NULL);
+        nr_once_end(cb); if (n) nr_rp_drop_view_fbs();
+        NLOG("resolution scale: %d target%s kept at half the 3D targets' scale (DM_GR_HALF)", n, n == 1 ? "" : "s"); }
     if (atomic_load(&g_rp.state) == 2) { res_apply_with(g_rp.f, 1); return; }   // (the helper's images ready: swapped in now)
     float hs = res_host();
     if (hs > 0) { float want = (float)(int)(hs * 20 + 0.5f) / 20; if (want > 0.99f) want = 1; if (want < 0.25f) want = 0.25f;   // (the settings' scale: the ceiling under auto)

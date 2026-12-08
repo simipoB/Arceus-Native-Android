@@ -46,6 +46,9 @@ static int qt_settings(int game, int tier, int sd8, struct qt_set *out) {
         break;
     case QT_ARCEUS:
         out[n++] = (struct qt_set){ "DM_ARC_SSR", "0" };
+        // the field's shadow mask at half resolution (gr_vk.c DM_GR_HALF, 12-08): PC model -8.6 ms of a G615-class frame, -38 ms on a G57-class one (2560x1440);
+        //   the mask itself: 3.6 % of its pixels off by more than 2 / 255, all at shadow edges (softer); not phone-measured
+        out[n++] = (struct qt_set){ "DM_GR_HALF", "1" };
         if (low) { out[n++] = (struct qt_set){ "DM_ARC_CASCADES", "1" }; out[n++] = (struct qt_set){ "DM_ARC_SHADOW", "512" }; }
         break;
     case QT_PALDEA:

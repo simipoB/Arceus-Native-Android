@@ -345,6 +345,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     if (st == 0 || st == 4) patch(&code, &ns, spv_init_outputs);   // (vertex, tess eval)
     spv_io_masks(code, ns / 4, &s->in_mask, &s->out_mask);
     if (st == 1) spv_frag_outputs(code, ns / 4, s->out_cls);
+    if (st == 1) { uint64_t h = 0xcbf29ce484222325ull; const uint8_t *b = (const uint8_t *)code; for (size_t i = 0; i < ns; i++) { h ^= b[i]; h *= 0x100000001b3ull; } s->fnv = h; }
     if (st == 1) {   // DM_NR_FS_RELAXED=1 / 2 (a test, off): fragment float math 16 bits would not break marked RelaxedPrecision (Adreno and Mali run it at about twice the rate)
         static int lv = -1; if (lv < 0) { const char *e = getenv("DM_NR_FS_RELAXED"); lv = e ? atoi(e) : 0; if (lv) NLOG("fragment shaders: RelaxedPrecision level %d (DM_NR_FS_RELAXED)", lv); }
         if (lv > 0) { size_t nw; unsigned nr = 0; uint32_t *rc = spv_relaxed(code, ns / 4, lv, &nw, &nr); if (rc) { free(code); code = rc; ns = nw * 4; }

@@ -196,11 +196,13 @@ typedef struct nr_img {
     uint64_t bytes;   // (its image memory: nr_tex.c's count of the live images, the texture budget)
     uint8_t drop, nodrop;   // (DM_NR_TEX_LOD: the game's top level left out, the image a level smaller (scaled, w / lw = 0.5); nodrop: made whole again by a copy, never dropped again)
     uint32_t att_gen;   // (nr_exec.c narrow barriers: drawn into as an attachment since full barrier number att_gen)   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
+    uint8_t half;       // (nr_img_half: kept at half the scale the other targets have, gr_vk.c DM_GR_HALF)
 } nr_img;
 void nr_tex_pool_gone(const void *base, uint64_t size);   // nr_tex.c: the game's pool at base went (nr_pool_del, the GPU idle): its plain textures' images freed
 void nr_img_undrop(nr_img *x);               // DM_NR_TEX_LOD: a dropped texture made whole (its top level back), before a copy or clear touches it
 float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
 int nr_res_on(void);
+void nr_img_half(nr_img *x);                 // this target kept at half the 3D targets' scale from the frame's end on (gr_vk.c DM_GR_HALF: one costly full-screen pass's own target)
 void nr_res_host(float s);                    // the settings' 3D render scale (0.25 .. 1), applied at a frame's end (native renderer)
 // Upscaling at the scale's boundary (nr_sgsr.c, optional: weak here): a scaled image sampled by a pass drawing into full-size targets is read through its twin,
 // filled by nr_sgsr_up outside any pass (it returns the twin, or NULL: the scaled image is bound as before). g_nr_sgsr_bind: set by nr_exec.c around such a draw's bindings
@@ -273,6 +275,7 @@ typedef struct nr_shader {
     VkShaderModule ptsmod;                      // and as points (spv_tf_points_variant, nr_tfp.c), where vertex shaders cannot store
     int8_t sidx[64]; uint8_t nsidx;             // each texture / image binding's place among the support buffer's render scales (the translator's descriptor order: textures by
                                                 // binding, then images; -1 none, 100 past the table) and how many there are (nr_exec.c sup_prepare: resolution scale)
+    uint64_t fnv;                               // (fragment shaders: FNV-1a of the SPIR-V before DM_NR_FS_RELAXED, nr_mm.c's name for it when that is off; gr_vk.c DM_GR_HALF)
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {

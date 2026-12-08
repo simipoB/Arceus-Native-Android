@@ -501,6 +501,7 @@ static void dc_forget(void);   // (the draw state cache, below gr_vk_draw)
 static uint64_t g_gr_draws, g_pass_draws0;   // (draws recorded, for the pass timings' counts)
 static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds);
 int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) { int r = pass_begin_(rt, clears, nclear, cds); memset(&NX, 0, sizeof NX); return r; }   // (the op hint is for this begin only)
+static int half_drop_ds(void);   // (DM_GR_HALF, below)
 static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
     P.stw = 0; P.anystw = 0; P.narrow = g_gbar == 2; if (g_gbar == 2) gbar_narrow(PRI()); else if (g_gbar == 1) gbar_full(PRI());
@@ -523,13 +524,14 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
     VkImageView dv = VK_NULL_HANDLE;
     if (rt && rt->depth) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
         int cs = -1; for (int k = 0; k < 8; k++) if (P.ax[k]) { cs = P.ax[k]->scaled; break; }
+        if (dv && P.ax[0] && P.ax[0]->half && x && !x->half && half_drop_ds()) { dv = VK_NULL_HANDLE; static uint64_t n; if (!n++) NLOG("[gr] DM_GR_HALF: the half-size pass drawn without its full-size depth / stencil target (their tests left out)"); }
         if (dv && cs == 0 && x && x->scaled && nr_res_on()) { dv = VK_NULL_HANDLE; static uint64_t n; if (!n++) NLOG("[gr] resolution scale: a pass with full-size colour targets over the scaled depth target: drawn without that depth (the HUD stays sharp)"); }
         if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.ax[8] = x; P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
     P.scx = P.scy = 1; P.scaled = 0;
     for (int k = 0, seen = 0; k < 9; k++) { nr_img *x = P.ax[k]; if (!x) continue;
         if (!seen) { P.scx = nr_img_sx(x); P.scy = nr_img_sy(x); P.scaled = x->scaled; seen = 1; }
-        else if (x->scaled != P.scaled) NRED_ONCE(214, "[gr] resolution scale: a pass draws into scaled and unscaled targets together (slot %d)", k); }
+        else if (x->scaled != P.scaled && !P.ax[0]->half) NRED_ONCE(214, "[gr] resolution scale: a pass draws into scaled and unscaled targets together (slot %d)", k); }
     if (P.w == 0xffffffffu) { P.w = P.h = 1; NRED_ONCE(201, "DM_GR=2: a pass with no attachments: drawn 1x1"); }
     if (P.layers == 0xffffffffu || !P.layers) P.layers = 1;
     da = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
@@ -866,7 +868,7 @@ int gr_vk_sgsr(const p_set_rt *rt, const gr_draw_state *S, const gr_bindings *B,
     static gr_vk_cb scratch; int n = 0;
     for (int i = 0; i < fs->nres; i++) { const spv_res *r = &fs->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG) continue;
         int tid = res_tid_gr(&scratch, B, 1, r, &fs->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
-        if (!x || !x->scaled || x->drop || x->sgsr_ok || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        if (!x || !x->scaled || x->drop || x->half || x->sgsr_ok || x->levels != 1 || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
         if (dry) { n++; continue; }
         if (!PRI() || P.open) return n;
         nr_img *tw = nr_sgsr_up(PRI(), x); if (!tw) continue;
@@ -1009,6 +1011,37 @@ uint64_t gr_vk_dedup_skipped(void); uint64_t gr_vk_dedup_skipped(void) { return 
 uint64_t gr_vk_dedup_sent(void); uint64_t gr_vk_dedup_sent(void) { return DC.sent; }
 static long g_dn, g_why_lo = -2, g_why_hi;   // (DM_GR_DRAWWHY=lo-hi, diagnosis: for those draws (counted from 1), the gr_vk.c line that left each out)
 #define GRET0 do { if (g_why_lo >= 0 && g_dn >= g_why_lo && g_dn <= g_why_hi) NLOG("[gr] draw %ld left out at gr_vk.c:%d", g_dn, __LINE__); return 0; } while (0)
+// ---------- DM_GR_HALF: a costly full-screen pass drawn at half the resolution (both directions), its target kept so (nr_img_half) and read at that scale by the
+//   passes after it (render-scale support: normalized reads filtered up, texel fetches at half the coordinates). Which: a draw whose fragment shader is listed
+//   (the game's shader key, or nr_mm.c / mali_model.py's name for it: FNV-1a of its SPIR-V), into one colour target, covering it, that neither tests nor writes depth / stencil (the
+//   depth target stays full size and bound: only the pass's area halves). The shaders find their pixel as gl_FragCoord / RenderScale[0], so they read the
+//   full-size G-buffer at the right place. DM_GR_HALF=1: the list below; =<hex>,<hex>: those; 0 / unset: off. It changes the picture (softer edges in what
+//   that target holds): mid / low tier only (quality_tier.h). Never upscaled by SGSR (gr_vk_sgsr): a mask filtered up as it is read. Legends: Arceus 1.1.1's field shadow mask, key 3be95ee5087724c5 (nr_mm.c 56a43cdc80299aae; R8, ~50 taps; Mali
+//   model: 11.4 ms of a G615-class frame, 50 ms on a G57-class one at 2560x1440: its top pass, load/store bound) ----------
+static const uint64_t HALF_LIST[] = { 0x3be95ee5087724c5ull };
+static int half_drop_ds(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_HALF_DS"); v = !(e && !strcmp(e, "0")); } return v; }   // (1: the half pass without depth / stencil, their tests left out)
+static uint64_t g_half_fs[16]; static int g_nhalf_fs = -1; static uint64_t g_half_marked, g_half_refused;
+static int half_on(void) {
+    if (g_nhalf_fs >= 0) return g_nhalf_fs > 0;
+    g_nhalf_fs = 0; const char *e = getenv("DM_GR_HALF"); if (!e || !*e || !strcmp(e, "0")) return 0;
+    if (!strcmp(e, "1")) for (size_t i = 0; i < sizeof HALF_LIST / sizeof *HALF_LIST; i++) g_half_fs[g_nhalf_fs++] = HALF_LIST[i];
+    else for (const char *q = e; *q && g_nhalf_fs < 16; ) { char *end; unsigned long long v = strtoull(q, &end, 16); if (end == q) break; g_half_fs[g_nhalf_fs++] = v; q = *end == ',' ? end + 1 : end; }
+    NLOG("[gr] half-resolution passes: %d fragment shader%s listed (DM_GR_HALF)", g_nhalf_fs, g_nhalf_fs == 1 ? "" : "s");
+    return g_nhalf_fs > 0;
+}
+static void half_check(nr_prog *pr, const gr_draw_state *S) {
+    nr_shader *fs = pr->sh[1]; if (!fs) return;
+    uint64_t key = 0; for (int i = 0; i < 8; i++) key = key << 8 | fs->key[i];   // (fs->hex's value)
+    int hit = 0; for (int i = 0; i < g_nhalf_fs && !hit; i++) hit = g_half_fs[i] == key || (fs->fnv && g_half_fs[i] == fs->fnv); if (!hit) return;
+    nr_img *x = P.ax[0]; if (x && x->half) return;
+    const char *why = !x || P.ncolor != 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ? "not one colour target" :
+        S->nvp > 0 && (S->vp[0][0] > 0.5f || S->vp[0][1] > 0.5f || S->vp[0][2] < (float)x->lw - 0.5f || S->vp[0][3] < (float)x->lh - 0.5f) ? "does not cover its target" :
+        ((P.hd && S->ds.dt) || (P.hs && S->ds.st)) && !half_drop_ds() ? "tests depth / stencil" : draw_writes_ds(S) ? "writes depth / stencil" : x->samples > 1 ? "multisampled" : NULL;
+    if (why) { if (g_half_refused++ < 4) NLOG("[gr] DM_GR_HALF: fs %s (%016llx) %s: left at full size (depth test %d write %d func %d, stencil %d func %d/%d ref %#x mask %#x wmask %#x, vp %.0fx%.0f)", fs->hex, (unsigned long long)fs->fnv, why,
+            (int)S->ds.dt, (int)S->ds.dw, (int)S->ds.df, (int)S->ds.st, (int)S->ds.sf_f, (int)S->ds.sf_b, S->st_ref[0], S->st_vmask[0], S->st_wmask[0], S->nvp > 0 ? S->vp[0][2] : -1.f, S->nvp > 0 ? S->vp[0][3] : -1.f); return; }
+    nr_img_half(x); g_half_marked++;
+    NLOG("[gr] DM_GR_HALF: fs %s (%016llx)'s %ux%u target (format %d) at half the scale from the next frame", fs->hex, (unsigned long long)fs->fnv, x->lw, x->lh, x->fmt);
+}
 int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {
     g_dn++; if (g_why_lo == -2) { const char *e = getenv("DM_GR_DRAWWHY"); g_why_lo = -1; if (e) { g_why_lo = atol(e); const char *d = strchr(e, '-'); g_why_hi = d ? atol(d + 1) : g_why_lo; } }
     if (!c) GRET0;
@@ -1028,7 +1061,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
     nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); GRET0; }
     if (gprog_stw(pr)) { P.anystw = 1; if (gnarrow_on()) P.stw = 1; }
-    if (P.defer) hoist_note_draw(pr, B, dw, di);   // (its shaders write storage: a full barrier after this pass; no barrier kept inside it, gr_vk_barrier_keeps)
+    if (P.defer) hoist_note_draw(pr, B, dw, di);
+    if (half_on()) half_check(pr, S);   // (its shaders write storage: a full barrier after this pass; no barrier kept inside it, gr_vk_barrier_keeps)
     int prim = dw ? dw->prim : di->prim;
     nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;
     memcpy(k.cfmt, P.cfmt, sizeof k.cfmt); k.dfmt = P.dfmt; k.samples = (uint8_t)P.samples;
