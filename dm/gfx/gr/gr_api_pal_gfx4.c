@@ -454,9 +454,13 @@ uint8_t *palj_pool_allocator_create(void *alloc, void *const *srcp, const uint64
     NVNCALL(PJ_PB_DEVICE, nvnMemoryPoolBuilderSetDevice, void (*)(void *, void *))(pb, *(void *const *)info);
     NVNCALL(PJ_PB_FLAGS, nvnMemoryPoolBuilderSetFlags, vpi_t)(pb, I32(info, 8));
     uint64_t size = size0 & ~0xfffull;
-    void *mem = ((void *(*)(void *, uint64_t, uint64_t))VT(src, 2))(src, size, 0x1000);
+    // the storage: the native renderer's own Vulkan memory where DM_NR_POOL_OWN=1 (gr.h gr_pool_own_alloc). Its only free is the destructor main+0x264c888, a host
+    //   copy below (palj_pool_allocator_dtor): every entry of the object's three vtables reaches it (main+0x2ac6e90 / +0x2ac70d0 / +0x2ac70d8 / +0x2ac7124 /
+    //   +0x2ac712c branch there, the only branches to it); none of the other virtuals reads +0x138..+0x150; the range allocator (+0x40) hands out offsets
+    void *mem = gr_pool_own_alloc(size, "Paldea GF pool allocator");
+    if (!mem) mem = ((void *(*)(void *, uint64_t, uint64_t))VT(src, 2))(src, size, 0x1000);
     uint8_t *old = PTR(o, 0x138); PTR(o, 0x138) = mem;
-    if (old) palj_free(PTR(o, 0x140), old, U64(o, 0x148), U64(o, 0x150));
+    if (old && !gr_pool_own_free(old)) palj_free(PTR(o, 0x140), old, U64(o, 0x148), U64(o, 0x150));
     PTR(o, 0x140) = src; U64(o, 0x148) = size; U64(o, 0x150) = 0x1000;
     NVNCALL(PJ_PB_STORAGE, nvnMemoryPoolBuilderSetStorage, void (*)(void *, void *, uint64_t))(pb, PTR(o, 0x138), size);
     NVNCALL(PJ_POOL_INIT, nvnMemoryPoolInitialize, uint32_t (*)(void *, const void *))(o + 0x158, pb);
@@ -464,6 +468,18 @@ uint8_t *palj_pool_allocator_create(void *alloc, void *const *srcp, const uint64
     U32(o, 0x18) = 0x80258; PTR(o, 8) = alloc; PTR(o, 0x10) = o;
     palj_pop(st);
     return o;
+}
+// main+0x264c888: the memory pool allocator object's destructor (read from the instructions): the final vtables (main+0x44dacb0, +0xc8 at +0x20, +0xf8 at +0x30);
+//   nvnMemoryPoolFinalize(+0x158) (through GOT main+0x46e1968 -> the slot main+0x475cd38); the storage +0x138 taken (cleared) and freed with {+0x140 allocator,
+//   +0x148 size, +0x150 align} (palj_free: the allocator's +0xf8 asks for deferral and a scope is open -> main+0xb48fe8, else its +0x18); the base vtables
+//   (main+0x44dae00, +0xc8, +0xf8); tail call main+0x264c974(+0x40). A host copy only so storage from nr_pool_own_alloc goes back there, not to the allocator
+uint64_t palj_pool_allocator_dtor(uint8_t *o) {
+    const uint8_t *vt = RO(0x44dacb0); PTR(o, 0) = (uint8_t *)vt; PTR(o, 0x20) = (uint8_t *)vt + 0xc8; PTR(o, 0x30) = (uint8_t *)vt + 0xf8;
+    NVNCALL(0x475cd38, nvnMemoryPoolFinalize, vp_t)(o + 0x158);
+    uint8_t *p = PTR(o, 0x138); U64(o, 0x138) = 0;
+    if (p && !gr_pool_own_free(p)) palj_free(PTR(o, 0x140), p, U64(o, 0x148), U64(o, 0x150));
+    vt = RO(0x44dae00); PTR(o, 0) = (uint8_t *)vt; PTR(o, 0x20) = (uint8_t *)vt + 0xc8; PTR(o, 0x30) = (uint8_t *)vt + 0xf8;
+    return GR_FN(0x264c974, uint64_t (*)(void *))(o + 0x40);
 }
 // main+0x1584fe4: the device's resource set-up on o (+8 its allocator, +0x10 the NVNdevice, +0x6098 the memory sources, +0x60a0..+0x6280 sixteen 0x20-byte pools,
 //   +0x6160 the sampler pool): main+0x1587a5c(o, a), the pools through main+0x1585200 (their sixteen addresses, a capture of o+8), main+0x1585258(o, a), the

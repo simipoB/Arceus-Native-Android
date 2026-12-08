@@ -19,6 +19,7 @@ static void bc_layer_setup(void);
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>   // (getpagesize: the own pools' blocks)
 #ifdef __ANDROID__
 #include <android/log.h>
 #else
@@ -265,7 +266,8 @@ static void bc_layer_setup(void) {
 }
 
 // ---------- Game memory pools ----------
-typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd; } pool_ent;   // fd: backed by nr_pool_fd.c   // shift: base - the imported range's start
+enum { PK_IMPORT, PK_FD, PK_OWN };   // pool_ent.fd: imported host memory (the entry owns buffer + memory), nr_pool_fd.c's mapping, our own memory (g_own owns them)
+typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd; } pool_ent;   // fd: PK_*   // shift: base - the imported range's start
 static pool_ent *g_pools; static int g_npools, g_cpools;
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 // Each thread keeps the pool its last lookup hit: draws mostly read the same pool again, and then no lock or search is needed. g_pgen moves on every add or
@@ -280,11 +282,145 @@ static void pool_put(const void *mem, uint64_t size, VkBuffer b, VkDeviceMemory 
     __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pmu);
 }
+// Which route backed the pools of each kind: one line per (kind, route) at its 1st, 2nd, 4th, 8th ... pool, so a phone log says where the game's memory went
+// without a line per pool. Kind: what made the pool's storage ("other" for storage the game allocated itself: only the routes below can back those)
+static void pool_tally(const char *kind, const char *route, uint64_t size) {
+    static struct { const char *kind, *route; uint64_t n, bytes; } t[32]; static int nt; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    int i = 0; while (i < nt && (strcmp(t[i].kind, kind) || strcmp(t[i].route, route))) i++;
+    if (i == nt && nt < 32) { t[nt].kind = kind; t[nt].route = route; nt++; }
+    if (i < nt) { t[i].n++; t[i].bytes += size;
+        if (!(t[i].n & (t[i].n - 1))) NLOG("pools: %s: %llu backed by %s (%.1f MB in all)", kind, (unsigned long long)t[i].n, route, t[i].bytes / 1048576.0); }
+    pthread_mutex_unlock(&mu);
+}
+static const char *pool_route_name(void) {
+    return N.host_import ? "host import (VK_EXT_external_memory_host)" : nr_pool_fd_route() == 1 ? "the driver's memory exported and mapped over the pool"
+         : nr_pool_fd_route() == 2 ? "a dma-buf heap mapped over the pool" : "[RED] nothing (not drawn)";
+}
+// DM_NR_POOL_FD_CHECK / DM_NR_POOL_CHECK: the GPU reads what the CPU wrote through the pool's pointer (the first and last 16 bytes, copied out by the GPU), once per pool
+static void pool_gpu_check(VkBuffer bf, VkDeviceSize off, uint8_t *cpu, size_t n, const char *what) {
+    if ((!getenv("DM_NR_POOL_FD_CHECK") && !getenv("DM_NR_POOL_CHECK")) || n < 32) return;
+    void *rm; VkDeviceMemory rmem = VK_NULL_HANDLE; VkBuffer rb = nr_buf_make(32, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &rm, &rmem);
+    if (!rb) return;
+    uint8_t keep0 = cpu[0], keep1 = cpu[n - 1]; ((volatile uint8_t *)cpu)[0] = 0xa5; ((volatile uint8_t *)cpu)[n - 1] = 0x5a;   // (put back below)
+    uint8_t want[32]; memcpy(want, cpu, 16); memcpy(want + 16, cpu + n - 16, 16);
+    VkCommandBuffer cb = nr_once_begin();
+    VkBufferCopy cp[2] = { { off, 0, 16 }, { off + n - 16, 16, 16 } }; nrv.vkCmdCopyBuffer(cb, bf, rb, 2, cp);
+    nr_once_end(cb);
+    { static int nsame; int bad = memcmp(want, rm, 32) != 0; if (bad || nsame++ < 8) NLOG("memory pool %p+%#zx (%s): GPU check %s", (void *)cpu, n, what, bad ? "[RED] DIFFERS" : "same"); }   // (the first 8 that agree, every one that differs)
+    cpu[0] = keep0; cpu[n - 1] = keep1;
+    nrv.vkDestroyBuffer(N.dev, rb, NULL); nrv.vkFreeMemory(N.dev, rmem, NULL);   // (freeing mapped memory unmaps it)
+}
+
+// ---------- Pools whose storage is ours (DM_NR_POOL_OWN=1) ----------
+// Why: every other route makes the GPU see memory the GAME allocated, and on phones that needs a trick with the driver's memory (nr_pool_fd.c: export an fd and mmap
+// it over the game's pages, or import a dma-buf from /dev/dma_heap), each of which some stock driver refuses or mishandles. Here the storage is plain Vulkan memory
+// (host-visible + coherent, cached where the driver has it), mapped once with vkMapMemory, and THAT pointer is the storage the game gets: gr's copies of the game
+// functions that allocate a pool's storage ask here first (dm/gfx/gr gr_pool_own_alloc; Galar's SiGfx memory heap, Arceus's and Paldea's Game Freak pool objects),
+// and their frees give it back here. The game's raw pointer, nvnMemoryPoolMap and the GPU then all address the same bytes, whichever one the game writes through,
+// without any page tricks. Pools whose storage the game allocates in its own code (nn::gfx MemoryPool::Initialize with the game's memory) stay on the routes
+// above: the game keeps and writes through its own pointer there (it never calls Map at most sites), so their memory cannot be swapped after the fact.
+// Freeing: the game frees a pool's storage after finalizing the pool (nr_pool_del waited for the GPU), but its own allocators defer frees while a scope is open
+// (Arceus main+0x2acc824, Paldea main+0xb48fe8): CPU users inside that scope may still read the block. So a freed block is kept OWN_GRACE_NS, then unmapped.
+typedef struct { uint8_t *ptr, *alias; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; const char *kind; uint64_t dead_ns; int dead; } own_ent;
+static own_ent *g_own; static int g_nown, g_cown; static pthread_mutex_t g_omu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_own_live;   // bytes
+#define OWN_GRACE_NS 300000000ull
+static uint64_t own_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+int nr_pool_own_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_POOL_OWN"); v = e && atoi(e) == 1; if (v) NLOG("memory pools: DM_NR_POOL_OWN=1: storage we allocate is our own Vulkan memory"); } return v; }
+// (g_omu held) the freed blocks whose grace is over go: unmapped, buffer and memory freed (the GPU waited for first)
+static void own_reap(void) {
+    uint64_t now = own_now(); int fin = 0;
+    PFN_vkUnmapMemory um = (PFN_vkUnmapMemory)nrv.vkGetDeviceProcAddr(N.dev, "vkUnmapMemory");
+    for (int i = 0; i < g_nown; ) { own_ent *e = &g_own[i];
+        if (!e->dead || now - e->dead_ns < OWN_GRACE_NS) { i++; continue; }
+        if (!fin++) nr_finish();
+        nrv.vkDestroyBuffer(N.dev, e->buf, NULL); if (um) um(N.dev, e->mem); nrv.vkFreeMemory(N.dev, e->mem, NULL);
+        g_own[i] = g_own[--g_nown]; }
+}
+void *nr_pool_own_alloc(uint64_t size, const char *kind) {
+    if (!nr_pool_own_on() || !size) return NULL;
+    nr_init(); if (!N.dev) return NULL;
+    // the block on a page (the game asks 4 KB; a 16 KB-page kernel's write tracking protects whole pages, which must hold nothing else)
+    uint64_t pg = (uint64_t)getpagesize() > 0x1000 ? (uint64_t)getpagesize() : 0x1000, n = (size + pg - 1) & ~(pg - 1);
+    uint64_t slack = N.props.limits.minMemoryMapAlignment >= pg ? 0 : pg;   // (a mapping only minMemoryMapAlignment-aligned: room to move to the page)
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n + slack, .usage = BUF_ALL };
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; void *map = NULL; const char *why = NULL; VkResult r = VK_SUCCESS;
+    if ((r = nrv.vkCreateBuffer(N.dev, &bi, NULL, &b))) { b = VK_NULL_HANDLE; why = "no buffer"; goto fail; }
+    VkMemoryRequirements rq; nrv.vkGetBufferMemoryRequirements(N.dev, b, &rq);
+    const VkMemoryPropertyFlags hc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t t = nr_mem_type(rq.memoryTypeBits, hc | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);   // (cached: the game reads its pools back on the CPU too)
+    if ((N.memp.memoryTypes[t].propertyFlags & hc) != hc) t = nr_mem_type(rq.memoryTypeBits, hc);
+    if ((N.memp.memoryTypes[t].propertyFlags & hc) != hc) { why = "no host-visible coherent memory type for a buffer"; goto fail; }   // (non-coherent would need flushes the game never asks for)
+    VkMemoryDedicatedAllocateInfo ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = b };   // (its own mapping: never part of a bigger block)
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = N.props.apiVersion >= VK_API_VERSION_1_1 ? &ded : NULL, .allocationSize = rq.size, .memoryTypeIndex = t };
+    if ((r = nrv.vkAllocateMemory(N.dev, &ai, NULL, &m))) { m = VK_NULL_HANDLE; why = "memory not allocated"; goto fail; }
+    if ((r = nrv.vkBindBufferMemory(N.dev, b, m, 0))) { why = "buffer not bound"; goto fail; }
+    if ((r = nrv.vkMapMemory(N.dev, m, 0, VK_WHOLE_SIZE, 0, &map)) || !map) { why = "memory not mapped"; goto fail; }
+    uint8_t *p = (uint8_t *)(((uintptr_t)map + pg - 1) & ~(uintptr_t)(pg - 1));
+    if ((uint64_t)(p - (uint8_t *)map) + n > rq.size) { why = "the mapping is not page aligned and has no room to be"; goto fail; }
+    memset(p, 0, n);   // (the game's allocators hand out fresh, zeroed pages; a driver's memory need not be)
+    pthread_mutex_lock(&g_omu);
+    own_reap();
+    if (g_nown == g_cown) { g_cown = g_cown ? 2 * g_cown : 32; g_own = realloc(g_own, g_cown * sizeof *g_own); }
+    g_own[g_nown++] = (own_ent){ p, p, n, b, m, (VkDeviceSize)(p - (uint8_t *)map), kind ? kind : "?", 0, 0 };
+    g_own_live += n; uint64_t live = g_own_live;
+    pthread_mutex_unlock(&g_omu);
+    { static int said; if (!said++) NLOG("memory pools: own memory works (first block %p, %llu KB, memory type %u flags %#x; %s)", (void *)p, (unsigned long long)(n >> 10), t,
+                                     (unsigned)N.memp.memoryTypes[t].propertyFlags, kind ? kind : "?"); }
+    if (getenv("DM_NR_POOL_OWN_LOG")) NLOG("memory pools: own block %p+%#llx for %s (%.1f MB live)", (void *)p, (unsigned long long)n, kind ? kind : "?", live / 1048576.0);
+    return p;
+fail:
+    NRED_ONCE(ownfail, "memory pools: own memory for %s (%llu bytes) failed (%s, VkResult %d): the game's allocator gives that storage (later failures not logged)", kind ? kind : "?", (unsigned long long)size, why, r);
+    if (map) { PFN_vkUnmapMemory um = (PFN_vkUnmapMemory)nrv.vkGetDeviceProcAddr(N.dev, "vkUnmapMemory"); if (um) um(N.dev, m); }
+    if (b) nrv.vkDestroyBuffer(N.dev, b, NULL);
+    if (m) nrv.vkFreeMemory(N.dev, m, NULL);
+    return NULL;
+}
+void nr_pool_own_alias(void *own, const void *at) {
+    pthread_mutex_lock(&g_omu);
+    for (int i = 0; i < g_nown; i++) if (g_own[i].ptr == own && !g_own[i].dead) { g_own[i].alias = (uint8_t *)at; break; }
+    pthread_mutex_unlock(&g_omu);
+}
+// (in nr_pool_add) the own block holding [mem, mem+size): its buffer, the offset of mem in it, and mem in our mapping (mem itself in the game; the golden player's aliases differ)
+static int own_find(const void *mem, uint64_t size, VkBuffer *b, VkDeviceMemory *m, VkDeviceSize *sh, const char **kind, uint8_t **cpu) {
+    int ok = 0; const uint8_t *a = (const uint8_t *)mem;
+    pthread_mutex_lock(&g_omu);
+    for (int i = 0; i < g_nown && !ok; i++) { const own_ent *e = &g_own[i];
+        if (!e->dead && a >= e->alias && a + size <= e->alias + e->size) { *b = e->buf; *m = e->mem; *sh = e->shift + (VkDeviceSize)(a - e->alias); *kind = e->kind; *cpu = e->ptr + (a - e->alias); ok = 1; } }
+    pthread_mutex_unlock(&g_omu);
+    return ok;
+}
+int nr_pool_own_free(void *p) {
+    if (!p || !g_nown) return 0;
+    pthread_mutex_lock(&g_omu);
+    own_ent *e = NULL; for (int i = 0; i < g_nown; i++) if (g_own[i].ptr == p && !g_own[i].dead) { e = &g_own[i]; break; }
+    if (!e) { pthread_mutex_unlock(&g_omu); return 0; }
+    e->dead = 1; e->dead_ns = own_now(); g_own_live -= e->size;
+    const uint8_t *lo = e->alias, *hi = e->alias + e->size; VkBuffer eb = e->buf;
+    pthread_mutex_unlock(&g_omu);
+    // a pool still registered on it (the game frees storage after finalizing the pool; a pool left over would have the GPU read freed memory): dropped now
+    for (;;) { const void *left = NULL;
+        pthread_mutex_lock(&g_pmu);
+        for (int i = 0; i < g_npools; i++) if (g_pools[i].fd == PK_OWN && g_pools[i].buf == eb && g_pools[i].base >= lo && g_pools[i].base < hi) { left = g_pools[i].base; break; }
+        pthread_mutex_unlock(&g_pmu);
+        if (!left) break;
+        NRED_ONCE(ownleft, "memory pool %p: its storage freed while the pool is still registered: dropped first", left);
+        nr_pool_del(left); }
+    pthread_mutex_lock(&g_omu); own_reap(); pthread_mutex_unlock(&g_omu);
+    return 1;
+}
+
 void nr_pool_add(const void *mem, uint64_t size) {
     nr_init();
     if (!N.dev || !mem || !size) return;
+    if (g_nown) { VkBuffer b; VkDeviceMemory dm; VkDeviceSize sh; const char *kind; uint8_t *cpu;   // (storage we allocated: no import, no mapping over the pages)
+        if (own_find(mem, size, &b, &dm, &sh, &kind, &cpu)) { pool_put(mem, size, b, dm, sh, PK_OWN); pool_tally(kind, "own memory", size);
+            pool_gpu_check(b, sh, cpu, (size_t)size, kind); return; }
+        pthread_mutex_lock(&g_omu); own_reap(); pthread_mutex_unlock(&g_omu); }
+    pool_tally("other", pool_route_name(), size);
     if (!N.host_import) { VkBuffer b; VkDeviceMemory dm; VkDeviceSize sh;
-        if (nr_pool_fd_add(mem, size, &b, &dm, &sh)) pool_put(mem, size, b, dm, sh, 1); else NLOG("[RED] pool %p (%llu bytes): not backed: the GPU cannot read it", mem, (unsigned long long)size);
+        if (nr_pool_fd_add(mem, size, &b, &dm, &sh)) pool_put(mem, size, b, dm, sh, PK_FD); else NLOG("[RED] pool %p (%llu bytes): not backed: the GPU cannot read it", mem, (unsigned long long)size);
         return; }
     uintptr_t a = (uintptr_t)mem, al = N.import_align ? N.import_align : 4096, lo = a & ~(al - 1), hi = (a + size + al - 1) & ~(al - 1);
     VkMemoryHostPointerPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
@@ -299,7 +435,7 @@ void nr_pool_add(const void *mem, uint64_t size) {
     VkDeviceMemory dm; VkResult r = nrv.vkAllocateMemory(N.dev, &ai, NULL, &dm);
     if (r) { NLOG("[RED] pool %p (%llu bytes): import failed (%d)", mem, (unsigned long long)size, r); nrv.vkDestroyBuffer(N.dev, b, NULL); return; }
     nrv.vkBindBufferMemory(N.dev, b, dm, 0);
-    pool_put(mem, size, b, dm, a - lo, 0);
+    pool_put(mem, size, b, dm, a - lo, PK_IMPORT);
 }
 void nr_pool_del(const void *mem) {
     const void *gone = NULL; uint64_t gsize = 0;
@@ -307,7 +443,8 @@ void nr_pool_del(const void *mem) {
     for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) { gone = g_pools[i].base; gsize = g_pools[i].size;
         __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
         nr_finish();   // (the GPU may still read it)
-        if (g_pools[i].fd) nr_pool_fd_del(g_pools[i].base, g_pools[i].size, g_pools[i].buf, g_pools[i].mem);   // (the game's pages back first)
+        if (g_pools[i].fd == PK_FD) nr_pool_fd_del(g_pools[i].base, g_pools[i].size, g_pools[i].buf, g_pools[i].mem);   // (the game's pages back first)
+        else if (g_pools[i].fd == PK_OWN) {}   // (the storage's own block keeps buffer and memory: nr_pool_own_free gives them back)
         else { nrv.vkDestroyBuffer(N.dev, g_pools[i].buf, NULL); nrv.vkFreeMemory(N.dev, g_pools[i].mem, NULL); }
         memmove(g_pools + i, g_pools + i + 1, (g_npools - i - 1) * sizeof *g_pools); g_npools--; break; }
     pthread_mutex_unlock(&g_pmu);

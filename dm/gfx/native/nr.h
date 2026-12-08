@@ -93,6 +93,13 @@ VkBuffer nr_buf_make(VkDeviceSize n, VkBufferUsageFlags use, VkMemoryPropertyFla
 void nr_pool_add(const void *mem, uint64_t size);
 void nr_pool_del(const void *mem);
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left);
+// Pools whose storage our code allocates (DM_NR_POOL_OWN=1, nr_core.c): plain host-visible Vulkan memory, mapped once, handed to the game in place of the block its
+// own allocator would have given (gr's copies of the game functions that make a pool's storage: gr_pool_own_alloc). No import, no export, no dma-heap, no mmap over
+// the game's pages. NULL: not used (switch off, no device, no coherent host-visible memory): the caller allocates as the game does
+void *nr_pool_own_alloc(uint64_t size, const char *kind);
+int nr_pool_own_free(void *p);                      // 1: p was ours (freed once the GPU and the game's deferred users are done with it); 0: not ours, the caller frees it
+void nr_pool_own_alias(void *own, const void *at);  // the PC golden player: own memory stands for the pool recorded at `at` (the recording's addresses are fixed)
+int nr_pool_own_on(void);                           // DM_NR_POOL_OWN=1
 
 // ---- nr_pool_fd.c (owner: session 28): pools on drivers without host import (Adreno / Mali on Android): GPU memory mapped over the pool's pages ----
 void nr_pool_fd_dev_exts(const char **dext, uint32_t *n);   // before vkCreateDevice (N.inst, N.pd, N.props set): picks the route, appends its extensions (up to 3)

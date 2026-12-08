@@ -120,6 +120,29 @@ static int in_family(const char *title) {   // this engine build runs the games 
     return 0;
 }
 
+// ---------- DM_NR_POOL_OWN=1: the pools on the native renderer's own memory (nr_core.c nr_pool_own_alloc) ----------
+// In the game the own route hands the game our mapped Vulkan memory as a pool's storage, so the game's pointer IS that memory. A recording's addresses are fixed
+// (its submissions hold them), so here each recorded pool gets an own block standing for it (nr_pool_own_alias): the renderer's side is the game's (the pool's
+// buffer is the own block's, no host import), and every write the recording makes to the pool's addresses is made to its block as well, so the GPU sees what the
+// game wrote. CPU readers of the pool (image uploads) still read the recorded addresses, which hold the same bytes. What the GPU writes into a pool stays in the
+// block (as in the game); nothing here reads that back on the CPU but the picture, which comes from images
+typedef struct { uint8_t *addr, *own; uint64_t size; } gown;
+static gown *g_gown; static int g_ngown;
+void *nr_pool_own_alloc(uint64_t size, const char *kind) __attribute__((weak));
+void nr_pool_own_alias(void *own, const void *at) __attribute__((weak));
+int nr_pool_own_on(void) __attribute__((weak));
+static void own_pool(uint8_t *addr, uint64_t size) {
+    if (!nr_pool_own_alloc || !nr_pool_own_on || !nr_pool_own_on()) return;
+    uint8_t *o = nr_pool_own_alloc(size, "golden recording's pool"); if (!o) return;
+    memcpy(o, addr, (size_t)size);   // (what the recording put there before the pool chunk)
+    nr_pool_own_alias(o, addr);
+    g_gown = realloc(g_gown, (size_t)(g_ngown + 1) * sizeof *g_gown); g_gown[g_ngown++] = (gown){ addr, o, size };
+}
+static void own_write(uint64_t a, const uint8_t *src, uint64_t n) {   // a recorded write, also into the own blocks it touches
+    for (int i = 0; i < g_ngown; i++) { uint64_t lo = (uint64_t)(uintptr_t)g_gown[i].addr, hi = lo + g_gown[i].size, s = a > lo ? a : lo, e = a + n < hi ? a + n : hi;
+        if (s < e) memcpy(g_gown[i].own + (s - lo), src + (s - a), (size_t)(e - s)); }
+}
+
 static uint8_t *g_last_subm;
 static void subm_replay(const uint8_t *d) {   // one recorded submission through the backend, waited for
     golden_subm s; memcpy(&s, d, sizeof s); const uint64_t *h = (const uint64_t *)(d + sizeof s);
@@ -194,11 +217,13 @@ int main(int argc, char **argv) {
         chunk *c = &g_ch[i]; uint8_t *d = NULL;
         if (skip) { char t[5] = { 0 }; memcpy(t, &c->h.type, 4); for (int k = 0; k < 4; k++) t[k] = t[k] == ' ' ? 0 : (char)(t[k] | 0x20); if (*t && strcasestr(skip, t)) continue; }
         switch (c->h.type) {
-            case GC_POOL: { golden_pool *p = inflate_chunk(c); for (size_t k = 0; p && k < c->h.raw / sizeof *p; k++) { mtl_pool_add((const void *)(uintptr_t)p[k].addr, p[k].size); nvn_dirty_add_range((const void *)(uintptr_t)p[k].addr, p[k].size); } free(p); break; }
+            case GC_POOL: { golden_pool *p = inflate_chunk(c); for (size_t k = 0; p && k < c->h.raw / sizeof *p; k++) { own_pool((uint8_t *)(uintptr_t)p[k].addr, p[k].size); mtl_pool_add((const void *)(uintptr_t)p[k].addr, p[k].size); nvn_dirty_add_range((const void *)(uintptr_t)p[k].addr, p[k].size); } free(p); break; }
             case GC_MEM: { d = inflate_chunk(c); size_t o = 0;
                 while (d && o + sizeof(golden_mem_run) <= c->h.raw) { golden_mem_run r; memcpy(&r, d + o, sizeof r); o += sizeof r;
                     if (o + r.len > c->h.raw) break;
-                    dm_guest_write_prepare((void *)(uintptr_t)r.addr, (size_t)r.len); memcpy((void *)(uintptr_t)r.addr, d + o, (size_t)r.len); o += r.len; }
+                    dm_guest_write_prepare((void *)(uintptr_t)r.addr, (size_t)r.len); memcpy((void *)(uintptr_t)r.addr, d + o, (size_t)r.len);
+                    if (g_ngown) own_write(r.addr, d + o, r.len);
+                    o += r.len; }
                 break; }
             case GC_TREG: { golden_treg *t = inflate_chunk(c); for (size_t k = 0; t && k < c->h.raw / sizeof *t; k++) mtl_reg_tex(t[k].id, t[k].ok ? &t[k].t : NULL, t[k].has_v ? &t[k].v : NULL); free(t); break; }
             case GC_SREG: { golden_sreg *s = inflate_chunk(c); for (size_t k = 0; s && k < c->h.raw / sizeof *s; k++) if (s[k].ok) mtl_reg_samp(s[k].id, &s[k].p); free(s); break; }

@@ -12,6 +12,13 @@ extern uint8_t *g_gr_main;
 extern int g_gr_game;
 void gr_set_main(uint8_t *base, int game);
 
+// A memory pool's storage from the native renderer's own Vulkan memory (DM_NR_POOL_OWN=1 with DM_RENDERER=native; gr_hooks.c, dm/gfx/native nr_pool_own_alloc), in
+//   the host copies of the game functions that allocate a pool's storage and free it again: the game's raw pointer and the GPU then share the same bytes with no
+//   page tricks. Only where EVERY free of that storage is also a host copy (else the game's allocator would get our block back). NULL: allocate as the game does.
+//   gr_pool_own_free: 1 when the block was ours (given back), 0 when the caller frees it as the game does
+void *gr_pool_own_alloc(uint64_t size, const char *kind);
+int gr_pool_own_free(void *p);
+
 // An NVN function as the game calls it: main+<got> is a GOT entry holding the address of the game's slot for that function (the NVN table the game fetched by name at
 //   start), and the slot holds the function (ADRP / LDR X8, [X8, #got] / LDR Xn, [X8]: checked in main+0x189cd70). The GOT entries are data, at the same offsets in
 //   both builds (checked: slots.py). Typed at the call: GR_NVN(0x2614918, void (*)(void *, int))(cb, 3)

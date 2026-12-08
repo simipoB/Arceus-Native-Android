@@ -20,6 +20,20 @@ void gr_set_main(uint8_t *base, int game) {
     if (game == 4) *(void **)(void *)(base + 0x46d8da8) = &gr_bufmap_slot;
 }
 
+// Pool storage from the native renderer's own memory (gr.h). Only while the native renderer draws (the pools go to it: rsel_select.c), and not with DM_GR_OFF set:
+//   that switch hands chosen host copies back to the game, and a free left to the game would give our block to the game's allocator
+void *nr_pool_own_alloc(uint64_t size, const char *kind) __attribute__((weak));
+int nr_pool_own_free(void *p) __attribute__((weak));
+void *gr_pool_own_alloc(uint64_t size, const char *kind) {
+    static int on = -1;
+    if (on < 0) { const char *r = getenv("DM_RENDERER"), *o = getenv("DM_NR_POOL_OWN"), *off = getenv("DM_GR_OFF");
+        on = nr_pool_own_alloc && o && atoi(o) == 1 && r && !strcmp(r, "native") && !(off && *off);
+        if (o && atoi(o) == 1 && !on) LOG("[gr] DM_NR_POOL_OWN=1 not applied (%s): pool storage from the game's allocators", !nr_pool_own_alloc ? "no native renderer in this build"
+                                          : !(r && !strcmp(r, "native")) ? "DM_RENDERER is not native" : "DM_GR_OFF is set"); }
+    return on ? nr_pool_own_alloc(size, kind) : NULL;
+}
+int gr_pool_own_free(void *p) { return p && nr_pool_own_free && nr_pool_own_free(p); }
+
 typedef struct { uint64_t off; int64_t sword_d; uint32_t check; void *fn; const char *name; } gr_hook_t;
 typedef struct { int mode, game; gr_hook_t h; } gr_hook_m;   // (game: 1 Sword / Shield 1.3.2 (Sword by the shift), 3 Legends: Arceus 1.1.1)
 // stage 1, Legends: Arceus (gr_api_arc.c)
@@ -310,7 +324,7 @@ void palj_object_destroy(void); void palj_texture_init(void); void palj_texture_
 void palj_buffer_create_opt(void); void palj_texture_create_opt(void); void palj_register_buffer(void); void palj_register_texture(void);
 void palj_register_wrapped(void); void palj_register_buffer_opt(void); void palj_register_texture_opt(void); void palj_sampler_get(void);
 void palj_sampler_wrap(void); void palj_attrib_cache(void); void palj_stream_cache(void); void palj_program_delete(void);
-void palj_pool_allocator_create(void); void palj_device_resources(void); void arc4_bm_29b2420(void); void arc4_bm_29b81e4(void);
+void palj_pool_allocator_create(void); void palj_pool_allocator_dtor(void); void palj_device_resources(void); void arc4_bm_29b2420(void); void arc4_bm_29b81e4(void);
 void arc4_bm_29c96f4(void); void arc4_bm_29c983c(void); void arc4_bm_29d1420(void); void arc4_bm_29d17d4(void);
 void arc4_bm_29d1f4c(void); void arc4_bm_29d2710(void); void arc4_bm_29d3180(void); void arc4_bm_29d3314(void);
 void arc4_bm_29d34a8(void); void arc4_bm_29d4ce8(void); void arc4_bm_29d5408(void); void arc4_bm_copy4000_a(void);

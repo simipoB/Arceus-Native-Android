@@ -664,6 +664,7 @@ PAL = [
     ('palj_stream_cache', 0xb76ba4),
     ('palj_program_delete', 0xea2ee8),
     ('palj_pool_allocator_create', 0x1587e24),
+    ('palj_pool_allocator_dtor', 0x264c888),   # (its storage's only free: a host copy so DM_NR_POOL_OWN's blocks go back to the native renderer)
     ('palj_device_resources', 0x1584fe4),
     ('palk_frame_job', 0xccfe14),   # (gr_api_pal_gfx5.c: the render-thread frame job and the main loop, translated instruction by instruction)
     ('palk_main_loop', 0x2b79f60),

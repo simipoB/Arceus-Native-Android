@@ -1937,12 +1937,16 @@ uint8_t *arc4_pool_create(uint8_t *alloc, uint8_t *const *pal, const uint64_t *p
     NVNCALL(0x42f0310, nvnMemoryPoolBuilderSetDevice, void (*)(void *, void *))(b, A4_PTR(dinfo, 0));
     NVNCALL(0x42f0328, nvnMemoryPoolBuilderSetFlags, void (*)(void *, int32_t))(b, A4_I32(dinfo, 8));
     uint64_t asz = size & ~0xfffull;
-    uint8_t *p = A4_VFN(sal, 0x10, uint8_t *(*)(void *, uint64_t, uint64_t))(sal, asz, 0x1000);
+    // the storage: the native renderer's own Vulkan memory where DM_NR_POOL_OWN=1 (gr.h gr_pool_own_alloc). Its only free is the destructor body below, which all
+    //   six destructor entries reach (main+0x2a8d414 / +0x2a8d580 / +0x2a8da20 / +0x2a8db8c / +0x2a8dd8c / +0x2a8def8: the only six readers of the finalize slot
+    //   main+0x42f0360, all hooked); the pool's range allocator (+0x68, main+0x2a91894(size, 0)) hands out offsets, not pointers
+    uint8_t *p = (uint8_t *)gr_pool_own_alloc(asz, "Arceus GF pool object");
+    if (!p) p = A4_VFN(sal, 0x10, uint8_t *(*)(void *, uint64_t, uint64_t))(sal, asz, 0x1000);
     uint8_t *old = A4_PTR(o, 0x160);
     A4_PTR(o, 0x160) = p;
     if (old) {
         uint8_t *oal = A4_PTR(o, 0x168); uint64_t osz = A4_U64(o, 0x170), oalg = A4_U64(o, 0x178);
-        arc4_free(oal, old, osz, oalg);
+        if (!gr_pool_own_free(old)) arc4_free(oal, old, osz, oalg);
     }
     A4_PTR(o, 0x168) = sal; A4_U64(o, 0x170) = asz;
     A4_U64(o, 0x178) = 0x1000;
@@ -1965,7 +1969,7 @@ static uint64_t arc4rs1_pool_dtor(uint8_t *o) {
     NVNCALL(0x42f0360, nvnMemoryPoolFinalize, void (*)(void *))(o + 0x180);
     uint8_t *p = A4_PTR(o, 0x160);
     A4_U64(o, 0x160) = 0;
-    if (p) {
+    if (p && !gr_pool_own_free(p)) {   // (own memory: back to the native renderer, which keeps it a moment as the game's deferred free would)
         uint8_t *al = A4_PTR(o, 0x168); uint64_t sz = A4_U64(o, 0x170), algn = A4_U64(o, 0x178);
         arc4_free(al, p, sz, algn);
     }

@@ -1234,7 +1234,7 @@ int32_t sig2_smpheap_register(uint8_t *h, void *smp) {
 //   NVNmemoryPool, +0x188 its range allocator, +0x448 the storage, +0x450 its CPU mapping, +0x458 the storage again) ----------
 static void sig2b_heap_release(uint8_t *m) {
     if (m[0x78]) { NVNCALL_GOT(0x2614ae8, nvnMemoryPoolFinalize, void (*)(void *))(m + 0x80); m[0x78] = 0; }
-    if (AT(void *, m, 0x448)) { void *a = AT(void *, m, 0x180); SIG2B_FREE(a, AT(void *, m, 0x448), SIG2B_STR_MEM, 0x13b); AT(void *, m, 0x448) = NULL; }
+    if (AT(void *, m, 0x448)) { void *a = AT(void *, m, 0x180); if (!gr_pool_own_free(AT(void *, m, 0x448))) SIG2B_FREE(a, AT(void *, m, 0x448), SIG2B_STR_MEM, 0x13b); AT(void *, m, 0x448) = NULL; }
 }
 // main+0x552a50 (MemoryHeap destructor): the vtables (from the GOT entry main+0x2614ae0: +0x10 / +0xc0), its range allocator torn down (main+0x4bd600 /
 //   +0x4bccf0), the pool finalized, the storage freed, the name freed, the base destructor (main+0x4bf750 on +0x10)
@@ -1263,7 +1263,12 @@ int sig2_memheap_init(uint8_t *m, const uint8_t *d) {
     int32_t sz = AT(int32_t, d, 0); uint32_t asz = (uint32_t)((sz > 0x1000 ? sz : 0x1000) + 0xfff) & 0xfffff000u;
     int64_t n = (int32_t)asz;
     void *a = AT(void *, m, 0x180);
-    void *p = SIG2B_ALLOC(a, (uint64_t)n, 0x1000, SIG2B_STR_MEM, 0xb6); AT(void *, m, 0x448) = p;
+    // the storage: the native renderer's own Vulkan memory where DM_NR_POOL_OWN=1 (gr.h gr_pool_own_alloc). Both frees of +0x448 are host copies (here and
+    //   sig2b_heap_release, from the hooked destructor / Finalize; the deleting destructor main+0x552b40 and the thunks +0x552b30 / +0x552b70 reach main+0x552a50);
+    //   the game's own heap functions main+0x553000 / +0x553070 / +0x5530c0 only turn range-allocator pointers into offsets from +0x458, the same block
+    void *p = gr_pool_own_alloc((uint64_t)n, "Galar SiGfx memory heap");
+    if (!p) p = SIG2B_ALLOC(a, (uint64_t)n, 0x1000, SIG2B_STR_MEM, 0xb6);
+    AT(void *, m, 0x448) = p;
     if (!p) return 0;
     if (AT(void *, d, 0x40)) SIG2B_MEMCPY(p, AT(void *, d, 0x40), (uint64_t)(int64_t)AT(int32_t, d, 0x34));
     else SIG2B_MEMSET(p, 0, (uint64_t)n);
@@ -1277,7 +1282,9 @@ int sig2_memheap_init(uint8_t *m, const uint8_t *d) {
     NVNCALL_GOT(0x2614b00, nvnMemoryPoolBuilderSetFlags, void (*)(void *, int32_t))(bld, (int32_t)AT(uint32_t, m, 0x74));
     NVNCALL_GOT(0x2614b08, nvnMemoryPoolBuilderSetStorage, void (*)(void *, void *, uint64_t))(bld, AT(void *, m, 0x448), (uint64_t)n);
     if (NVNCALL_GOT(0x2614b10, nvnMemoryPoolInitialize, uint8_t (*)(void *, const void *))(m + 0x80, bld) != 1) {
-        void *al = AT(void *, m, 0x180); SIG2B_FREE(al, AT(void *, m, 0x448), SIG2B_STR_MEM, 0x110); return 0;   // (+0x448 is left as it is, as the game does)
+        void *al = AT(void *, m, 0x180);
+        if (gr_pool_own_free(AT(void *, m, 0x448))) { AT(void *, m, 0x448) = NULL; return 0; }   // (ours: cleared, or the release would hand it to the game's allocator)
+        SIG2B_FREE(al, AT(void *, m, 0x448), SIG2B_STR_MEM, 0x110); return 0;   // (+0x448 is left as it is, as the game does)
     }
     AT(void *, m, 0x458) = AT(void *, m, 0x448);
     if (m[0x74] & 6) AT(void *, m, 0x450) = NVNCALL_GOT(0x2614b18, nvnMemoryPoolMap, void *(*)(const void *))(m + 0x80);
