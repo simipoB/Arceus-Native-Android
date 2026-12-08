@@ -32,9 +32,13 @@ def fmt_bytes(f):
     return 4
 def is_depth(f): return 124 <= f <= 130
 
-def parse(path):
+def parse(path, frame=None):   # frame: None all; -1 the last (after the last "frame" line, golden_play DM_GOLDEN_REPEAT); k the k-th
     passes, draws, disps, xfers = collections.OrderedDict(), [], [], collections.Counter()
-    for ln in open(path):
+    lines = open(path).read().split("\n")
+    if frame is not None:
+        marks = [i for i, l in enumerate(lines) if l == "frame"]
+        if marks: k = marks[frame] if frame < 0 else marks[frame - 1] if frame > 0 else -1; nxt = [m for m in marks if m > k]; lines = lines[k + 1:nxt[0] if nxt else len(lines)]
+    for ln in lines:
         t = ln.split()
         if not t: continue
         if t[0] == 'pass':
@@ -103,8 +107,8 @@ def spv_local_size(path):   # OpExecutionMode %main LocalSize x y z
         i += wc
     return 64
 
-def model(folder, gpu, top, jout):
-    G = GPUS[gpu]; passes, draws, disps, xfers = parse(os.path.join(folder, 'frame.txt'))
+def model(folder, gpu, top, jout, frame=None):
+    G = GPUS[gpu]; passes, draws, disps, xfers = parse(os.path.join(folder, 'frame.txt'), frame)
     need = set()
     for d in draws:
         if d['vs'] != '0' * 16: need.add((d['vs'], 'vertex'))
@@ -160,7 +164,7 @@ def model(folder, gpu, top, jout):
             pb = sum(2 * nbytes(a) for a in p['att'] if a['ld'] == LOAD and a['img'] in pst)
             if pb:
                 fr = sum(d['fsinv'] for d in p['draws'])
-                if same and self_read:   # split because its draws sample their own targets (gr_vk_hazard): a copy once, or tile-local reads, in place of a store and a load each time
+                if same and self_read:   # same targets again, and its draws sample them (12-08 Arceus: the splits were particle dispatches, fixed by DM_GR_HOIST, not the reads)
                     cand['hazard_split'].append((msb(pb), p['id'], '%d draws, %d fragments: samples its own %s, so a new pass on the same targets (store + load)' %
                                                  (len(p['draws']), fr, '/'.join(sorted({a['role'] for a in self_read})))))
                 else:
@@ -203,7 +207,7 @@ def model(folder, gpu, top, jout):
         s = sc[(h, 'fragment' if st == 'fs' else 'vertex')]
         P('| %s | %s | %.2f | %.2f | %s | %s |' % (st, h, ms(c), s['cyc'], s['fp16'], 'yes' if s['late_zs'] or s['discard'] else ''))
     P('\n### Tile-memory candidates')
-    names = dict(hazard_split='Pass splits because draws sample their own targets', store_unused='Stores nothing reads again (store op DONT_CARE / NONE)', store_then_load='Store then load of the same image by the next pass (merge)',
+    names = dict(hazard_split='Same-target splits whose draws then sample those targets (the split may come from a dispatch or barrier: DM_NR_LOGPASS says which)', store_unused='Stores nothing reads again (store op DONT_CARE / NONE)', store_then_load='Store then load of the same image by the next pass (merge)',
                  tile_local='Sampled by the next pass at the same size (keep in tile memory: subpass / input attachment)', tile_over='Tile buffer over budget',
                  dead_vertex='Vertex work for draws with nothing left to draw')
     for k in ('hazard_split', 'store_then_load', 'tile_local', 'store_unused', 'dead_vertex', 'tile_over'):
@@ -215,6 +219,6 @@ def model(folder, gpu, top, jout):
     return '\n'.join(out)
 
 if __name__ == '__main__':
-    ap = argparse.ArgumentParser(); ap.add_argument('folder'); ap.add_argument('--gpu', default='G57MC2,G615MC6,G720MC7'); ap.add_argument('--top', type=int, default=20); ap.add_argument('--json')
+    ap = argparse.ArgumentParser(); ap.add_argument('folder'); ap.add_argument('--gpu', default='G57MC2,G615MC6,G720MC7'); ap.add_argument('--top', type=int, default=20); ap.add_argument('--json'); ap.add_argument('--frame', type=int, help='-1: the last repeated frame (DM_GOLDEN_REPEAT)')
     a = ap.parse_args()
-    for g in a.gpu.split(','): print(model(a.folder, g, a.top, a.json)); print()
+    for g in a.gpu.split(','): print(model(a.folder, g, a.top, a.json, a.frame)); print()

@@ -8,6 +8,7 @@
 //   disp <x> <y> <z> <cs>                                                           each dispatch (outside passes)
 //   xfer <kind> <bytes>                                                             copies, blits, clears outside passes (bytes moved, roughly)
 //   sub                                                                             a submission ended (the counts above belong to it)
+//   frame                                                                           golden_play DM_GOLDEN_REPEAT: a repeated frame begins
 // Shaders: <folder>/<hash>.spv once each. Needs inline recording (no DM_GR_CACHE), DM_NR_MT off, and host query reset (Vulkan 1.2): else it says so and stays off.
 // Not for phones: every submission waits for the GPU.
 #include "nr.h"
@@ -235,6 +236,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_submit(VkQueue q, uint32_t n, const VkSu
     pthread_mutex_unlock(&g_mu);
     return r;
 }
+
+void nr_mm_frame(void);
+void nr_mm_frame(void) { if (!g_f) return; pthread_mutex_lock(&g_mu); fprintf(g_f, "frame\n"); fflush(g_f); pthread_mutex_unlock(&g_mu); }   // (golden_play DM_GOLDEN_REPEAT: a new frame begins; mali_model.py --frame)
 
 static uint32_t fmt_bytes(uint32_t f) {   // (bytes per texel of the formats the games draw into; others 4)
     switch (f) {
