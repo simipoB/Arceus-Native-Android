@@ -96,7 +96,8 @@ static lin_t g_lin[2]; static setcur_t g_setcur;
 //   routine (main+0x270e96c: highlight, callbacks) called, which is all Shield's set-cursor does. Any menu (Arceus has no battles-only rule)
 typedef void (*moved_t)(void *list, int32_t now, int32_t old, int x);
 static moved_t g_moved; static unsigned g_mo = 0x408, g_io = 0x40, g_is = 16, g_iw = 1;
-static _Atomic int g_feed_now; static _Atomic uint64_t g_lin_ns;   // (the last time a hooked list took input: a screen without one is not waited on)   // (Arceus: the draw feed for a tap on a list item only; the watcher and everything else keep the memory scans they were tuned on)
+static _Atomic int g_feed_now, g_feed_keep;   // (Arceus: g_feed_now, the draw feed's panes for a tap; g_feed_keep, the last scan's lists and pop-ups kept with them)
+static _Atomic uint64_t g_lin_ns;   // (the last time a hooked list took input: a screen without one is not waited on)
 static struct { uint64_t h[24]; int n; _Atomic int state; int idx; char name[25]; } g_lt;   // state: 1 asked, 2 done, 3 not in the focused list
 static int list_find(uintptr_t l) {   // the tapped item's index in this list, or -1
     uintptr_t m, a, b; int32_t cols, rows;
@@ -171,7 +172,7 @@ static void feed_walk(uintptr_t p, int depth) {
 }
 static int feed_scan(void) {   // 1 = done from the feed (the panes of the layouts drawn in the last 0.3 s)
     if (!g_ldraw || (!g_setcur && !atomic_load(&g_feed_now))) return 0;
-    double t0 = now_s(); uint64_t now = mono_ns(); int nl = 0; g_nfound = 0; g_nlists = 0; g_npops = 0;
+    double t0 = now_s(); uint64_t now = mono_ns(); int nl = 0; g_nfound = 0; if (!atomic_load(&g_feed_keep)) { g_nlists = 0; g_npops = 0; }
     for (int j = 0; j < NLAY; j++) { uintptr_t a = atomic_load(&g_lay[j].lay); if (!a || now - atomic_load(&g_lay[j].t) > 300000000ull) continue;
         uintptr_t root; if (rd(a + 0x18, &root, 8) != 8 || !root) continue; nl++; feed_walk(root, 0); }
     static int logs; if (logs < 40) { logs++; fprintf(stderr, "[touch-menu] draw feed: %d panes in %d drawn layouts, %.2f ms\n", g_nfound, nl, (now_s() - t0) * 1e3); }
@@ -208,8 +209,25 @@ static void scan(int all) {
 static double g_full_t = -100;
 static tsched g_ts = { -1e9, 0 };   // the watcher's all-memory scans (touch_sched.h), under g_scan_mu
 static void full_scan(void) { if (now_s() - g_full_t < 10) return; scan(1); g_full_t = now_s(); tsched_done(&g_ts, g_full_t, g_nfound); }
-// a pane's rectangle in layout space and whether it shows (itself and every parent visible, alpha above 0), through its parents
+// A tap's pane cache (12-08): pane_get reads a pane and every parent above it, a system call each, and a tap reads the same few thousand panes many times
+//   (items, cursors, windows): 1 s a Satchel tap on the S25+. While a tap is being acted on, its thread keeps each pane's result until the next button press
+//   (press() starts a new epoch: what moves after a press is read again). Other threads read as before
+static int pane_get_raw(uintptr_t a, pane_t *p);
+enum { PCN = 16384 };
+static struct { uintptr_t a; unsigned ep; int ok; pane_t p; } g_pc[PCN];
+static _Atomic unsigned g_pc_ep; static _Atomic pid_t g_pc_tid;
+static void pc_begin(void) { static unsigned n; n = n + 1 ? n + 1 : 1; atomic_store(&g_pc_tid, gettid()); atomic_store(&g_pc_ep, n); }
+static void pc_new(void) { if (atomic_load(&g_pc_ep) && atomic_load(&g_pc_tid) == gettid()) pc_begin(); }
+static void pc_end(void) { atomic_store(&g_pc_ep, 0); }
 static int pane_get(uintptr_t a, pane_t *p) {
+    unsigned ep = atomic_load(&g_pc_ep); if (!ep || atomic_load(&g_pc_tid) != gettid()) return pane_get_raw(a, p);
+    unsigned h = (unsigned)(((a >> 4) * 2654435761u) % PCN), j = h;
+    for (unsigned k = 0; k < 4; k++) { j = (h + k) % PCN; if (g_pc[j].a == a && g_pc[j].ep == ep) { if (g_pc[j].ok) *p = g_pc[j].p; return g_pc[j].ok; } if (g_pc[j].ep != ep) break; }
+    int ok = pane_get_raw(a, p); g_pc[j].a = a; g_pc[j].ep = ep; g_pc[j].ok = ok; if (ok) g_pc[j].p = *p;
+    return ok;
+}
+// a pane's rectangle in layout space and whether it shows (itself and every parent visible, alpha above 0), through its parents
+static int pane_get_raw(uintptr_t a, pane_t *p) {
     unsigned char b[0xc8]; if (rd(a, b, sizeof b) != (ssize_t)sizeof b) return 0;
     float tx, ty, sx, sy, w, h; memcpy(&tx, b + 0x30, 4); memcpy(&ty, b + 0x34, 4); memcpy(&sx, b + 0x48, 4); memcpy(&sy, b + 0x4c, 4); memcpy(&w, b + 0x50, 4); memcpy(&h, b + 0x54, 4);
     if (!(w == w) || !(h == h) || fabsf(w) > 1e5f || fabsf(h) > 1e5f) return 0;
@@ -297,7 +315,7 @@ static void diag(float x, float y) {
         if ((strstr(p.name, "cursor") || strstr(p.name, "select") || strstr(p.name, "focus")) && nc < 16) { fprintf(stderr, "[touch-menu]   cursor-like: %-24s %lx [%.0f %.0f %.0f %.0f]\n", p.name, (unsigned long)p.a, p.x0, p.y0, p.x1, p.y1); nc++; } }
     fprintf(stderr, "[touch-menu]   %d of %d panes showing\n", nv, g_nfound);
 }
-static void press(uint64_t b) { dm_input_press_frames(b, 70000000ull, 2); usleep(90000); }   // (at least two of the game's frames: a slow frame rate swallowed 70 ms presses)
+static void press(uint64_t b) { dm_input_press_frames(b, 70000000ull, 2); usleep(90000); pc_new(); }   // (at least two of the game's frames: a slow frame rate swallowed 70 ms presses)
 static ssize_t wr_raw(uintptr_t a, const void *b, size_t n) { struct iovec l = { (void *)b, n }, r = { (void *)a, n }; return process_vm_writev(getpid(), &l, 1, &r, 1, 0); }
 // a 32-bit field of a list or pop-up object, written only while the object is still one (its first word one of the classes' vtables): the addresses are from
 // the last scan, and a menu the game has freed since may have its memory reused by anything else
@@ -315,14 +333,17 @@ static int rank(const float *u, int n, float x) { for (int i = 0; i < n; i++) if
 // own glide after it) would get it against a window that has moved on (a stress test left the Satchel drawing empty slots and the selection on its party)
 static _Atomic int g_drag; static double g_drag_end;
 static void touch_menu_drag(int on) { if (on) atomic_store(&g_drag, 1); else if (atomic_exchange(&g_drag, 0)) g_drag_end = now_s(); }
-// waits for no drag and every known list's first shown item (+0x10) to hold still for 0.15 s: 0 = still moving after 3 s
+// waits for no drag and every live list's first shown item (+0x10) to hold still for 60 ms: 0 = still dragged after 3 s. Only objects still of the class with
+//   list-like fields count (12-08: a stale object from an older scan, its memory reused, "moved" forever and held a Satchel tap 3-4 s); after 0.6 s it goes on
+//   anyway (the jump checks its list again before writing)
 static int settle(void) {
     double t0 = now_s();
     while (atomic_load(&g_drag) || now_s() - g_drag_end < 0.3) { if (now_s() - t0 > 3) return 0; usleep(30000); }
-    static int32_t a[MAXL], b[MAXL];
-    for (;;) { for (int l = 0; l < g_nlists; l++) if (rd(g_lists[l] + 0x10, &a[l], 4) != 4) a[l] = -1;
-        usleep(150000); int same = 1; for (int l = 0; l < g_nlists; l++) { if (rd(g_lists[l] + 0x10, &b[l], 4) != 4) b[l] = -1; if (b[l] != a[l]) same = 0; }
-        if (same) return 1; if (now_s() - t0 > 3) return 0; }
+    static int32_t a[MAXL], b[MAXL]; static char ok[MAXL];
+    for (int l = 0; l < g_nlists; l++) { int32_t f[8]; ok[l] = rd(g_lists[l] + 8, f, sizeof f) == (ssize_t)sizeof f && is_obj(g_lists[l]) && f[0] > 0 && f[6] > 0 && f[6] <= 16 && f[7] > 0 && f[7] <= 32; }
+    for (;;) { for (int l = 0; l < g_nlists; l++) if (!ok[l] || rd(g_lists[l] + 0x10, &a[l], 4) != 4) a[l] = -1;
+        usleep(60000); int same = 1; for (int l = 0; l < g_nlists; l++) { if (!ok[l] || rd(g_lists[l] + 0x10, &b[l], 4) != 4) b[l] = -1; if (b[l] != a[l]) same = 0; }
+        if (same || now_s() - t0 > 0.6) { double w = now_s() - t0; if (w > 0.2) fprintf(stderr, "[touch-menu] settle: %.0f ms%s\n", w * 1e3, same ? "" : ", a list still moving: on anyway"); return 1; } }
 }
 // The list a scroll drag moves (touch_ui.c holds the stick): the last one a tap jumped in or seen moving, else the longest known one (the Satchel's items:
 // focused when it opens). At its top row (stick up) or last row (down) the drag lets go of the stick: held on, the game moves on from the list's edge
@@ -417,7 +438,7 @@ static int jump(const pane_t *t) {
         if (!wr_field(g_lists[l], 0x14, pre)) continue;
         press(b);
         int32_t now = -1; float ax = 0, ay = 0; int on = 0;
-        for (int k = 0; k < 8 && !on; k++) { usleep(50000); rd(g_lists[l] + 0x14, &now, 4);
+        for (int k = 0; k < 8 && !on; k++) { usleep(50000); pc_new(); rd(g_lists[l] + 0x14, &now, 4);
             ncur = cursors_all(ca, cxs, cys); for (int c = 0; c < ncur; c++) if (cxs[c] >= t->x0 && cxs[c] <= t->x1 && cys[c] >= t->y0 && cys[c] <= t->y1) { on = 1; ax = cxs[c]; ay = cys[c]; } }
         fprintf(stderr, "[touch-menu] jump: list %lx (%d items, %d x %d) index %d -> %d (written %d, %s), cursor %s (%.0f, %.0f)\n", (unsigned long)g_lists[l], count, cols, rows,
                 idx, to, pre, b == DM_BTN_RIGHT ? "Right" : b == DM_BTN_LEFT ? "Left" : b == DM_BTN_DOWN ? "Down" : "Up", on ? "on it" : "not on it", ax, ay);
@@ -456,12 +477,17 @@ static int popup_tap(float x, float y) {
     if (cur == to) { fprintf(stderr, "[touch-menu] pop-up %s: on choice %d already: A\n", w.name, to); press(DM_BTN_A); return 1; }
     // several pop-up objects match (the game keeps the closed ones, at choice 0): each gets the neighbour, the one the press moves is the live one, the rest get theirs back
     static uintptr_t pa[MAXL]; static int32_t po[MAXL]; int np = 0; int32_t pre = to > 0 ? to - 1 : to + 1; uint64_t b = to > 0 ? DM_BTN_DOWN : DM_BTN_UP;
-    for (int again = 0; again < 2 && !np; again++) { if (again) full_scan();
+    for (int again = 0; again < 2 && !np; again++) { if (again) { if (g_moved) break; full_scan(); }   // (Arceus: no 1.6 s scan for it, the highlight below)
         for (int l = 0; l < g_npops && np < MAXL; l++) { int32_t f[3]; if (rd(g_pops[l] + 8, f, sizeof f) != (ssize_t)sizeof f || f[2] != n || f[0] != cur) continue;
             if (wr_field(g_pops[l], 8, pre)) { pa[np] = g_pops[l]; po[np] = f[0]; np++; } } }
+    if (!np && g_moved) {   // (Arceus: the live object is one the kept mappings do not hold: by the highlight, a row a press, at most a few)
+        for (int k = 0; k < n + 2; k++) { int r = hl_row(&w, o, n); if (r < 0) break;
+            if (r == to) { press(DM_BTN_A); fprintf(stderr, "[touch-menu] pop-up %s: on choice %d after %d presses by the highlight: A\n", w.name, to, k); return 1; }
+            press(r < to ? DM_BTN_DOWN : DM_BTN_UP); usleep(60000); pc_new(); }
+        fprintf(stderr, "[touch-menu] pop-up %s: the highlight did not reach choice %d\n", w.name, to); return 1; }
     if (!np) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on choice %d of %d in pop-up %s (highlight on %d): no pop-up object (%d known)\n", x, y, to, n, w.name, cur, g_npops); return 1; }
     press(b);
-    int live = -1, on = 0; for (int k = 0; k < 8 && live < 0 && !on; k++) { usleep(50000); for (int q = 0; q < np; q++) { int32_t v; if (rd(pa[q] + 8, &v, 4) == 4 && v == to) live = q; }
+    int live = -1, on = 0; for (int k = 0; k < 8 && live < 0 && !on; k++) { usleep(50000); pc_new(); for (int q = 0; q < np; q++) { int32_t v; if (rd(pa[q] + 8, &v, 4) == 4 && v == to) live = q; }
         on = hl_row(&w, o, n) == to; }   // (or the highlight is there: the live object may be one the scans have not met yet)
     for (int q = 0; q < np; q++) if (q != live) { int32_t v; if (rd(pa[q] + 8, &v, 4) == 4 && v == pre) wr_field(pa[q], 8, po[q]); }
     fprintf(stderr, "[touch-menu] pop-up %s (%d choices, %d objects): %d -> %d (written %d, %s): %s\n", w.name, n, np, cur, to, pre, b == DM_BTN_DOWN ? "Down" : "Up", live >= 0 ? "on it" : on ? "highlight on it" : "not on it");
@@ -469,8 +495,8 @@ static int popup_tap(float x, float y) {
     else for (int k = 0; k < n + 2; k++) {   // the live object is a new one the scans have not met: the rest of the way by the highlight, a row a press
         int r = hl_row(&w, o, n); if (r < 0) break;
         if (r == to) { press(DM_BTN_A); fprintf(stderr, "[touch-menu] pop-up %s: on choice %d by the highlight: A\n", w.name, to); break; }
-        press(r < to ? DM_BTN_DOWN : DM_BTN_UP); usleep(120000); }
-    if (live < 0) full_scan();   // (for the next tap: the live one is in mappings the scans did not keep)
+        press(r < to ? DM_BTN_DOWN : DM_BTN_UP); usleep(120000); pc_new(); }
+    if (live < 0 && !g_moved) full_scan();   // (for the next tap: the live one is in mappings the scans did not keep; not in Arceus, where the highlight walk does)
     return 1;
 }
 // A tap on a tab (L_tab_*: the Satchel's Everyday Items / Key Items, switched with L and R): the tabs are the showing L_tab_* panes beside it, left to right;
@@ -506,12 +532,18 @@ static uint64_t map_button(float x, float y) {
     return 0;
 }
 // steers the cursor into the target with D-pad presses (re-reading where it went after each one), then presses A
-static void drive_walk(float tx, float ty);
+static void drive_walk(float tx, float ty); static void cursors_pick(void);
 static void drive(float tx, float ty) {
     if (g_setcur) { scan(0); list_tap(tx, ty); return; }   // (Sword / Shield: battles only, the focused list selects the tapped item itself; no cursor walk, no B)
-    if (g_moved && mono_ns() - atomic_load(&g_lin_ns) < 150000000ull) {   // (Arceus: an item of the focused list selected at once from the drawn panes; anything else the old way, scans and all)
-        atomic_store(&g_feed_now, 1); scan(0); atomic_store(&g_feed_now, 0); if (list_tap(tx, ty)) { scan(0); return; }   // (after it: the watcher's panes from memory again)
-        scan(0); }   // (the old way from here: its panes, lists and pop-ups from memory)
+    if (g_moved) {   // (Arceus: an item of a uikit list selected at once from the drawn panes; else the list / pop-up objects from a scan of the kept mappings and
+                     //   the panes from the draw feed: the ~8,000 drawn, not the ~38,000 in memory, which the jump read one by one several times: 3-4 s a tap, 12-08)
+        if (mono_ns() - atomic_load(&g_lin_ns) < 150000000ull) { atomic_store(&g_feed_now, 1); scan(0); atomic_store(&g_feed_now, 0); if (list_tap(tx, ty)) return; }
+        scan(0); int pop = 0; pane_t wp;   // (a pop-up under the finger: the game may stop drawing the layouts under it each frame, so they drop out of the feed: memory's panes)
+        for (int i = 0; i < g_nfound && !pop; i++) if (pane_get(g_found[i], &wp) && wp.vis && !strncmp(wp.name, "W_window", 8) && tx >= wp.x0 && tx <= wp.x1 && ty >= wp.y0 && ty <= wp.y1) pop = 1;
+        if (!pop) { atomic_store(&g_feed_now, 1); atomic_store(&g_feed_keep, 1); scan(0); cursors_pick(); }
+        else { int m = 0; for (int i = 0; i < g_nfound; i++) if (pane_get(g_found[i], &wp) && wp.vis) g_found[m++] = g_found[i];   // (only the showing ones: a few thousand of ~37,000, read over and over below)
+            fprintf(stderr, "[touch-menu] pop-up under the tap: %d of %d panes showing kept\n", m, g_nfound); g_nfound = m; cursors_pick(); }
+        drive_walk(tx, ty); atomic_store(&g_feed_keep, 0); atomic_store(&g_feed_now, 0); return; }
     drive_walk(tx, ty);
 }
 static void drive_walk(float tx, float ty) {
@@ -544,7 +576,7 @@ static void drive_walk(float tx, float ty) {
         static uintptr_t ba[MAXC]; static float bx[MAXC], by[MAXC]; int nb = lock ? 0 : cursors_all(ba, bx, by);   // (before the press, until the moving one is known)
         press(b);
         float nx = cx, ny = cy;   // where the cursor settles (it may glide): read until two reads agree, at most 0.4 s
-        for (int k = 0; k < 8; k++) { usleep(50000); float ax, ay; if (!cursor_at(&ax, &ay, lock)) break; int same = fabsf(ax - nx) < 0.5f && fabsf(ay - ny) < 0.5f; nx = ax; ny = ay; if (same && k) break; }
+        for (int k = 0; k < 8; k++) { usleep(50000); pc_new(); float ax, ay; if (!cursor_at(&ax, &ay, lock)) break; int same = fabsf(ax - nx) < 0.5f && fabsf(ay - ny) < 0.5f; nx = ax; ny = ay; if (same && k) break; }
         if (!lock) {   // the cursor this press moved, kept from now on: the smallest one may belong to another list the menu draws (the Satchel's party beside its items)
             float best = 20;   // (more than an animated cursor's wobble, ~6 units; items are ~150 apart)
             for (int i = 0; i < nb; i++) { float ax, ay; if (!cursor_ok(ba[i], &ax, &ay, NULL)) continue;
@@ -560,7 +592,7 @@ static void drive_walk(float tx, float ty) {
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_scan_mu = PTHREAD_MUTEX_INITIALIZER;   // the pane list (scan, drive, the watcher)
 // taps and presses of the game's own Back prompt, in the order they came (a Back pressed at once overtook the tap before it: the Satchel closed instead of its pop-up)
-static struct { int back; float x, y; } g_q[8]; static int g_nq, g_started;
+static struct { int back; float x, y; uint64_t t; } g_q[8]; static int g_nq, g_started;
 // Menu open = one of the game's cursor panes showing. The watcher checks the cursor panes (picked out of the pane list) twice a second and refreshes the
 // list every 12 s while no menu shows; the touch controls stay faint while a menu shows (touch_ui.c), its items being tapped directly
 static _Atomic int g_menu; static uintptr_t g_cur[2048]; static int g_ncur; static double g_scan_t;
@@ -747,11 +779,13 @@ static void *driver_main(void *a) { prctl(PR_SET_NAME, "dm-tapdrive", 0, 0, 0); 
             uint64_t b = g_sy ? (g_sy > 0 ? DM_BTN_DOWN : DM_BTN_UP) : (g_sx > 0 ? DM_BTN_RIGHT : DM_BTN_LEFT);
             if (g_sy) g_sy -= g_sy > 0 ? 1 : -1; else g_sx -= g_sx > 0 ? 1 : -1;
             pthread_mutex_unlock(&g_mu); step(b); continue; }
-        int back = g_q[0].back; float x = g_q[0].x, y = g_q[0].y; g_nq--; memmove(g_q, g_q + 1, sizeof *g_q * g_nq); int tap = !back; pthread_mutex_unlock(&g_mu);
+        int back = g_q[0].back; float x = g_q[0].x, y = g_q[0].y; uint64_t tq = g_q[0].t; g_nq--; memmove(g_q, g_q + 1, sizeof *g_q * g_nq); int tap = !back; pthread_mutex_unlock(&g_mu);
         if (back) { dm_input_press_frames(DM_BTN_B, 150000000ull, 4); usleep(200000); fprintf(stderr, "[touch-menu] the menu's own Back prompt: B\n"); continue; }
         const char *pr = getenv("DM_TOUCH_MENU_PROBE");   // (a tap in the top left corner starts it: v = Down and Up)
         if (tap && pr && x < -850 && y > 450 && setup() && atomic_load(&g_menu)) { pthread_mutex_lock(&g_scan_mu); probe(*pr == 'v'); pthread_mutex_unlock(&g_scan_mu); continue; }
-        if (tap && setup()) { pthread_mutex_lock(&g_scan_mu); drive(x, y); if (g_nfound) { cursors_pick(); g_scan_t = now_s(); } pthread_mutex_unlock(&g_scan_mu); } }
+        if (tap && setup()) { uint64_t t1 = mono_ns(); pthread_mutex_lock(&g_scan_mu); uint64_t t2 = mono_ns(); pc_begin(); drive(x, y); pc_end(); uint64_t t3 = mono_ns();
+            if (g_nfound) { cursors_pick(); g_scan_t = now_s(); } pthread_mutex_unlock(&g_scan_mu);
+            fprintf(stderr, "[touch-menu] tap timing: %.0f ms queued, %.0f ms waiting for the watcher, %.0f ms acting, %.0f ms after\n", (t1 - (tq ? tq : t1)) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, (mono_ns() - t3) / 1e6); } }
     return NULL;
 }
 static void driver_start_locked(void) { if (!g_started) { pthread_t t; if (!pthread_create(&t, NULL, driver_main, NULL)) { pthread_detach(t); g_started = 1; }
@@ -769,7 +803,7 @@ void touch_menu_tap(float x, float y, float w, float h) {
     pthread_mutex_lock(&g_mu);
     driver_start_locked();
     if (g_nq == 8) g_nq--;   // (a burst: the newest replaces the last waiting)
-    g_q[g_nq].back = 0; g_q[g_nq].x = lx; g_q[g_nq].y = ly; g_nq++; pthread_cond_signal(&g_cv); pthread_mutex_unlock(&g_mu);
+    g_q[g_nq].back = 0; g_q[g_nq].x = lx; g_q[g_nq].y = ly; g_q[g_nq].t = mono_ns(); g_nq++; pthread_cond_signal(&g_cv); pthread_mutex_unlock(&g_mu);
 }
 // a tap on the game's own Back prompt: B, after the taps still waiting
 void touch_menu_back(void) {
