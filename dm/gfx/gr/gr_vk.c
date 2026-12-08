@@ -602,7 +602,7 @@ void gr_vk_pass_end(void) { if (!P.open) return; dc_forget();
         if (t->w != P.w || t->h != P.h || memcmp(t->mem, P.rtmem, sizeof t->mem)) { memset(t, 0, sizeof *t); memcpy(t->mem, P.rtmem, sizeof t->mem); t->w = P.w; t->h = P.h; }
         else if (!P.again && t->seen < 60000) t->seen++;
         t->wrote |= P.wr_m; rect_join(t->u, P.u); if (P.dsplit) t->disp = 1; }
-    P.defer = 0;
+    P.defer = 0; nr_mw_pass_end(P.ax, P.cfmt, (uint32_t)(g_gr_draws - g_pass_draws0));   // (nr_mali.c: the white-screen check, Q_MALI_WHITE_CHECK)
     for (int k = 0; k < 9; k++) if (P.ax[k] && !(P.none_m >> k & 1)) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out; a target left as it was (store NONE) still holds what its last writer stored)
 // gr_exec.c: a barrier while the pass is open (DM_GR_BARKEEP): 1 when the pass may stay open over it, the barrier then due at its end. Inside a pass the GPU keeps
 //   draw order for attachment writes, depth / stencil tests and blending; what a barrier between draws is still for is a later draw reading what an earlier one
@@ -771,7 +771,11 @@ static void stage_writes(gr_vk_cb *c, const gr_bindings *B, nr_shader *s, int st
                     if (r->kind == SPV_RES_UBO && want > 65536) want = 65536; if (want > cap) want = cap;
                     VkDeviceSize al = r->kind == SPV_RES_UBO ? N.props.limits.minUniformBufferOffsetAlignment : N.props.limits.minStorageBufferOffsetAlignment;
                     { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && r->kind == SPV_RES_SSBO && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }   // (test: a phone's storage alignment on the PC, as nr_exec.c)
-                    if (!al || po % al == 0) { b = pb; o = po; n = want; }
+                    if (r->kind == SPV_RES_UBO && nr_ubo_snap_on()) {   // DM_VK_UBO_SNAPSHOT (vk_quirks.h Q_G615_SAFE, nr_exec.c): a copy now, the bound size + 4 KB, at most 64 KB; this frame only
+                        VkDeviceSize m = size ? size + 4096 : 65536; if (m > want) m = want; if (m > 65536) m = 65536;
+                        uint8_t *dd = cb_arena(c, m, al, &b, &o); if (dd) { memcpy(dd, (const void *)(uintptr_t)addr, m); n = m; } else { b = N.zero_buf; o = 0; n = 65536; }
+                        c->volatile_ = 1; }
+                    else if (!al || po % al == 0) { b = pb; o = po; n = want; }
                     else if (st < 5 && r->kind == SPV_RES_SSBO && h->rw && g_ngb && gb_find(st, i, &b, &o, &n)) { c->volatile_ = 1; }   // (gr_vk_bounce_prepare copied it to an aligned slot before the pass)
                     else if (st == 5 && r->kind == SPV_RES_SSBO && g_ncb_ < 16 && PRI()) {   // compute (outside any pass, on the primary): an aligned slot, copied in on the GPU now, back after the dispatch if written (nr_exec.c)
                         VkDeviceSize m = size && size < want ? size : (want < (1u << 20) ? want : 1u << 20); if (m > (64u << 20)) m = 64u << 20; m = (m + 3) & ~(VkDeviceSize)3;
@@ -1270,6 +1274,7 @@ void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t n) {
 }
 void gr_vk_update_buffer(uint64_t dst, uint64_t n, const void *data) {
     VkBuffer db; VkDeviceSize dO, dl; if (!n || !PRI()) return;
+    nr_ubo_snap_wrote(dst, n, data);   // (DM_VK_UBO_SNAPSHOT: in the game's memory now too, for the copies later draws take)
     if (!nr_pool_buf(dst, &db, &dO, &dl)) { memcpy((void *)(uintptr_t)dst, data, n); return; }
     VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
     if (dO % 4 == 0 && n % 4 == 0) { for (uint64_t o = 0; o < n; o += 65536) nrv.vkCmdUpdateBuffer(cb, db, dO + o, n - o < 65536 ? n - o : 65536, (const uint8_t *)data + o); }

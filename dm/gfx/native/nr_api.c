@@ -378,6 +378,7 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
     void *win = front_metal_layer(); if (!win) return nr_last_fence();
     nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { nr_exec_frame_end(); return nr_last_fence(); }
     nr_img_read(x); nr_exec_frame_end();   // (shown: its pass keeps its store; the next frame's passes are numbered from 0)
+    nr_mw_frame(x, crop);   // (nr_mali.c: the white-screen check, Q_MALI_WHITE_CHECK; off unless asked)
     {   // debug (DM_NR_SHOT=N): the presented texture as a PNG every N presents, six at most, next to the pipeline cache (what the phone really draws)
         static long every = -1; static int taken; if (every < 0) { const char *e = getenv("DM_NR_SHOT"); every = e ? atol(e) : 0; }
         const char *pc = getenv("DM_VK_PCACHE");

@@ -1,6 +1,7 @@
 // Native renderer: images, their views, samplers, and the game's texture / sampler registrations (see nr.h)
 #include "../nvn/nvn_dirty.h"
 #include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
+#include "vk_quirks.h"   // (Q_*: the older engine's driver rules, decided in nr_quirk.c)
 #include "nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/nvn_deswizzle.h"
@@ -136,10 +137,19 @@ static int tex_over_budget(void) {
     return 1;
 }
 static int tex_lod_drop(const tex_t *t, const nr_img *x, VkImageUsageFlags use) {
+    // Arm's own driver before r49 (vk_quirks.h Q_TEX_HALF_UNSAFE) closed the game three frames in with half textures (Mali-G615 MC2 on r44p1: #63 #65 #71 #82), the
+    //   same phones ran with full ones (#77, #21) and r49p1 runs half (#53): there the lighter textures are used only when the player chose them, not when the
+    //   phone's tiers did (android_main.c marks those: DM_NR_TEX_LOD_AUTO from the quality tier, DM_NR_TEX_BUDGET_AUTO from the memory tier), as the older engine
+    //   keeps full textures there unless DM_VK_TEX_QUALITY=half is the player's own
+    static int keep_full = -1, budget_ok = 1;
     static long on = -1, minw; if (on < 0) { const char *e = getenv("DM_NR_TEX_LOD"), *m = getenv("DM_NR_TEX_LOD_MIN"); on = e && atoi(e) > 0; minw = m ? atol(m) : 1024;
+        int unsafe = nr_q(Q_TEX_HALF_UNSAFE), mine = on && !getenv("DM_NR_TEX_LOD_AUTO");
+        nr_qnote(Q_TEX_HALF_UNSAFE, unsafe && !mine, unsafe && mine); keep_full = unsafe && !mine;
+        if (keep_full && on) { on = 0; NLOG("textures: whole, not the phone profile's lighter ones (DM_NR_TEX_LOD): Arm's driver r%dp%d closed the game with half textures (Mali-G615 MC2, #82); DM_NR_TEX_LOD=1 in env.txt uses them anyway", nr_arm_rel(), nr_arm_p()); }
+        if (keep_full && getenv("DM_NR_TEX_BUDGET_AUTO")) { budget_ok = 0; NLOG("textures: the memory tier's budget does not load textures from their second level here (Arm's driver r%dp%d, #82); DM_NR_TEX_BUDGET in env.txt does", nr_arm_rel(), nr_arm_p()); }
         if (on) NLOG("textures: the game's large textures loaded from their second level (DM_NR_TEX_LOD, at least %ld on the long side)", minw); }
     long mw = on ? minw : 0;
-    if ((x->w >= 256 || x->h >= 256) && tex_over_budget()) mw = mw && mw < 256 ? mw : 256;   // (over the budget: from 256 up, on or off)
+    if (budget_ok && (x->w >= 256 || x->h >= 256) && tex_over_budget()) mw = mw && mw < 256 ? mw : 256;   // (over the budget: from 256 up, on or off)
     if (!mw) return 0;
     { static int dbg = -1; if (dbg < 0) dbg = getenv("DM_NR_TEX_LOD_WHY") != NULL; int bw_ = 1, bh_ = 1; nvn_fmt_bpb(t->d.format, &bw_, &bh_);
       if (dbg && (x->w >= 512 || x->h >= 512)) NLOG("textures: lod? %ux%u fmt %#x levels %u layout %d target %d use %#x flags %#x block %dx%d cpu %d", x->w, x->h, t->d.format, x->levels, t->has_layout, t->d.target, use, t->d.flags, bw_, bh_, cpu_written(t->serial)); }
@@ -204,9 +214,20 @@ static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {  
     VkFormat fl[2] = { x->fmt, twin }; VkImageFormatListCreateInfo fli = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = fl };
     static int nolist = -1; if (nolist < 0) nolist = getenv("DM_NR_NO_FMT_LIST") != NULL;
     x->twin = twin; x->fixed = 0;
+    // Mali (vk_quirks.h Q_ARM_FORMATS: Arm's vendor ID; DM_VK_ARM_FORMATS set: any GPU) keeps AFBC only on images that are not mutable (Bifrost) or list their view
+    //   formats (Valhall): there every colour image that is not block-compressed gets what render targets get, as the older engine does (nvn_vk.c tex_new), not only
+    //   the formats that can be render targets
+    static int arm = -1; if (arm < 0) arm = nr_qnote(Q_ARM_FORMATS, nr_q(Q_ARM_FORMATS) || getenv("DM_VK_ARM_FORMATS") != NULL, getenv("DM_VK_ARM_FORMATS") != NULL);
+    int plain = !((int)x->fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && (int)x->fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) && (int)x->fmt < 1000000000;
     if (x->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-        if (!nolist && !x->is3d && (use & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) { if (twin != x->fmt) { ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; ci.pNext = &fli; x->fixed = 2; } else x->fixed = 1; }
+        if (!nolist && !x->is3d && ((use & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || (arm && plain))) { if (twin != x->fmt) { ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; ci.pNext = &fli; x->fixed = 2; } else x->fixed = 1; }
         else ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        // DM_VK_B10_NOCOMPRESS (route B of the Mali white-screen tests, nr_mali.c): an R11G11B10F render target made without framebuffer compression, for the case that
+        //   Arm's driver mishandles the packed float format in AFBC: by the driver's own rule, mutable with no list of view formats (the older engine uses
+        //   VK_EXT_image_compression_control where the driver has it; this renderer does not enable that extension)
+        if (x->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (use & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && nr_mw_route_b()) {
+            ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; ci.pNext = NULL; x->fixed = 0; x->twin = x->fmt;
+            static int said; if (said++ < 8) NLOG("b10 nocompress: an R11G11B10F target %ux%u made mutable with no list of view formats (framebuffer compression off: DM_VK_B10_NOCOMPRESS)", x->w, x->h); }
     } else x->fixed = 1;   // (depth / stencil: views keep the format)
     x->usage = use;
     if (x->cube_ok) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -810,13 +831,36 @@ void nr_grave_add(int kind, uint64_t h, uint64_t h2) {
     if (g_ngrave == g_cgrave) { g_cgrave = g_cgrave ? 2 * g_cgrave : 256; g_grave = realloc(g_grave, g_cgrave * sizeof *g_grave); }
     g_grave[g_ngrave++] = (grave_t){ kind, h, h2, g_res_frames };
 }
+// View quarantine (vk_quirks.h Q_VIEW_QUARANTINE: Arm's own driver with dynamic rendering, 2048), as the older engine (nvn_vk.c q_put): vkCmdBeginRendering keeps
+//   state per image-view handle value, and a value the driver hands out again after vkDestroyImageView hits that stale entry - the pass can leave its attachment
+//   unwritten (Arm erratum 3786926, r49p1-r51; seen on a G720 r44p1 too: a stale picture once images were being made and destroyed). Destroyed views and images wait
+//   in a FIFO, views ahead of their images, so a handle value does not come back soon; the memory under them is freed at once (only handles are held).
+//   DM_VK_VIEW_QUARANTINE=n sets its size, 0 turns it off
+typedef struct { uint64_t h; uint8_t img; } qent;
+static qent *g_vq; static int g_vqcap = -1; static size_t g_vqhead, g_vqcount;
+static int quarantine_on(void) {
+    if (g_vqcap < 0) { const char *e = getenv("DM_VK_VIEW_QUARANTINE"); g_vqcap = nr_qnote(Q_VIEW_QUARANTINE, e ? atoi(e) : nr_q(Q_VIEW_QUARANTINE), e != NULL);
+        if (g_vqcap > 0 && !(g_vq = calloc((size_t)g_vqcap, sizeof *g_vq))) g_vqcap = 0;
+        if (g_vqcap > 0) NLOG("image views: the last %d destroyed views and images kept back (Arm's driver: a reused view handle hits stale rendering state)", g_vqcap); }
+    return g_vqcap > 0;
+}
+static uint64_t g_vq_total;
+static void q_put(int img, uint64_t h) {
+    if (g_vqcount == (size_t)g_vqcap) { qent e = g_vq[g_vqhead]; g_vqhead = (g_vqhead + 1) % (size_t)g_vqcap; g_vqcount--;
+        if (e.img) nrv.vkDestroyImage(N.dev, (VkImage)(uintptr_t)e.h, NULL); else nrv.vkDestroyImageView(N.dev, (VkImageView)(uintptr_t)e.h, NULL); }
+    g_vq[(g_vqhead + g_vqcount) % (size_t)g_vqcap] = (qent){ h, (uint8_t)img }; g_vqcount++;
+    if (!(++g_vq_total & 1023)) NLOG("image views: %llu destroyed views and images through the quarantine, %zu held", (unsigned long long)g_vq_total, g_vqcount);
+}
 static void grave_tick(void) {
-    int k = 0;
+    int k = 0, qon = g_ngrave ? quarantine_on() : 0; VkImage imgs[256]; int nimg = 0;
     for (int i = 0; i < g_ngrave; i++) { grave_t *e = &g_grave[i];
-        if (g_res_frames - e->at < 8) { g_grave[k++] = *e; continue; }
-        if (e->kind == 0) { nrv.vkDestroyImage(N.dev, (VkImage)(uintptr_t)e->h, NULL); nrv.vkFreeMemory(N.dev, (VkDeviceMemory)(uintptr_t)e->h2, NULL); }
+        if (g_res_frames - e->at < 8 || (qon && e->kind == 0 && nimg == 256)) { g_grave[k++] = *e; continue; }   // (an image past 256 this tick: the next takes it, after its views)
+        if (e->kind == 0 && qon) { nrv.vkFreeMemory(N.dev, (VkDeviceMemory)(uintptr_t)e->h2, NULL); imgs[nimg++] = (VkImage)(uintptr_t)e->h; }   // (its memory now, the handle kept back)
+        else if (e->kind == 0) { nrv.vkDestroyImage(N.dev, (VkImage)(uintptr_t)e->h, NULL); nrv.vkFreeMemory(N.dev, (VkDeviceMemory)(uintptr_t)e->h2, NULL); }
+        else if (e->kind == 1 && qon) q_put(0, e->h);
         else if (e->kind == 1) nrv.vkDestroyImageView(N.dev, (VkImageView)(uintptr_t)e->h, NULL);
         else nrv.vkDestroyFramebuffer(N.dev, (VkFramebuffer)(uintptr_t)e->h, NULL); }
+    for (int i = 0; i < nimg; i++) q_put(1, (uint64_t)(uintptr_t)imgs[i]);   // (after every view of this tick: a view never outlives its image's handle)
     g_ngrave = k;
 }
 void nr_rp_drop_view_fbs(void);   // nr_rp.c: framebuffers holding views, to the graveyard (views are about to change)

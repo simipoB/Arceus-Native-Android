@@ -138,7 +138,7 @@ static void pass_end_(void) {
     if (!P.open) { if (!pend_any()) return; if (carry_add()) return; if (!pass_begin()) { pend_drop(); return; } }   // (clears still waiting: carried to the next pass, else a pass of their own)
     if (P.rp) nr_rp_end(CB()); else nrv.vkCmdEndRendering(CB()); nr_report_flush(CB()); nr_pass_ts_end(CB(), (uint32_t)(g_draws - P.draws0));
     if (narrow_on() && !P.stw) { g_bar_pend = 2; for (int s = 0; s < 9; s++) if (P.sx[s]) P.sx[s]->att_gen = g_full_gen; } else bar_full(CB());
-    P.open = 0;
+    P.open = 0; nr_mw_pass_end(P.sx, P.cfmt, (uint32_t)(g_draws - P.draws0));   // (nr_mali.c: the white-screen check, Q_MALI_WHITE_CHECK)
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
         x->wr_p = P.pidx + 1; x->wr_s = (uint8_t)s; x->wr_skipped = P.skip[s];
         if (P.pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[P.pidx][s]; uint32_t f = s == 8 ? P.dfmt : P.cfmt[s];
@@ -175,6 +175,7 @@ int g_nr_sgsr_bind;
 void nr_exec_frame_end(void) {
     { void nr_gpu_floor_beat(void); nr_gpu_floor_beat(); }   // (DM_NR_GPU_FLOOR=1: nr_gpufloor.c, peanuts-native's clock floor)
     nr_res_frame();   // (resolution scale: DM_NR_RES_SCALE=auto)
+    nr_pso_evict();   // (Q_PIPE_KEEP / DM_VK_PIPE_KEEP: pipelines capped, nr_shader.c)
     { static uint64_t fr; if (narrow_on() && ++fr % 1800 == 0) NLOG("barriers: %llu narrow, %llu passes begun again for a vertex-side read", (unsigned long long)g_nnarrow, (unsigned long long)g_nbreak); }
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
     { static int every = -1; if (every < 0) { const char *x = getenv("DM_NR_STLOG"); every = x ? 1 : 0; }   // (DM_NR_STLOG=1: the counts every frame)
@@ -409,7 +410,10 @@ static void stage_writes(nr_shader *s, int st, VkDescriptorSet set) {
                     VkDeviceSize al = r->kind == SPV_RES_UBO ? N.props.limits.minUniformBufferOffsetAlignment : N.props.limits.minStorageBufferOffsetAlignment;
                     { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && r->kind == SPV_RES_SSBO && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }   // (test: a phone's storage alignment on the PC, 64 Adreno / 256 Mali)
                     static int snap = -1; if (snap < 0) snap = getenv("DM_NR_UBO_SNAP") != NULL;   // (debug: uniform blocks always copied, never bound in the pool)
-                    if ((!al || po % al == 0) && !(snap && r->kind == SPV_RES_UBO)) { b = pb; o = po; n = want; }
+                    if (r->kind == SPV_RES_UBO && nr_ubo_snap_on()) {   // DM_VK_UBO_SNAPSHOT (Q_G615_SAFE): a copy taken now, the bound size + 4 KB, at most 64 KB (as the older engine)
+                        VkDeviceSize m = size ? size + 4096 : 65536; if (m > want) m = want; if (m > 65536) m = 65536;
+                        if (nr_ubo_snap(addr, m, al, &b, &o)) n = m; else { b = N.zero_buf; o = 0; n = 65536; } }
+                    else if ((!al || po % al == 0) && !(snap && r->kind == SPV_RES_UBO)) { b = pb; o = po; n = want; }
                     else if (st < 5 && r->kind == SPV_RES_SSBO && h->rw && g_ngb && gb_find(st, i, &b, &o, &n)) {}   // (gfx_bounce_prepare copied it to an aligned slot before the pass)
                     else if (st == 5 && r->kind == SPV_RES_SSBO && g_nbounce < 16 && bounce_on()) {   // compute (outside any pass): an aligned slot, copied in on the GPU now, back after the dispatch if written
                         VkDeviceSize m = size && size < want ? size : (want < (1u << 20) ? want : 1u << 20); if (m > (64u << 20)) m = 64u << 20; m = (m + 3) & ~(VkDeviceSize)3;
@@ -870,15 +874,61 @@ static void dispatch(const p_dispatch *d) {
 }
 
 // ---------- Copies and clears outside a pass ----------
+static void snap_gpu_wrote(uint64_t dst, uint64_t n);
 static void copy_b2b(uint64_t src, uint64_t dst, uint64_t n) {
     VkBuffer sb, db; VkDeviceSize so, dO, sl, dl;
     if (!n) return;
     if (!nr_pool_buf(src, &sb, &so, &sl) || !nr_pool_buf(dst, &db, &dO, &dl)) { NRED_ONCE(90, "a buffer copy outside the pools: done by the CPU"); memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n); return; }
     outside(); VkCommandBuffer cb = CB(); bar_full(cb);
     VkBufferCopy c = { so, dO, n }; nrv.vkCmdCopyBuffer(cb, sb, db, 1, &c); bar_full(cb);
+    snap_gpu_wrote(dst, n);   // (DM_VK_UBO_SNAPSHOT: copies of that range taken in this submission are not bound again)
+}
+// ---------- Uniform snapshots (DM_VK_UBO_SNAPSHOT=1: vk_quirks.h Q_G615_SAFE sets it for a Mali-G615 MC1 / MC2 on Arm's driver before r49, nr_quirk.c) ----------
+// As the older engine (nvn_vk.c ubo_snap_on, snapc_*): every uniform buffer is bound as a copy of the game's memory taken when its draw is recorded (the game's
+//   bound size + 4 KB, at most 64 KB), not read by the GPU from the pool; uniform updates are then written into the game's memory as they are recorded as well
+//   (nr_ubo_snap_wrote), so later draws' copies hold them. A copy is bound again by later draws of the same submission that bind the same address and length until
+//   something writes into the copied range (uniform updates, buffer copies; DM_VK_UBO_SNAPSHOT_REUSE=0: a copy for every binding). gr_vk.c takes its own copies
+//   into the secondary's memory (that secondary is then kept for its frame only)
+int nr_ubo_snap_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UBO_SNAPSHOT"); v = e && atoi(e) > 0;
+    NLOG("uniform buffers: %s", v ? "copied when their draw is recorded, updates written through (DM_VK_UBO_SNAPSHOT)" : "read by the GPU from the pools"); } return v; }
+static int snapc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UBO_SNAPSHOT_REUSE"); v = !(e && !strcmp(e, "0")); } return v; }
+enum { SNAPC_N = 512 };
+static struct { uint64_t addr, len, gen, use; VkBuffer b; VkDeviceSize o; } g_snapc[SNAPC_N]; static uint64_t g_snapc_use, g_snapc_lo = UINT64_MAX, g_snapc_hi;
+static uint32_t g_snapc_gen;   // (g_nr_subgen it was filled under: the copies live in that submission's scratch memory)
+static uint64_t g_snap_copies, g_snap_reused;
+static pthread_mutex_t g_snapc_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t snapc_set(uint64_t a, uint64_t n) { uint64_t h = (a >> 4) * 0x9E3779B97F4A7C15ull ^ n * 0xbf58476d1ce4e5b9ull; h ^= h >> 31; return (uint32_t)(h >> 23) & (SNAPC_N - 2); }   // (even: the set's first way)
+static void snapc_drop_locked(uint64_t lo, uint64_t n) {
+    uint64_t hi = lo + n; if (!n || hi <= g_snapc_lo || lo >= g_snapc_hi) return;
+    for (int i = 0; i < SNAPC_N; i++) if (g_snapc[i].gen && lo < g_snapc[i].addr + g_snapc[i].len && g_snapc[i].addr < hi) g_snapc[i].gen = 0;
+}
+int nr_ubo_snap(uint64_t addr, VkDeviceSize m, VkDeviceSize align, VkBuffer *b, VkDeviceSize *o) {
+    pthread_mutex_lock(&g_snapc_mu);
+    if (g_snapc_gen != g_nr_subgen) { memset(g_snapc, 0, sizeof g_snapc); g_snapc_gen = g_nr_subgen; g_snapc_lo = UINT64_MAX; g_snapc_hi = 0; }   // (a new submission: the old copies' memory is gone)
+    uint32_t s = snapc_set(addr, m);
+    if (snapc_on()) for (uint32_t k = s; k < s + 2; k++) if (g_snapc[k].gen && g_snapc[k].addr == addr && g_snapc[k].len == m && g_snapc[k].o % (align ? align : 1) == 0) {
+        g_snapc[k].use = ++g_snapc_use; *b = g_snapc[k].b; *o = g_snapc[k].o; g_snap_reused++; pthread_mutex_unlock(&g_snapc_mu); return 1; }
+    uint8_t *d = nr_arena(m, align ? align : 16, b, o);
+    if (!d) { pthread_mutex_unlock(&g_snapc_mu); return 0; }
+    memcpy(d, (const void *)(uintptr_t)addr, m); g_snap_copies++;
+    if (snapc_on()) { if (g_snapc[s].gen && (!g_snapc[s + 1].gen || g_snapc[s + 1].use < g_snapc[s].use)) s++;
+        g_snapc[s].addr = addr; g_snapc[s].len = m; g_snapc[s].b = *b; g_snapc[s].o = *o; g_snapc[s].gen = 1; g_snapc[s].use = ++g_snapc_use;
+        if (addr < g_snapc_lo) g_snapc_lo = addr; if (addr + m > g_snapc_hi) g_snapc_hi = addr + m; }
+    if (((g_snap_copies + g_snap_reused) & 0x3ffff) == 0) NLOG("uniform snapshots: %llu copies, %llu bound again", (unsigned long long)g_snap_copies, (unsigned long long)g_snap_reused);
+    pthread_mutex_unlock(&g_snapc_mu);
+    return 1;
+}
+void dm_guest_write_prepare(void *addr, size_t len) __attribute__((weak));
+static void snap_gpu_wrote(uint64_t dst, uint64_t n) { if (!nr_ubo_snap_on()) return; pthread_mutex_lock(&g_snapc_mu); snapc_drop_locked(dst, n); pthread_mutex_unlock(&g_snapc_mu); }
+void nr_ubo_snap_wrote(uint64_t dst, uint64_t n, const void *data) {
+    if (!n || !nr_ubo_snap_on()) return;
+    if (dm_guest_write_prepare) dm_guest_write_prepare((void *)(uintptr_t)dst, (size_t)n);
+    memcpy((void *)(uintptr_t)dst, data, n);   // (the GPU's copy below lands later, with the same bytes)
+    snap_gpu_wrote(dst, n);
 }
 static void update_ub(uint64_t dst, uint64_t n, const uint8_t *data) {   // written in order with the GPU's work (vkCmdUpdateBuffer: 4-byte aligned, at most 64 KB a call)
     VkBuffer db; VkDeviceSize dO, dl; if (!n) return;
+    nr_ubo_snap_wrote(dst, n, data);   // (DM_VK_UBO_SNAPSHOT: in the game's memory now too)
     if (!nr_pool_buf(dst, &db, &dO, &dl)) { NRED_ONCE(91, "a uniform update outside the pools: written by the CPU now"); memcpy((void *)(uintptr_t)dst, data, n); return; }
     outside(); VkCommandBuffer cb = CB(); bar_full(cb);
     if (dO % 4 == 0 && n % 4 == 0) { for (uint64_t o = 0; o < n; o += 65536) nrv.vkCmdUpdateBuffer(cb, db, dO + o, n - o < 65536 ? n - o : 65536, data + o); }

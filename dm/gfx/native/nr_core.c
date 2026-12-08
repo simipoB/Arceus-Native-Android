@@ -3,6 +3,8 @@
 #include "nr.h"
 #include <stdatomic.h>
 #include "game_profile.h"   // (DM_GAME_RENDER_COND)
+#include "vk_quirks.h"     // (Q_GPU_TIME_OFF: gputime_mode)
+#include <pthread.h>
 #ifdef DM_GAME_RENDER_COND
 #define NR_RENDER_COND DM_GAME_RENDER_COND
 #else
@@ -126,6 +128,7 @@ static void init_once(void) {
         nrv.vkGetPhysicalDeviceFormatProperties2 = (PFN_vkGetPhysicalDeviceFormatProperties2)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceFormatProperties2KHR");
         NLOG("a Vulkan 1.0 GPU: %s", nrv.vkGetPhysicalDeviceFeatures2 ? "the 1.1 queries from VK_KHR_get_physical_device_properties2" : "no VK_KHR_get_physical_device_properties2: core features only");
     }
+    nr_quirk_init(); nr_quirk_g615();   // (the older engine's driver rules for this GPU, nr_quirk.c: before the device and the format table)
     uint32_t nq = 0; nrv.vkGetPhysicalDeviceQueueFamilyProperties(N.pd, &nq, NULL);
     VkQueueFamilyProperties qp[16]; if (nq > 16) nq = 16; nrv.vkGetPhysicalDeviceQueueFamilyProperties(N.pd, &nq, qp);
     for (uint32_t i = 0; i < nq; i++) if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { N.qf = i; break; }
@@ -249,6 +252,7 @@ static void init_once(void) {
     for (int i = 0; i < 73; i++) *(float *)((uint8_t *)m + 192 + 16 * i) = 1.0f;   // render scale 1.0 (float4 [73] from byte 192, .x read)
     nr_tex_setup();
     bc_layer_setup();
+    nr_quirk_report();
 }
 // ---------- The BC layer (gfx/tex/bc_gpu.c) on GPUs without BC (Mali, Xclipse, PowerVR), as the older engine has it (nvn_vk.c g_bcgpu): BC textures decoded or
 // transcoded by a compute shader instead of on the CPU at upload (nr_tex.c img_upload). Set up here, before the queue is shared (one checking submission: each kind
@@ -484,6 +488,19 @@ void nr_queue_idle_all(void) {
     pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueWaitIdle(N.q); pthread_mutex_unlock(&g_nr_qmu);
     if (N.qpres && N.qpres != N.q) { pthread_mutex_lock(&g_nr_pqmu); nrv.vkQueueWaitIdle(N.qpres); pthread_mutex_unlock(&g_nr_pqmu); }
 }
+// The GPU's time per submission: timestamps around it (1), on by default, as auto resolution (nr_res_frame) and the game layer's pacing (mtl_gpu_ms) steer by it;
+//   on Mali and PowerVR the older engine took no timestamps (vk_quirks.h Q_GPU_TIME_OFF: least trustworthy around a tiler's work; DM_VK_GPU_TIME=0 / 1 decides, as
+//   there): those measure it from fences instead (2: fence_time below). DM_NR_GPUTIME=0: neither (0)
+static int gputime_mode(void) {
+    static int m = -1; if (m >= 0) return m;
+    const char *e = getenv("DM_NR_GPUTIME"), *gt = getenv("DM_VK_GPU_TIME");
+    if (e && !strcmp(e, "0")) return m = 0;
+    int off = nr_qnote(Q_GPU_TIME_OFF, gt && *gt ? atoi(gt) == 0 : nr_q(Q_GPU_TIME_OFF), gt && *gt ? nr_q_envsrc("DM_VK_GPU_TIME") : 0);
+    m = !off && N.props.limits.timestampPeriod > 0 ? 1 : 2;
+    if (m == 2) NLOG("gpu time from fences, not timestamps (%s): each submission's end seen by a thread of its own", off ? (gt && *gt ? "DM_VK_GPU_TIME=0" : "Q_GPU_TIME_OFF: this driver's timestamps are not trusted") : "no timestamps on this device");
+    return m;
+}
+static void fence_time_push(uint64_t frame);
 static void sub_make(nr_sub *s) {
     VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = N.qf };
     nrv.vkCreateCommandPool(N.dev, &pi, NULL, &s->pool);
@@ -491,7 +508,7 @@ static void sub_make(nr_sub *s) {
     nrv.vkAllocateCommandBuffers(N.dev, &ai, cbs); s->cb = s->cb0 = cbs[0]; s->pre = s->pre0 = cbs[1];
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; nrv.vkCreateFence(N.dev, &fi, NULL, &s->fence);
     if (rts_on()) { VkQueryPoolCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = RQ_PER }; if (nrv.vkCreateQueryPool(N.dev, &ri, NULL, &s->rq)) s->rq = VK_NULL_HANDLE; }
-    { const char *e = getenv("DM_NR_GPUTIME"); if (!(e && !strcmp(e, "0")) && N.props.limits.timestampPeriod > 0) {
+    { if (gputime_mode() == 1) {
         VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 128 }; nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->qp); } }
 }
 static float g_gpu_ms[300]; static int g_gpu_n; static double g_gpu_last = -1;
@@ -525,6 +542,40 @@ static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a li
     if (g_gpu_n == 300) { float c[300]; memcpy(c, g_gpu_ms, sizeof c); qsort(c, 300, sizeof *c, fcmp); NLOG("gpu time per submission: p50 %.2f / p95 %.2f / max %.2f ms (300)", c[150], c[285], c[299]); g_gpu_n = 0; nr_mt_stats(); }
 }
 double nr_gpu_last_ms(void) { return g_gpu_last; }
+// ---------- GPU time from fences (gputime_mode 2: Q_GPU_TIME_OFF, Mali / PowerVR): after each submission an empty one with a fence of its own, which a thread waits for;
+//   the time from the later of its submission and the previous one's end to its end is the GPU's time for it (the GPU busy throughout when work is queued; a little
+//   more than the work itself when the queue ran dry, as the submission's own wait is counted). The same nr_frame_gpu_add / g_gpu_last the timestamps feed ----------
+enum { FT_N = 16 };
+static struct { pthread_mutex_t mu; pthread_cond_t cv; VkFence f[FT_N]; uint64_t frame[FT_N], sub_ns[FT_N]; int head, tail, n, on; } FT = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+static uint64_t ft_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static void *ft_main(void *arg) {
+    (void)arg; uint64_t prev = 0;
+    for (;;) {
+        pthread_mutex_lock(&FT.mu); while (!FT.n) pthread_cond_wait(&FT.cv, &FT.mu);
+        int k = FT.tail; VkFence f = FT.f[k]; uint64_t fr = FT.frame[k], sub = FT.sub_ns[k]; pthread_mutex_unlock(&FT.mu);
+        VkResult r = nrv.vkWaitForFences(N.dev, 1, &f, VK_TRUE, 5000000000ull); uint64_t done = ft_now();
+        if (r == VK_SUCCESS) { uint64_t from = prev > sub ? prev : sub; double ms = done > from ? (done - from) / 1e6 : 0; prev = done;
+            if (ms > 0 && ms < 10000) { nr_frame_gpu_add(fr, ms); g_gpu_last = ms; } }
+        else prev = done;
+        nr_frame_gpu_pending(fr, -1);
+        pthread_mutex_lock(&FT.mu); FT.tail = (FT.tail + 1) % FT_N; FT.n--; pthread_cond_broadcast(&FT.cv); pthread_mutex_unlock(&FT.mu); }
+    return NULL;
+}
+static void fence_time_push(uint64_t frame) {
+    pthread_mutex_lock(&FT.mu);
+    if (!FT.on) { FT.on = -1; VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; int ok = 1;
+        for (int i = 0; i < FT_N && ok; i++) ok = !nrv.vkCreateFence(N.dev, &fi, NULL, &FT.f[i]);
+        pthread_t t; if (ok && !pthread_create(&t, NULL, ft_main, NULL)) { pthread_detach(t); FT.on = 1; } else NLOG("[RED] gpu time from fences: not started"); }
+    if (FT.on < 0 || FT.n == FT_N) { pthread_mutex_unlock(&FT.mu); return; }   // (the thread behind: this one not measured)
+    int k = FT.head; VkFence f = FT.f[k];
+    nrv.vkResetFences(N.dev, 1, &f);
+    nr_frame_gpu_pending(frame, 1);
+    uint64_t t = ft_now();
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 0, NULL, f); pthread_mutex_unlock(&g_nr_qmu);
+    if (r) { nr_frame_gpu_pending(frame, -1); pthread_mutex_unlock(&FT.mu); return; }
+    FT.frame[k] = frame; FT.sub_ns[k] = t; FT.head = (k + 1) % FT_N; FT.n++; pthread_cond_signal(&FT.cv);
+    pthread_mutex_unlock(&FT.mu);
+}
 // ---------- DM_NR_PASSGPU=1: each pass's GPU time, summed by its place in the submission; every 300 submissions the costliest passes ----------
 static int passgpu_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PASSGPU"); v = e && strcmp(e, "0") && N.props.limits.timestampPeriod > 0; } return v; }
 static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static int g_pt_subs;
@@ -747,6 +798,7 @@ uint64_t nr_sub_commit(void) {
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
+    else if (gputime_mode() == 2) fence_time_push(s->frame);
     s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
     if (!r && areset_on()) reset_queue(s);   // (a failed submit never signals its fence: reset at the next use instead)
     pthread_mutex_unlock(&g_smu);

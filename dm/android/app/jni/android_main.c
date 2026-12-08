@@ -653,7 +653,7 @@ static void mem_tier(void) {
     // the native renderer's texture budget (nr_tex.c DM_NR_TEX_BUDGET, MB of texture images; over it, new textures load from their second level): 4 GB phones 384,
     //   6 GB phones 768, more: none. It only acts once a phone is over it (a 4 GB phone was closed by Android in play, #422). The player's or env.txt's value wins
     { const char *b = getenv("DM_NR_TEX_BUDGET"); const char *v = tot < 4500000 ? "384" : tot < 6500000 ? "768" : NULL;
-      if (!b && v) { setenv("DM_NR_TEX_BUDGET", v, 1); fprintf(stderr, "boot: memory tier: %.1f GB in all: texture budget %s MB (DM_NR_TEX_BUDGET)\n", tot / 1048576.0, v); } }
+      if (!b && v) { setenv("DM_NR_TEX_BUDGET", v, 1); setenv("DM_NR_TEX_BUDGET_AUTO", "1", 1); fprintf(stderr, "boot: memory tier: %.1f GB in all: texture budget %s MB (DM_NR_TEX_BUDGET)\n", tot / 1048576.0, v); } }
     int half = mem_tier_half(av, tot);
     if (e && !atoi(e)) { if (half) fprintf(stderr, "boot: memory tier: %.1f GB available of %.1f GB, half textures would be the default; DM_MEM_TIER=0: left to the profile\n", av / 1048576.0, tot / 1048576.0); return; }
     if (!half) { fprintf(stderr, "boot: memory tier: %.1f GB available of %.1f GB at start: textures left to the profile\n", av / 1048576.0, tot / 1048576.0); return; }
@@ -723,7 +723,8 @@ static void quality_tier(void) {
     if (!res_own && !DM_PORT_ARCEUS) n += qt_res_settings(tier, q + n);
     for (int i = 0; i < n; i++) {
         const char *cur = getenv(q[i].env); int lt = lite && (!strcmp(q[i].env, "DM_SHADOWS") || !strcmp(q[i].env, "DM_DRAW_DIST"));
-        if (qt_may_set(cur, lt, tier)) { setenv(q[i].env, q[i].val, 1); if (a < sizeof set) a += (size_t)snprintf(set + a, sizeof set - a, " %s=%s", q[i].env, q[i].val); }
+        if (qt_may_set(cur, lt, tier)) { setenv(q[i].env, q[i].val, 1); if (!strcmp(q[i].env, "DM_NR_TEX_LOD")) setenv("DM_NR_TEX_LOD_AUTO", "1", 1);   // (the tier's, not the player's: nr_tex.c Q_TEX_HALF_UNSAFE)
+            if (a < sizeof set) a += (size_t)snprintf(set + a, sizeof set - a, " %s=%s", q[i].env, q[i].val); }
         else if (b < sizeof kept) b += (size_t)snprintf(kept + b, sizeof kept - b, " %s=%s", q[i].env, cur);
     }
     fprintf(stderr, "boot: quality tier %s%s (chip profile %s, %.1f GB, graphics %s):%s%s\n", qt_names[tier], f >= 0 ? " (DM_QUALITY_TIER)" : "", p ? p->name : "none", gb,

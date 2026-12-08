@@ -2,6 +2,8 @@
 #include "nr.h"
 #include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "dmsh_chain.h"
+#include "vk_quirks.h"   // (Q_PIPE_KEEP: nr_pso_evict)
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -673,7 +675,9 @@ static VkPipeline pso_make(const nr_pkey *k) {
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
     return p;
 }
-typedef struct pent { nr_pkey k; VkPipeline p; int pending; struct pent *next; } pent;   // (pending: a worker is making it, async_push)
+typedef struct pent { nr_pkey k; VkPipeline p; int pending; struct pent *next; uint64_t last; } pent;   // (pending: a worker is making it, async_push; last: pso_lru.h's stamp, the cap)
+static uint64_t pso_now1(void);           // (the cap's clock: the present after now)
+static _Atomic uint32_t g_pso_evgen;      // (moves when the cap destroyed pipelines: every thread's last-pipeline memory is void)
 enum { PHASH = 8192 };
 static pent *g_ps[PHASH];
 _Static_assert(sizeof(nr_pkey) % 8 == 0, "nr_pkey is hashed 8 bytes at a time");
@@ -694,11 +698,12 @@ void nr_create_ns(uint64_t *lib, uint64_t *pso) { if (lib) *lib = 0; if (pso) *p
 void nr_pso_stats(uint64_t *made, uint64_t *ns);   // (gr_exec.c: how much of a long submission was new pipelines)
 void nr_pso_stats(uint64_t *made, uint64_t *ns) { *made = __atomic_load_n(&g_pso_made, __ATOMIC_RELAXED); *ns = __atomic_load_n(&g_pso_ns, __ATOMIC_RELAXED); }
 static VkPipeline nr_pso_find(const nr_pkey *k);
-static __thread nr_pkey t_lastk; static __thread VkPipeline t_lastp; static __thread int t_last_ok;   // (the last pipeline this thread got: most draws repeat the state before them)
+static __thread nr_pkey t_lastk; static __thread VkPipeline t_lastp; static __thread int t_last_ok; static __thread uint32_t t_last_gen;   // (the last pipeline this thread got: most draws repeat the state before them)
 VkPipeline nr_pso_get(const nr_pkey *k) {
-    if (t_last_ok && !memcmp(&t_lastk, k, sizeof *k)) return t_lastp;
+    uint32_t gen = atomic_load_explicit(&g_pso_evgen, memory_order_acquire);
+    if (t_last_ok && t_last_gen == gen && !memcmp(&t_lastk, k, sizeof *k)) return t_lastp;
     VkPipeline r = nr_pso_find(k);
-    if (r) { t_lastk = *k; t_lastp = r; t_last_ok = 1; }   // (a pipeline still being made is not remembered: asked again next time)
+    if (r) { t_lastk = *k; t_lastp = r; t_last_ok = 1; t_last_gen = gen; }   // (a pipeline still being made is not remembered: asked again next time)
     return r;
 }
 // ---------- The pipeline list and the pre-build (nr_pipelines.bin beside the pipeline cache; DM_NR_PLIST=<path>, "0": off) ----------
@@ -854,16 +859,17 @@ static void async_report(void) {
 static void pso_publish(uint32_t h, const nr_pkey *k, VkPipeline p) {
     pthread_mutex_lock(&g_shmu);
     for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) {
-        if (__atomic_load_n(&e->pending, __ATOMIC_ACQUIRE)) { __atomic_store_n(&e->p, p, __ATOMIC_RELEASE); __atomic_store_n(&e->pending, 0, __ATOMIC_RELEASE); }
+        if (__atomic_load_n(&e->pending, __ATOMIC_ACQUIRE)) { __atomic_store_n(&e->p, p, __ATOMIC_RELEASE); __atomic_store_n(&e->pending, 0, __ATOMIC_RELEASE); e->last = pso_now1(); }
         else if (p) nrv.vkDestroyPipeline(N.dev, p, NULL);   // (made meanwhile on another route: that one)
         pthread_mutex_unlock(&g_shmu); return; }
-    pent *e = calloc(1, sizeof *e); e->k = *k; e->p = p; e->next = g_ps[h]; g_ps[h] = e; g_npso++;
+    pent *e = calloc(1, sizeof *e); e->k = *k; e->p = p; e->last = pso_now1(); e->next = g_ps[h]; g_ps[h] = e; g_npso++;   // (a pipeline counts as used when it is built: pso_lru.h)
     pthread_mutex_unlock(&g_shmu);
 }
 static VkPipeline nr_pso_find(const nr_pkey *k) {
     uint32_t h = key_hash(k) % PHASH;
     pthread_mutex_lock(&g_shmu);
     for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) {
+        e->last = pso_now1();   // (the cap: its last use)
         int pend = __atomic_load_n(&e->pending, __ATOMIC_ACQUIRE); VkPipeline p = __atomic_load_n(&e->p, __ATOMIC_ACQUIRE); pthread_mutex_unlock(&g_shmu);
         if (pend && !t_prewarm) { __atomic_add_fetch(&g_async_skipped, 1, __ATOMIC_RELAXED); async_report(); }
         return pend ? VK_NULL_HANDLE : p; }
@@ -880,10 +886,61 @@ static VkPipeline nr_pso_find(const nr_pkey *k) {
     pthread_mutex_lock(&g_shmu);
     for (pent *o = g_ps[h]; o; o = o->next) if (!memcmp(&o->k, k, sizeof *k)) {   // (made meanwhile by the other thread: that one)
         pthread_mutex_unlock(&g_shmu); if (p) nrv.vkDestroyPipeline(N.dev, p, NULL); free(e); return o->p; }
-    e->next = g_ps[h]; g_ps[h] = e; g_npso++; pthread_mutex_unlock(&g_shmu);
+    e->last = pso_now1(); e->next = g_ps[h]; g_ps[h] = e; g_npso++; pthread_mutex_unlock(&g_shmu);
     pso_count(t0);
     if (p) { pcache_note_new(); plist_add(k); }
     return p;
+}
+// ---------- The pipeline cap (vk_quirks.h Q_PIPE_KEEP: 800 on Mali and Xclipse, or a phone under 9 GB; DM_VK_PIPE_KEEP=<n>, 0 never), as the older engine (nvn_vk.c
+//   pso_evict, pso_lru.h): each pipeline holds driver memory and a GPU mapping (5500 were 2.3 GB of malloc and 61k mappings when a Mali-G720 closed after ~30 minutes
+//   in another Android port of a Switch game; the Mali players' apps held 1.7-2.6 GB against 1 GB on an Adreno). Every 300 presents, over the cap, the pipelines
+//   unused for 900 presents go, least recently used first, at most half the cap a check (DM_VK_PIPE_EVICT_STEP) and down to 90 % of it; a pipeline counts as used
+//   when it is built (the pre-build's are as recent as the game's start: DM_VK_PIPE_LRU=0 the old rule). Destroyed 8 presents later (the GPU is done with every
+//   frame that may have used it; drawing threads' last-pipeline memory is voided at once, g_pso_evgen); one needed again is built again (the driver's pipeline
+//   cache makes that quick), in the background where pipelines are. The game renderer's kept secondaries (DM_GR_CACHE=1) are dropped then: they may hold one.
+//   DM_NR_PIPE_LRU_TEST=1 (PC tests): a check at every present, a pipeline unused since the last present may go
+uint64_t nr_present_count(void);
+static int g_pso_lru_test = -1;
+static uint64_t pso_now1(void) { return nr_present_count() + 1; }
+#include "pso_lru.h"
+static int pso_cap(void) {
+    static int cap = -2; if (cap > -2) return cap;
+    const char *e = getenv("DM_VK_PIPE_KEEP");
+    cap = nr_qnote(Q_PIPE_KEEP, e ? atoi(e) : nr_q(Q_PIPE_KEEP), e != NULL);   // (the phone's memory: nr_quirk.c's description reads /proc/meminfo)
+    if (cap > 0) NLOG("pipelines kept: at most %d (the least recently used ones destroyed when unused for 30 s)", cap); else cap = 0;
+    return cap;
+}
+typedef struct { VkPipeline p; uint64_t at; } pso_dead;
+static pso_dead *g_pdead; static int g_npdead, g_cpdead; static uint64_t g_pso_evicted;
+void gr_pipes_gone(void) __attribute__((weak));   // (gr_exec.c: its kept secondaries go at the next submission)
+void nr_pso_evict(void) {   // nr_exec.c nr_exec_frame_end, at each present
+    if (!N.dev) return;
+    uint64_t now = nr_present_count();
+    { int k = 0; for (int i = 0; i < g_npdead; i++) { if (now - g_pdead[i].at < 8) g_pdead[k++] = g_pdead[i]; else nrv.vkDestroyPipeline(N.dev, g_pdead[i].p, NULL); } g_npdead = k; }
+    if (g_pso_lru_test < 0) { const char *e = getenv("DM_NR_PIPE_LRU_TEST"); g_pso_lru_test = e && atoi(e) > 0; }
+    if (!g_pso_lru_test && now % 300) return;
+    int cap = pso_cap(); if (!cap) return;
+    static int step = -2; if (step == -2) { const char *e = getenv("DM_VK_PIPE_EVICT_STEP"), *l = getenv("DM_VK_PIPE_LRU"); int lru = !(l && !strcmp(l, "0"));
+        step = !lru ? 0 : e && *e ? atoi(e) : pso_lru_step_default(cap); if (step < 0) step = 0;
+        NLOG("pipelines over the cap: %s; at most %d destroyed per check", step ? "the least recently used first (DM_VK_PIPE_LRU, DM_VK_PIPE_EVICT_STEP)" : "all destroyed at once (DM_VK_PIPE_LRU=0)", step); }
+    pthread_mutex_lock(&g_shmu);
+    uint32_t live = 0; for (int h = 0; h < PHASH; h++) for (pent *e = g_ps[h]; e; e = e->next) live += !e->pending && e->p;
+    if (live <= (uint32_t)cap) { pthread_mutex_unlock(&g_shmu); return; }
+    pso_lru_ent *L = malloc(live * sizeof *L); pent **P = malloc(live * sizeof *P); uint32_t n = 0;
+    if (!L || !P) { free(L); free(P); pthread_mutex_unlock(&g_shmu); return; }
+    for (int h = 0; h < PHASH; h++) for (pent *e = g_ps[h]; e; e = e->next) if (!e->pending && e->p && n < live) { L[n] = (pso_lru_ent){ e->last, n }; P[n++] = e; }
+    // (DM_NR_PIPE_LRU_TEST: no pipeline counts as recent, so even the frame's own may go: the next frame builds them again, which a golden check compares)
+    uint32_t drop = pso_lru_pick(L, n, pso_now1() + (g_pso_lru_test ? PSO_LRU_RECENT + 1 : 0), cap, step);
+    for (uint32_t i = 0; i < drop; i++) { pent *e = P[L[i].id]; e->pending = 2; }   // (marked: unlinked below)
+    uint32_t gone = 0;
+    for (int h = 0; h < PHASH; h++) { pent **pp = &g_ps[h]; while (*pp) { pent *e = *pp; if (e->pending == 2) { *pp = e->next;
+        if (g_npdead == g_cpdead) { g_cpdead = g_cpdead ? 2 * g_cpdead : 256; g_pdead = realloc(g_pdead, g_cpdead * sizeof *g_pdead); }
+        g_pdead[g_npdead++] = (pso_dead){ e->p, now }; free(e); g_npso--; gone++; } else pp = &e->next; } }
+    if (gone) atomic_fetch_add_explicit(&g_pso_evgen, 1, memory_order_release);
+    pthread_mutex_unlock(&g_shmu);
+    free(L); free(P);
+    if (gone) { g_pso_evicted += gone; if (gr_pipes_gone) gr_pipes_gone();
+        NLOG("pipelines kept: %u of %u left (%u destroyed, %llu so far)", live - gone, live, gone, (unsigned long long)g_pso_evicted); }
 }
 VkPipeline nr_cpso_get(nr_prog *pr) {
     if (pr->cpipe || !pr->sh[5]) return pr->cpipe;

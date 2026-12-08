@@ -260,3 +260,18 @@ int main(int argc, char **argv) {
     if (getenv("DM_GOLDEN_EXIT")) exit(rc);   // (diagnosis: a normal exit, so a profiler's data (gprof gmon.out) is written)
     _exit(rc);   // (the replay's threads and driver are not torn down: nothing to keep)
 }
+// The native renderer's PC test of another GPU's rules (nr_quirk.c, weak there): the identity run_simdev.sh / profile_env.py give (SIMDEV_VENDOR, SIMDEV_DEVICE_ID,
+//   SIMDEV_DRIVER_VERSION, SIMDEV_DEVICE_TYPE, SIMDEV_DEVICE_NAME, SIMDEV_DRIVER_ID, SIMDEV_DRIVER_INFO), as dm/gfx/tests/simdev/t_vkdev.c ident_apply gives it:
+//   e.g. eval "$(python3 -I dm/gfx/tests/simdev/profile_env.py dm/gfx/tests/simdev/profiles/mali-g615-mc2-r44p1.json)" runs lavapipe as a Mali-G615 MC2 on r44p1
+#include <vulkan/vulkan.h>
+void nr_test_gpu_ident(VkPhysicalDeviceProperties *p, int *driver_id, char *driver_info, size_t n);
+void nr_test_gpu_ident(VkPhysicalDeviceProperties *p, int *driver_id, char *driver_info, size_t n) {
+    const char *e;
+    if ((e = getenv("SIMDEV_VENDOR")) && *e) p->vendorID = (uint32_t)strtoul(e, NULL, 0);
+    if ((e = getenv("SIMDEV_DEVICE_ID")) && *e) p->deviceID = (uint32_t)strtoul(e, NULL, 0);
+    if ((e = getenv("SIMDEV_DRIVER_VERSION")) && *e) p->driverVersion = (uint32_t)strtoul(e, NULL, 0);
+    if ((e = getenv("SIMDEV_DEVICE_TYPE")) && *e) p->deviceType = (VkPhysicalDeviceType)atoi(e);
+    if ((e = getenv("SIMDEV_DEVICE_NAME")) && *e) snprintf(p->deviceName, sizeof p->deviceName, "%s", e);
+    if ((e = getenv("SIMDEV_DRIVER_ID")) && *e) *driver_id = atoi(e);
+    if ((e = getenv("SIMDEV_DRIVER_INFO")) && n) snprintf(driver_info, n, "%s", e);
+}
