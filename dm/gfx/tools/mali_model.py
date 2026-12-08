@@ -12,11 +12,16 @@ import os, sys, json, glob, subprocess, argparse, collections
 from concurrent.futures import ThreadPoolExecutor
 
 GPUS = {   # cores, clock MHz, memory GB/s actually reached, tile buffer colour bits per pixel at full tile size, pixels per clock per core (ASSUMPTIONS, see the header)
-    'G57MC2':  dict(core='Mali-G57',  cores=2, mhz=950,  gbs=10.0, tile_bpp=128, ppc=1),   # Helio G99 / Dimensity 700 class
-    'G615MC6': dict(core='Mali-G615', cores=6, mhz=1400, gbs=25.0, tile_bpp=256, ppc=2),   # Dimensity 8300 class (players' white-screen phones)
-    'G720MC7': dict(core='Mali-G720', cores=7, mhz=1300, gbs=30.0, tile_bpp=256, ppc=2),   # Dimensity 8400 class
-    'G720MC12': dict(core='Immortalis-G720', cores=12, mhz=1300, gbs=40.0, tile_bpp=256, ppc=2),   # Dimensity 9300 class
+    'G57MC2':  dict(core='Mali-G57',  cores=2, mhz=950,  gbs=10.0, tile_bpp=128, ppc=1, pass_us=30),   # Helio G99 / Dimensity 700 class
+    'G615MC6': dict(core='Mali-G615', cores=6, mhz=1400, gbs=25.0, tile_bpp=256, ppc=2, pass_us=20),   # Dimensity 8300 class (players' white-screen phones)
+    'G720MC7': dict(core='Mali-G720', cores=7, mhz=1300, gbs=30.0, tile_bpp=256, ppc=2, pass_us=20),   # Dimensity 8400 class
+    'G720MC12': dict(core='Immortalis-G720', cores=12, mhz=1300, gbs=40.0, tile_bpp=256, ppc=2, pass_us=20),   # Dimensity 9300 class
 }
+# Per-pass fixed costs (ASSUMPTIONS, not measured on a Mali): pass_us above, each render pass's fragment job start and the drain between a pass and the next that
+#   reads it (the GPU idles between dependent jobs); TILE_CYC clocks per 16x16 tile (tile list read, write-back setup) even for an empty tile; a pass of fewer
+#   tiles than cores keeps only that many cores busy (a 64x64 cube face: 16 tiles). Off with --no-fixed (the older model)
+TILE_CYC = 64
+FIXED = True
 LOAD, CLEAR, DONTCARE = 0, 1, 2
 AFBC = 0.6   # (ASSUMPTION) Arm frame buffer compression: bytes moved for formats of 4 bytes a texel or less, as a share of the raw size
 STORE, ST_DONTCARE, ST_NONE = 0, 1, 1000301000
@@ -179,11 +184,28 @@ def model(folder, gpu, top, jout, frame=None):
                                               '' if used_after(a['img'], i) else '; nothing reads it after: its store goes too')))
         if cbits > G['tile_bpp']: cand['tile_over'].append((0.0, p['id'], '%d colour bits per pixel > %d: Mali halves the tile size (more tiles, more per-tile cost)' % (cbits, G['tile_bpp'])))
         if ndead: cand['dead_vertex'].append((ms(dead_v), p['id'], '%d draws with no primitive left after clipping / culling still run their vertex shaders' % ndead))
-        floor = fsinv / (G['ppc'] * cores * hz) * 1e3
-        core_ms = max(ms(fcyc), floor); bw_ms = msb(rb + wb); t = max(core_ms, bw_ms)
-        rows.append(dict(id=p['id'], area='%dx%d' % (aw, ah), draws=len(p['draws']), frag_ms=ms(fcyc), vert_ms=ms(vcyc), bw_ms=bw_ms, rb=rb, wb=wb, cbits=cbits, t=t,
+        tiles = max(1, -(-aw // 16) * -(-ah // 16)) * (2 if cbits > G['tile_bpp'] else 1); ec = min(cores, tiles) if FIXED else cores   # (over the tile budget: half-size tiles, twice as many)
+        floor = fsinv / (G['ppc'] * ec * hz) * 1e3
+        core_ms = max(1e3 * fcyc / (ec * hz), floor); bw_ms = msb(rb + wb)
+        fixed = (G['pass_us'] / 1e3 + 1e3 * tiles * TILE_CYC / (ec * hz)) if FIXED else 0.0
+        t = max(core_ms, bw_ms) + fixed
+        rows.append(dict(id=p['id'], area='%dx%d' % (aw, ah), draws=len(p['draws']), frag_ms=ms(fcyc), vert_ms=ms(vcyc), bw_ms=bw_ms, rb=rb, wb=wb, cbits=cbits, t=t, fixed=fixed, tiles=tiles,
                          bound='bandwidth' if bw_ms > core_ms else 'shader'))
-        tot['frag_ms'] += ms(fcyc); tot['pass_ms'] += t; tot['vert_ms'] += ms(vcyc); tot['rb'] += rb; tot['wb'] += wb; tot['fsinv'] += fsinv; tot['vsinv'] += vsinv
+        tot['fixed_ms'] += fixed; tot['frag_ms'] += ms(fcyc); tot['pass_ms'] += t; tot['vert_ms'] += ms(vcyc); tot['rb'] += rb; tot['wb'] += wb; tot['fsinv'] += fsinv; tot['vsinv'] += vsinv
+    # runs of small passes back to back (a cube map's faces and mips, a blur chain: each pays the fixed costs; one pass with several views / layers, or a compute
+    #   dispatch, pays them once): 3+ consecutive passes of at most 256x256, their fixed costs past the first as the saving
+    run = []
+    def run_end():
+        if len(run) >= 3:
+            f = sum(r['fixed'] for r in run[1:]); tt = sum(r['t'] + r['vert_ms'] for r in run)
+            cand['small_runs'].append((f, run[0]['id'], '%d passes %d..%d (%s): %.2f ms in all, %.2f of it fixed costs; %d draws' % (len(run), run[0]['id'], run[-1]['id'],
+                                       ', '.join(sorted({r['area'] for r in run}, key=lambda a: -int(a.split('x')[0]))[:4]), tt, sum(r['fixed'] for r in run), sum(r['draws'] for r in run))))
+        run.clear()
+    for r in rows:
+        w_, h_ = (int(v) for v in r['area'].split('x'))
+        if w_ <= 256 and h_ <= 256: run.append(r)
+        else: run_end()
+    run_end()
     comp = 0.0
     for d in disps:
         c = sc.get((d['cs'], 'compute'))
@@ -194,14 +216,14 @@ def model(folder, gpu, top, jout, frame=None):
     out = []
     P = out.append
     P('## %s (%s, %d cores at %d MHz, %.0f GB/s, tile %d bpp, frame buffer compression %.0f %%: assumptions)\n' % (gpu, G['core'], cores, G['mhz'], G['gbs'], G['tile_bpp'], AFBC * 100))
-    P('Estimated GPU time per frame: **%.1f ms** = passes %.1f (fragment shading in them %.1f) + vertex %.1f + compute %.1f; transfers apart: %.1f ms (%.0f MB, the golden\'s uploads included)' %
-      (total, tot['pass_ms'], tot['frag_ms'], tot['vert_ms'], ms(comp), msb(xb), xb / 1e6))
+    P('Estimated GPU time per frame: **%.1f ms** = passes %.1f (fragment shading in them %.1f, fixed per-pass costs %.1f) + vertex %.1f + compute %.1f; transfers apart: %.1f ms (%.0f MB, the golden\'s uploads included)' %
+      (total, tot['pass_ms'], tot['frag_ms'], tot['fixed_ms'], tot['vert_ms'], ms(comp), msb(xb), xb / 1e6))
     P('Attachment traffic: %.0f MB read, %.0f MB written; fragment shader runs %.1f M, vertex %.2f M; %d passes, %d draws, %d dispatches' %
       (tot['rb'] / 1e6, tot['wb'] / 1e6, tot['fsinv'] / 1e6, tot['vsinv'] / 1e6, len(order), len(draws), len(disps)))
     if failed: P('malioc could not compile %d shaders (counted as free): %s' % (len(failed), ', '.join('%s.%s' % k for k in failed[:8])))
-    P('\n| pass | area | draws | frag ms | vert ms | memory ms | read MB | write MB | colour bpp | est ms | bound |\n|---|---|---|---|---|---|---|---|---|---|---|')
+    P('\n| pass | area | draws | frag ms | vert ms | memory ms | fixed ms | read MB | write MB | colour bpp | est ms | bound |\n|---|---|---|---|---|---|---|---|---|---|---|---|')
     for r in sorted(rows, key=lambda r: -(r['t'] + r['vert_ms']))[:top]:
-        P('| %d | %s | %d | %.2f | %.2f | %.2f | %.1f | %.1f | %d | %.2f | %s |' % (r['id'], r['area'], r['draws'], r['frag_ms'], r['vert_ms'], r['bw_ms'], r['rb'] / 1e6, r['wb'] / 1e6, r['cbits'], r['t'], r['bound']))
+        P('| %d | %s | %d | %.2f | %.2f | %.2f | %.2f | %.1f | %.1f | %d | %.2f | %s |' % (r['id'], r['area'], r['draws'], r['frag_ms'], r['vert_ms'], r['bw_ms'], r['fixed'], r['rb'] / 1e6, r['wb'] / 1e6, r['cbits'], r['t'], r['bound']))
     P('\n### Costliest shaders (frame total)\n| stage | shader | ms | cycles/thread | fp16 % | late ZS / discard |\n|---|---|---|---|---|---|')
     for (st, h), c in shader_tot.most_common(12):
         s = sc[(h, 'fragment' if st == 'fs' else 'vertex')]
@@ -209,8 +231,8 @@ def model(folder, gpu, top, jout, frame=None):
     P('\n### Tile-memory candidates')
     names = dict(hazard_split='Same-target splits whose draws then sample those targets (the split may come from a dispatch or barrier: DM_NR_LOGPASS says which)', store_unused='Stores nothing reads again (store op DONT_CARE / NONE)', store_then_load='Store then load of the same image by the next pass (merge)',
                  tile_local='Sampled by the next pass at the same size (keep in tile memory: subpass / input attachment)', tile_over='Tile buffer over budget',
-                 dead_vertex='Vertex work for draws with nothing left to draw')
-    for k in ('hazard_split', 'store_then_load', 'tile_local', 'store_unused', 'dead_vertex', 'tile_over'):
+                 dead_vertex='Vertex work for draws with nothing left to draw', small_runs='Runs of small passes (fixed costs past the first: one multi-view / layered pass or a dispatch)')
+    for k in ('hazard_split', 'store_then_load', 'tile_local', 'small_runs', 'store_unused', 'dead_vertex', 'tile_over'):
         v = cand.get(k, [])
         P('\n**%s**: %d, about %.2f ms' % (names[k], len(v), sum(x[0] for x in v)))
         for s, pid, txt in sorted(v, key=lambda x: -x[0])[:8]: P('- pass %d (%.2f ms): %s' % (pid, s, txt))
@@ -219,6 +241,6 @@ def model(folder, gpu, top, jout, frame=None):
     return '\n'.join(out)
 
 if __name__ == '__main__':
-    ap = argparse.ArgumentParser(); ap.add_argument('folder'); ap.add_argument('--gpu', default='G57MC2,G615MC6,G720MC7'); ap.add_argument('--top', type=int, default=20); ap.add_argument('--json'); ap.add_argument('--frame', type=int, help='-1: the last repeated frame (DM_GOLDEN_REPEAT)')
-    a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument('folder'); ap.add_argument('--gpu', default='G57MC2,G615MC6,G720MC7'); ap.add_argument('--top', type=int, default=20); ap.add_argument('--json'); ap.add_argument('--frame', type=int, help='-1: the last repeated frame (DM_GOLDEN_REPEAT)'); ap.add_argument('--no-fixed', action='store_true', help='no per-pass fixed costs (the older model)')
+    a = ap.parse_args(); FIXED = not a.no_fixed
     for g in a.gpu.split(','): print(model(a.folder, g, a.top, a.json, a.frame)); print()
