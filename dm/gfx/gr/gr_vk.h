@@ -55,6 +55,7 @@ __attribute__((weak)) int  gr_vk_ds_sampled(void);   // 1: a draw of the open pa
 __attribute__((weak)) int  gr_vk_guard(const gr_draw_state *st, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);   // tile levers: 1 = the draw / clear breaks what the open pass began with: end it first (it begins again at its place)
 __attribute__((weak)) void gr_vk_next_op(const gr_draw_state *st, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);   // the draw / clear about to begin a pass (read by that begin only)
 __attribute__((weak)) int  gr_vk_barrier_keeps(void);
+__attribute__((weak)) int  gr_vk_hoist_copy_ok(const p_copy_t2t *c, int carried);   // DM_GR_HOIST: 1 = a texture copy while the pass is open is recorded before it
 __attribute__((weak)) int  gr_vk_hoist_ok(const gr_draw_state *st, const gr_bindings *b, int carried);   // DM_GR_HOIST: 1 = a dispatch while the pass is open is recorded before it (the pass stays open)   // DM_GR_BARKEEP: 1 = the open pass may stay open over a barrier (no draw in it wrote storage)
 __attribute__((weak)) int  gr_vk_hazard(const gr_draw_state *st, const gr_bindings *b);   // 1: the draw samples an image the open pass draws into (DM_NR_HAZARD): the pass ends first
 __attribute__((weak)) void gr_vk_dispatch(const gr_draw_state *st, const gr_bindings *b, const p_dispatch *d);

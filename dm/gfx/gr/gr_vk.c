@@ -347,7 +347,13 @@ static void hr_add(uint64_t a, uint64_t n) { if (!a) return; if (!n) n = 1;   //
     if (g_nhr >= HR_N) { P.hbad = 1; return; } HR[g_nhr].a = a; HR[g_nhr].b = a + n; g_nhr++; }
 static uint64_t img_span(const nr_img *x) { uint64_t n = (uint64_t)(x->w ? x->w : 1) * (x->h ? x->h : 1) * (x->depth ? x->depth : 1) * (x->layers ? x->layers : 1) * 16;   // (16 bytes a texel, mips and samples doubled: more than any layout)
     return n * 2 * (x->samples > 1 ? x->samples : 1) + 65536; }
+static nr_img *g_tr[512]; static int g_ntr, g_trbad;   // (a deferred pass: the images its draws sampled, for a texture copy before it: gr_vk_hoist_copy_ok)
 static void hoist_note_draw(nr_prog *pr, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {   // (gr_vk_draw, a deferred pass: what the draw reads)
+    if (!g_trbad) { static gr_vk_cb scr;   // (images apart from buffers: a buffer read at an unknown address can not see an image's content, which lives in its VkImage)
+        for (int st = 0; st < 5 && !g_trbad; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue;
+            for (int i = 0; i < sh->nres && !g_trbad; i++) { const spv_res *r = &sh->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
+                int tid = res_tid_gr(&scr, B, st, r, &sh->how[i]); if (!tid) continue; nr_img *x = nr_tex_img(tid); if (!x) { g_trbad = 1; break; }
+                int seen = 0; for (int k = g_ntr - 1; k >= 0 && !seen; k--) seen = g_tr[k] == x; if (!seen) { if (g_ntr >= 512) g_trbad = 1; else g_tr[g_ntr++] = x; } } } }
     if (P.hbad) return;
     for (int st = 0; st < 5; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue;
         for (int q = 0; q < 16; q++) { hr_add(B->ubo[st][q].addr, B->ubo[st][q].size); hr_add(B->ssbo[st][q].addr, B->ssbo[st][q].size); }
@@ -387,6 +393,25 @@ int gr_vk_hoist_ok(const gr_draw_state *S, const gr_bindings *B, int carried) {
     { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_HOIST_LOG") != NULL; if (lg) NLOG("[gr] hoist: place %d: %s (hbad %d anystw %d carried %d, %d reads)", P.pidx, ok ? "before the pass" : "the pass ends", P.hbad, P.anystw, carried, g_nhr); }
     if (!ok) { g_hoist_no++; P.dsplit = 1; if (P.pidx >= 0 && P.pidx < TL_P && g_tl[P.pidx].dbad < 255) g_tl[P.pidx].dbad++; return 0; }
     g_hoisted++; return 1;
+}
+// gr_exec.c, a texture-to-texture copy while a pass is open (with DM_GR_HOIST; DM_GR_HOIST_COPY=0 off): 1 = recorded before the pass, as a dispatch is, when neither
+//   image is a target of the pass, no draw of it so far sampled the destination (the images they sampled, g_tr: buffer reads can not see an image), and no draw wrote storage
+//   (the source then holds what it held before the pass). Scarlet's field3 G-buffer (239 draws) ended at such a copy (two 1920x1080 RGBA8 images, neither drawn
+//   into): its targets were stored and loaded back for it
+static uint64_t g_hoisted_copies;
+int gr_vk_hoist_copy_ok(const p_copy_t2t *c, int carried);
+int gr_vk_hoist_copy_ok(const p_copy_t2t *c, int carried) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_GR_HOIST_COPY"); on = !(e && !strcmp(e, "0")); }
+    if (!P.open || !on || !hoist_on()) return 0;
+    if (!P.defer) { P.dsplit = 1; return 0; }   // (noted for the place: deferred from the next frame)
+    int ok = !g_trbad && !P.anystw && !carried && c->src && c->dst; const char *why = ok ? "" : g_trbad ? "the images the draws read not all known" : P.anystw ? "a draw wrote storage" : "clears waiting";
+    nr_img *s = ok ? nr_img_for(c->src) : NULL, *d = ok ? nr_img_for(c->dst) : NULL;
+    if (ok && (!s || !d || !s->mem || !d->mem)) { ok = 0; why = "no image"; }
+    for (int k = 0; ok && k < 9; k++) if (P.ax[k] && (P.ax[k] == s || P.ax[k] == d || P.ax[k]->mem == s->mem || P.ax[k]->mem == d->mem)) { ok = 0; why = "a target of the pass"; }
+    for (int k = 0; ok && k < g_ntr; k++) if (g_tr[k] == d || g_tr[k]->mem == d->mem) { ok = 0; why = "a draw read the destination"; }
+    { static int lg = -1; if (lg < 0) lg = getenv("DM_GR_HOIST_LOG") != NULL; if (lg) NLOG("[gr] hoist: place %d: a copy %s%s%s", P.pidx, ok ? "before the pass" : "ends the pass", ok ? "" : ": ", why); }
+    if (!ok) { g_hoist_no++; P.dsplit = 1; if (P.pidx >= 0 && P.pidx < TL_P && g_tl[P.pidx].dbad < 255) g_tl[P.pidx].dbad++; return 0; }
+    g_hoisted_copies++; return 1;
 }
 // A colour target the pass's first draw covers whole is not loaded (DM_GR_LOADSKIP=1, opt-in; 2: cleared to magenta instead, a PC test of the rule on the goldens).
 //   Decided at the begin from that draw itself (passes begin at their first draw): filled triangles, 3 to 6 vertices, one instance, not indirect, no tessellation
@@ -526,7 +551,7 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
       for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) { lw |= (uint16_t)(1u << i); clr |= ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; }
       if (P.ax[8] && ((P.hd && da.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD))) { lw |= 1u << 8; clr |= (P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR); }
       P.wr_m = lw;
-      P.defer = 0; P.dsplit = 0; P.hbad = 0; g_nhr = 0;
+      P.defer = 0; P.dsplit = 0; P.hbad = 0; g_nhr = 0; g_ntr = 0; g_trbad = 0;
       if (P.pidx >= 0 && P.pidx < TL_P && hoist_on()) { __typeof__(g_tl[0]) *t = &g_tl[P.pidx];   // (dispatches before the pass: deferred where one split it the frame before)
         if (t->w == P.w && t->h == P.h && !memcmp(t->mem, P.rtmem, sizeof t->mem) && t->disp && t->dbad < 4) { P.defer = 1; g_deferred++; } }
       if (P.pidx >= 0 && P.pidx < TL_P && (store_none_on() || area_on())) { __typeof__(g_tl[0]) *t = &g_tl[P.pidx];

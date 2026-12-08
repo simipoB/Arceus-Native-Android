@@ -44,8 +44,15 @@ static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr
 static uint64_t g_draws, g_pdraws0;   // (g_draws: declared again below with the other counters; g_pdraws0: g_draws when the open pass began, DM_NR_LOGPASS)
 // (DM_GR_STATS: a pass begun on the same targets as the pass that ended last, counted by the line that ended that one: the splits a merge could remove)
 static struct { int valid, line; p_set_rt rt; } g_lastend; static struct { int line; uint64_t n; } g_again[24];
+
+// DM_GR_SUBSET=1 (opt-in): the game sets a subset of the open pass's targets (each of its colour targets in the same slot, the same depth): the pass stays open
+//   with all of them, and draws have their colour writes to the slots the game did not set masked off (a pipeline of its own). Arceus's G-buffer: 4 targets,
+//   then 2 of them (decals), then the 4 again: three passes, the targets stored and loaded twice between (Mali cost model ~4 ms at 2560x1440, G615 class); one now.
+//   P.rt keeps the open pass's (the superset); the game's own set waits in g_sub.rt and becomes P.rt when the pass ends for any reason (a clear in between ends it)
+static struct { int on; uint16_t mask; p_set_rt rt; uint64_t merged, draws; } g_sub;
+static void sub_end(void) { if (g_sub.on) { P.rt = g_sub.rt; g_sub.on = 0; } }
 static void pass_end_at(int line) { if (!P.open) return; { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) LOG("[gr] pass ends (gr_exec.c:%d), %llu draws", line, (unsigned long long)(g_draws - g_pdraws0)); } sec_flush(); gr_vk_pass_end(); P.open = 0;
-    g_lastend.valid = 1; g_lastend.line = line; g_lastend.rt = P.rt; }   // (DM_NR_LOGPASS: the line that ended it)
+    sub_end(); g_lastend.valid = 1; g_lastend.line = line; g_lastend.rt = P.rt; }   // (DM_NR_LOGPASS: the line that ended it; DM_GR_SUBSET: the game's own targets again)
 #define pass_end() pass_end_at(__LINE__)
 static uint64_t hash(const void *p, size_t n, uint64_t h) {   // (8 bytes a step: the state hash runs at every nested call whose entry state changed)
     const uint8_t *b = p; size_t i = 0;
@@ -208,8 +215,18 @@ static int rt_same(const p_set_rt *a, const p_set_rt *b) {
         if ((ca || !any_n) && !view_same(&a->cview[i], a->has_cview[i], &b->cview[i], b->has_cview[i])) return 0; }   // (off: as before, the views of empty slots compared too)
     return tex_same(a->depth, b->depth) && view_same(&a->dview, a->has_dview, &b->dview, b->has_dview);
 }
+static int subset_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_SUBSET"); v = e && atoi(e) > 0; if (v) LOG("[gr] DM_GR_SUBSET: a subset of the open pass's targets keeps it open (writes to the others masked)"); } return v; }
+static int rt_subset(const p_set_rt *s, const p_set_rt *o, uint16_t *mask) {   // (s's colour targets each in o's same slot, the same depth (both none or the same); at least one)
+    if (!s->depth != !o->depth || (s->depth && !(tex_same(s->depth, o->depth) && view_same(&s->dview, s->has_dview, &o->dview, o->has_dview)))) return 0;
+    uint16_t m = 0;
+    for (int i = 0; i < s->n && i < 8; i++) { if (!s->color[i]) continue;
+        if (i >= o->n || !o->color[i] || !tex_same(s->color[i], o->color[i]) || !view_same(&s->cview[i], s->has_cview[i], &o->cview[i], o->has_cview[i])) return 0;
+        m |= (uint16_t)(1u << i); }
+    *mask = m; return m || s->depth;
+}
 static void set_rt(const p_set_rt *rt) {   // (the same targets again: the pass stays open, as nr_exec.c's, no store, barrier and load in between)
-    if (P.open && P.rt_set && rt_same(rt, &P.rt)) { g_rt_merged++; return; }
+    if (P.open && P.rt_set && rt_same(rt, &P.rt)) { g_rt_merged++; g_sub.on = 0; return; }   // (DM_GR_SUBSET: the whole set again, every slot written as the game asks)
+    { uint16_t m; if (P.open && P.rt_set && subset_on() && !g_rt_skip && rt_subset(rt, &P.rt, &m)) { if (!g_sub.on) g_sub.merged++; g_sub.on = 1; g_sub.mask = m; g_sub.rt = *rt; return; } }
     pass_end();
     if (g_rt_skip) { PD.cn = 0; PD.dson = 0; }   // (a skipped shadow map's waiting clears: dropped)
     if (pend_any() && memcmp(rt, &P.rt, sizeof *rt)) pend_to_carry();
@@ -404,7 +421,10 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
     if (!P.sec) split_check();
     if (!P.open && !begin_for(dw, di, NULL, NULL)) return;
     if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
-    gr_vk_draw(P.sec, &S, &B, dw, di); g_draws++; P.sec_draws++;
+    if (g_sub.on) { uint32_t keep = S.chmask.mask; for (int i = 0; i < 8; i++) if (!(g_sub.mask >> i & 1)) S.chmask.mask &= ~(0xfu << (4 * i));   // (DM_GR_SUBSET: the slots the game did not set)
+        gr_vk_draw(P.sec, &S, &B, dw, di); S.chmask.mask = keep; g_sub.draws++; }
+    else gr_vk_draw(P.sec, &S, &B, dw, di);
+    g_draws++; P.sec_draws++;
     if (nb && gr_vk_bounce_finish) { pass_end(); gr_vk_bounce_finish(); }   // (and copied back after the draw)
 }
 // A nested list run from a kept secondary when (list, serial, targets, entry state) match one; else recorded into a new one (kept unless it read the game's memory).
@@ -531,6 +551,7 @@ _Static_assert(sizeof(grc_program) == sizeof(p_bind_program) && sizeof(grc_tf_bi
     sizeof(grc_viewports_xywh) == sizeof(p_viewports) && sizeof(grc_scissor) == sizeof(p_scissor) && sizeof(grc_depth_range) == sizeof(p_depth_range),
     "gr state: NVN's layouts");
 static void clear_bound(const p_clear_color *cc, const p_clear_ds *cds) {
+    if (g_sub.on && P.open) pass_end();   // (DM_GR_SUBSET: a clear clears by slot: on the game's own set, in a pass of its own)
     if (g_rt_skip) return;   // (a shadow map skipped this frame: its old content kept)
     if (P.open && gr_vk_guard && gr_vk_guard(&S, NULL, NULL, cc, cds)) pass_end();   // (tile levers, as for a draw)
     if (!P.open && pend_on() && clear_whole() && (!cc || (cc->mask & 0xf) == 0xf) && (!cds || !cds->stencil_mask || (cds->stencil_mask & 0xff) == 0xff)) { pend_add(cc, cds); return; }   // (waits: the pass's load)
@@ -593,7 +614,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
     case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
     case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
-    case OP_COPY_T2T: if (!state_only && !into) { outside(); gr_vk_copy_t2t(a); } break;
+    case OP_COPY_T2T: if (!state_only && !into) { if (!(P.open && gr_vk_hoist_copy_ok && gr_vk_hoist_copy_ok(a, g_ncr || pend_any()))) outside(); gr_vk_copy_t2t(a); } break;   // (DM_GR_HOIST: before the pass, gr_vk.c)
     case OP_CLEAR_TEX: if (!state_only && !into) { outside(); gr_vk_clear_tex(a); } break;
     default: if (!state_only && !into) { { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg && P.open) LOG("[gr] NVN op %u ends the pass", (unsigned)h->op); } outside(); gr_vk_nvn_op(h, a); } break;   // (CPU-visible effects)
     }
@@ -790,7 +811,8 @@ void gr_exec_nvn_end(void) {
           last = now; m0 = g_rt_merged; k0 = g_noout_skipped; p0 = g_passes; d0 = g_draws; } }
     if (getenv("DM_GR_STATS")) { char b[512]; int o = 0; for (int k = 0; k < 24 && g_again[k].line && o < 400; k++) o += snprintf(b + o, sizeof b - (size_t)o, " gr_exec.c:%d %llu,", g_again[k].line, (unsigned long long)g_again[k].n);
       if (o) LOG("[gr] passes begun again on the same targets, loading them, by what ended the pass before (totals):%s", b);
-      LOG("[gr] barriers inside a pass kept it open: %llu (DM_GR_BARKEEP=0: none)", (unsigned long long)g_bar_kept); }
+      LOG("[gr] barriers inside a pass kept it open: %llu (DM_GR_BARKEEP=0: none)", (unsigned long long)g_bar_kept);
+      if (subset_on()) LOG("[gr] DM_GR_SUBSET: %llu times a subset of the targets kept the pass open, %llu draws with slots masked (totals)", (unsigned long long)g_sub.merged, (unsigned long long)g_sub.draws); }
     if (getenv("DM_GR_STATS")) LOG("[gr] clears: %llu passes began with waiting clears as their load, %llu carried, %llu done as passes of their own; %llu passes", (unsigned long long)g_pend_folded, (unsigned long long)g_carried, (unsigned long long)g_carry_flushed, (unsigned long long)g_passes);
 }
 void gr_exec_submit_nvn(const uint8_t *handle) {
