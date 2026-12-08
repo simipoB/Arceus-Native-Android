@@ -1,5 +1,6 @@
 // Native renderer: the game's shaders (its own, compiled ahead of time to SPIR-V: shaders.pak, or <DM_SPV_DIR>/b-<chain>/<key>.spv + .vkr), programs and pipelines
 #include "nr.h"
+#include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "dmsh_chain.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -646,6 +647,7 @@ static void *prewarm_main(void *a) {
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);   // (below the game's and the render thread's)
 #endif
+    DM_CPU_ROLE(DM_ROLE_BG, 0);
     static uint64_t t0; static size_t next; static unsigned made, live; if (!t0) __atomic_store_n(&t0, pso_clock(), __ATOMIC_RELAXED);
     for (;;) { size_t i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED); if (i >= g_npl) break;   // (the list shared by the pre-build threads)
         plist_rec r = g_pl[i]; nr_shader *sh[6] = {0}; int ok = 1;
@@ -721,6 +723,7 @@ static void *async_main(void *a) {
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
 #endif
+    DM_CPU_ROLE(DM_ROLE_ASSIST, 1);
     for (;;) {
         pthread_mutex_lock(&g_aq_mu); while (g_aq_head == g_aq_tail) pthread_cond_wait(&g_aq_cv, &g_aq_mu);
         nr_pkey k = g_aq[g_aq_head % AQN]; g_aq_head++; pthread_mutex_unlock(&g_aq_mu);

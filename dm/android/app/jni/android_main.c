@@ -14,6 +14,7 @@
 #include <android_native_app_glue.h>
 #include <pthread.h>
 #include <sched.h>
+#include "../../../host/cpu_roles.h"   // (thread roles by the phone's cores: pin_update)
 #include <errno.h>
 #include <jni.h>
 #include <sys/resource.h>
@@ -1856,6 +1857,10 @@ static int eco_want(void) {
 }
 static void pin_update(void) {
     const char *e = getenv("DM_CPU_PIN"); if ((e && !strcmp(e, "off")) || !g_pin_n) return;
+    { extern int thr_frame_tids(int *out, int max) __attribute__((weak)); static int done[8], nd;   // (each new one once: the load boost may move it for a load, and gives it back)
+      int w[8], k = thr_frame_tids ? thr_frame_tids(w, 8) : 0;
+      for (int i = 0; i < k; i++) { int seen = 0; for (int j = 0; j < nd; j++) seen |= done[j] == w[i];
+          if (!seen && nd < 8) { done[nd++] = w[i]; DM_CPU_ROLE_TID(w[i], DM_ROLE_WORKER, 0); } } }
     long top = 0, low = 0, f[32]; cpu_set_t set; CPU_ZERO(&set); int n = 0;
     for (int c = 0; c < 32; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", c); FILE *fp = fopen(p, "r"); f[c] = 0;
         if (fp) { if (fscanf(fp, "%ld", &f[c]) != 1) f[c] = 0; fclose(fp); } if (f[c] > top) top = f[c]; if (f[c] && (!low || f[c] < low)) low = f[c]; }
@@ -1878,6 +1883,10 @@ static void pin_update(void) {
     if (top == g_pin_top && !(top == low)) { static cpu_set_t last; if (CPU_EQUAL(&last, &set)) return; last = set; }
     g_pin_top = top;
     for (int i = 0; i < g_pin_n; i++) sched_setaffinity(g_pin_tid[i], sizeof set, &set);
+    // the other threads by role (host/cpu_roles.c): pipeline builds, uploads and background work off the cores just chosen; the game's job threads (named Job*
+    //   after they started, so not always placed by hle_thread.c thread_main) on the worker cores, once each
+    { uint32_t m = 0; for (int c = 0; c < 32; c++) if (CPU_ISSET(c, &set)) m |= 1u << c;
+      if (dm_cpu_roles_frame) dm_cpu_roles_frame(m); }
     if (floor_ < top) fprintf(stderr, "[cpu] main threads on %d cores limited to %.2f-%.2f GHz (the fastest alone was fewer cores than threads)\n", n, floor_ / 1e6, top / 1e6);
     else fprintf(stderr, "[cpu] main threads on %d core%s limited to %.2f GHz\n", n, n == 1 ? "" : "s", top / 1e6);
 }

@@ -1,5 +1,6 @@
 // Native renderer: images, their views, samplers, and the game's texture / sampler registrations (see nr.h)
 #include "../nvn/nvn_dirty.h"
+#include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/nvn_deswizzle.h"
@@ -480,6 +481,7 @@ static void *pre_main(void *a) {
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS, (id_t)gettid(), 4);   // (below the game's threads: it only saves them work)
 #endif
+    DM_CPU_ROLE(DM_ROLE_ASSIST, 1);
     VkCommandPool pool; VkFence fence; static pre_stage st;
     VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = N.qf };
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };

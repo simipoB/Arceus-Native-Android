@@ -15,6 +15,7 @@
 // Each worker has a command pool per submission slot (nr_core.c's ring), reset by the worker itself the first time it records for a slot begun again
 // (nr_mt_slot_begin: that slot's last submission has finished by then), so no pool is ever touched by two threads.
 #include "nr.h"
+#include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -100,7 +101,7 @@ static void *worker(void *arg) {
     //   behind the game's threads is a late frame (S25+ 12-06, Shield at nice 0: 743 uneven frame intervals in 10 windows against 142 without the workers).
     //   DM_NR_MT_NICE=<n> sets another (0: leave it); a refused one (a PC without the right) changes nothing
     { char nm[16]; snprintf(nm, sizeof nm, "dm-nrmt%d", w); prctl(PR_SET_NAME, nm, 0, 0, 0);
-      const char *e = getenv("DM_NR_MT_NICE"); int nice = e ? atoi(e) : -10; if (nice) setpriority(PRIO_PROCESS, (id_t)gettid(), nice); }
+      const char *e = getenv("DM_NR_MT_NICE"); int nice = e ? atoi(e) : -10; if (nice) setpriority(PRIO_PROCESS, (id_t)gettid(), nice); DM_CPU_ROLE(DM_ROLE_WORKER, 0); }
     for (;;) {
         pthread_mutex_lock(&g_mu); while (!g_qh) pthread_cond_wait(&g_wcv, &g_mu);
         chunk *c = take_locked(); pthread_mutex_unlock(&g_mu);

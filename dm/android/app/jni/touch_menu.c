@@ -8,6 +8,7 @@
 // +0x70 global matrix (3 x 4, calculated by the game only for layouts it draws), +0xb0 name.
 // Layout space: 1920 x 1080, origin at the centre, y up.
 #include <math.h>
+#include "../../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include <pthread.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -584,7 +585,7 @@ static void back_update(int menu) {
 static double g_hud_t; static _Atomic int g_cut;
 int touch_menu_cutscene(void) { return atomic_load(&g_cut) && atomic_load(&g_menu) == 0; }
 static void *watch_main(void *a) {
-    (void)a; prctl(PR_SET_NAME, "dm-touch", 0, 0, 0); setpriority(PRIO_PROCESS, (id_t)gettid(), 10);   // (its memory scans take 1-2 s of a core: never ahead of the game's threads)
+    (void)a; prctl(PR_SET_NAME, "dm-touch", 0, 0, 0); setpriority(PRIO_PROCESS, (id_t)gettid(), 10); DM_CPU_ROLE(DM_ROLE_BG, 1);   // (its memory scans take 1-2 s of a core: never ahead of the game's threads)
     if (!setup()) return NULL;
     int was_load = 0;
     for (;;) { usleep(500000);
@@ -713,7 +714,7 @@ void touch_menu_drag_rate(float r) {
     static _Atomic int started; if (m && !atomic_exchange(&started, 1)) { pthread_t t; if (!pthread_create(&t, NULL, scroll_main, NULL)) pthread_detach(t); }
     atomic_store(&g_rate, m); touch_menu_drag(m != 0);
 }
-static void *driver_main(void *a) { prctl(PR_SET_NAME, "dm-tapdrive", 0, 0, 0); setpriority(PRIO_PROCESS, (id_t)gettid(), 10);   // (its scans are the watcher's: never ahead of the game's threads)
+static void *driver_main(void *a) { prctl(PR_SET_NAME, "dm-tapdrive", 0, 0, 0); setpriority(PRIO_PROCESS, (id_t)gettid(), 10); DM_CPU_ROLE(DM_ROLE_BG, 0);   // (its scans are the watcher's: never ahead of the game's threads)
     (void)a;
     for (;;) { pthread_mutex_lock(&g_mu); while (!g_nq && !g_sx && !g_sy) pthread_cond_wait(&g_cv, &g_mu);
         if (!g_nq && !atomic_load(&g_menu)) { g_sx = g_sy = 0; pthread_mutex_unlock(&g_mu); continue; }   // the menu closed: its waiting steps go
@@ -811,7 +812,7 @@ static void discover_round(void) {
         fprintf(stderr, "[touch-discover]   class main+0x%llx name at +0x%x: %u objects;%s%s\n", (unsigned long long)g_dk[k].vt, g_dk[k].off, g_dk[k].n, shown ? " new names:" : "", names);
     }
 }
-static void *discover_main(void *a) { (void)a; prctl(PR_SET_NAME, "dm-discover", 0, 0, 0); setpriority(PRIO_PROCESS, 0, 10);
+static void *discover_main(void *a) { (void)a; prctl(PR_SET_NAME, "dm-discover", 0, 0, 0); setpriority(PRIO_PROCESS, 0, 10); DM_CPU_ROLE(DM_ROLE_BG, 0);
     const char *e = getenv("DM_TOUCH_DISCOVER_S"); int s = e ? atoi(e) : 15; if (s < 5) s = 5;
     if (s < touch_full_s()) s = (int)touch_full_s();   // (the same limit as the watcher's scans; none while a load is on)
     sleep(20); for (;;) { if (!touch_loading()) discover_round(); sleep(s); } return NULL; }

@@ -4,6 +4,7 @@
 // around the block's range, each texel's nearest modifier. ASTC 4x4 (BC7): one partition, endpoints along the block's principal axis refined by least squares.
 // Checked against an independent decoder (dm/gfx/tex/tests/etc_check.py)
 #include "etc_encode.h"
+#include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "bc_decode.h"
 #include <math.h>
 #include <pthread.h>
@@ -225,11 +226,13 @@ static void job_rows(const job_t *j) {
         }
     }
 }
-static void *job_run(void *a) { job_rows(a); return NULL; }
+static void *job_run(void *a) { DM_CPU_ROLE(DM_ROLE_ASSIST, 0); job_rows(a); return NULL; }
 int bc_threads(void) {   // worker threads for one image: DM_VK_TRANSCODE_THREADS, else half the cores (the game keeps the rest), at most 8
     static int n; if (n) return n;
     const char *e = getenv("DM_VK_TRANSCODE_THREADS"); long c = sysconf(_SC_NPROCESSORS_ONLN);
-    int v = e && atoi(e) > 0 ? atoi(e) : (int)(c / 2); n = v < 1 ? 1 : v > 8 ? 8 : v; return n;
+    int v = e && atoi(e) > 0 ? atoi(e) : (int)(c / 2);
+    if (!(e && atoi(e) > 0) && dm_cpu_role_cores && dm_cpu_roles_on && dm_cpu_roles_on() && v > dm_cpu_role_cores(DM_ROLE_ASSIST)) v = dm_cpu_role_cores(DM_ROLE_ASSIST);   // (no more than the cores its helpers run on)
+    n = v < 1 ? 1 : v > 8 ? 8 : v; return n;
 }
 static void run_image(int kind, int mode, const uint8_t *src, size_t sp, int w, int h, uint8_t *out, size_t op) {
     int rows = (h + 3) / 4, n = bc_threads(); long blocks = (long)rows * ((w + 3) / 4);

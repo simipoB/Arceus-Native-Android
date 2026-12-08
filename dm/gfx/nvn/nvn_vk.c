@@ -10,6 +10,7 @@
 //  - shaders are the translator's SPIR-V (<key>.spv) with the build's reflection (<key>.vkr, dm/android/tools/vk_meta.py); each stage's bindings move to their own range of one
 //    push-descriptor set; dynamic rendering, dynamic state for everything the extended dynamic state covers.
 #include <zlib.h>
+#include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #ifdef __ANDROID__
 #include <malloc.h>
 #endif
@@ -1717,7 +1718,7 @@ static VkResult vk_wait(const VkSemaphoreWaitInfo *wi, VkFence f, uint64_t timeo
         left = timeout == UINT64_MAX ? UINT64_MAX : timeout - el;
     }
 }
-static void *completion_main(void *unused) { DM_THREAD_NAME("dm-complete");
+static void *completion_main(void *unused) { DM_THREAD_NAME("dm-complete"); DM_CPU_ROLE(DM_ROLE_WORKER, 0);
     (void)unused;
     for (;;) {
         pthread_mutex_lock(&g_cmu);
@@ -3099,7 +3100,7 @@ static void pre_batch_end(upb_t *b) {
 }
 static int pre_batch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_PRE_BATCH"); v = e && atoi(e) == 1 ? 0 : 1; } return v; }   // (DM_VK_PRE_BATCH=1: one at a time, as before)
 static _Atomic uint64_t g_pre_batches;
-static void *pre_main(void *unused) { DM_THREAD_NAME("dm-texupload"); t_pre_worker = 1;
+static void *pre_main(void *unused) { DM_THREAD_NAME("dm-texupload"); DM_CPU_ROLE(DM_ROLE_ASSIST, 1); t_pre_worker = 1;
     (void)unused; setpriority(PRIO_PROCESS, (id_t)gettid(), 4);   // (below the game's threads: it only saves them work)
     static upb_t b; static tex_t cs[UPB_MAX]; static vtex *xs[UPB_MAX];
     for (;;) {
@@ -4924,7 +4925,7 @@ static pthread_cond_t g_apso_dcv = PTHREAD_COND_INITIALIZER; static _Atomic int6
 static struct { vprog *pr; pkey k; sst s; uint8_t has_s; } g_apso[APSO_N]; static int g_apso_h, g_apso_n; static pthread_mutex_t g_apso_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_apso_cv = PTHREAD_COND_INITIALIZER; static nvn_hmap g_pso_pend = {.klen = sizeof(pkey)}, g_pso_pend_s = {.klen = sizeof(pkey_s)}; static _Atomic uint64_t g_apso_done, g_apso_skipped;
 static VkPipeline pso_lookup(vprog *pr, const pkey *k, int record);
-static void *apso_main(void *a) { DM_THREAD_NAME("dm-pipelines");
+static void *apso_main(void *a) { DM_THREAD_NAME("dm-pipelines"); DM_CPU_ROLE(DM_ROLE_ASSIST, 1);
     (void)a;
     for (;;) {
         pthread_mutex_lock(&g_apso_mu); while (!g_apso_n) pthread_cond_wait(&g_apso_cv, &g_apso_mu);
@@ -5434,6 +5435,7 @@ static void *prewarm_run(void) {
 static atomic_int g_pw_ended;   // the prewarm thread has returned (simdev t_vkdev's start-up timing)
 static void *prewarm_main(void *arg) {
     DM_THREAD_NAME("dm-prewarm"); (void)arg;
+    DM_CPU_ROLE(prewarm_all() ? DM_ROLE_ANY : DM_ROLE_BG, 0);   // (all before playing: every core, the player waits on it; in the background: off the frame's cores)
     prewarm_run();
     prewarm_finished();   // the game goes on first (perf-1124 S1), then the lists and the cache are written, if anything changed
     pw_compact_lists();
@@ -8051,7 +8053,7 @@ static void fg_flush_one_locked(void) {   // the oldest waiting picture
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { FGE.pending = 0; swap_destroy(); }
 }
 static void fg_flush_locked(void) { while (FGE.pending) fg_flush_one_locked(); }
-static void *fg_thread(void *a) { DM_THREAD_NAME("dm-framegen");
+static void *fg_thread(void *a) { DM_THREAD_NAME("dm-framegen"); DM_CPU_ROLE(DM_ROLE_WORKER, 0);
     (void)a;
     for (;;) {
         sem_wait(&FGE.wake);

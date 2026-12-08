@@ -15,6 +15,7 @@
 #include <sys/prctl.h>   // (guest threads named by their entry point: thread_main)
 #endif
 #include <sched.h>
+#include "cpu_roles.h"   // (thread_main: a new guest thread's cores)
 #include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -353,6 +354,10 @@ static void *thread_main(void *p) {
     pthread_mutex_lock(&G); while (!t->started) pthread_cond_wait(&t->cv, &G); named = thr_comm(t, cn); pthread_mutex_unlock(&G);   // (t->comm under G, as dm_thread_names_refresh)
 #ifdef __linux__
     if (named) prctl(PR_SET_NAME, cn, 0, 0, 0);   // (the game names its threads between CreateThread and StartThread: here they have it)
+    // its own cores, not its creator's: a new thread inherits the mask of the thread that made it, and the game's main thread is pinned to the strongest cores
+    //   (android_main.c pin_update), so every thread it started after the first frame shared those two cores with the frame. Job* threads (the game's frame
+    //   workers) take the worker cores, the rest all cores (cpu_roles.c; DM_CPU_ROLES=0: as before)
+    DM_CPU_ROLE(named && !strncmp(cn, "Job", 3) ? DM_ROLE_WORKER : DM_ROLE_ANY, 0);
 #else
     (void)named;
 #endif
