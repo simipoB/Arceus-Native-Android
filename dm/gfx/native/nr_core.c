@@ -228,6 +228,7 @@ static void init_once(void) {
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
         nrv.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdPushDescriptorSetKHR"); N.maxpush = nrv.vkCmdPushDescriptorSetKHR ? pp.maxPushDescriptors : 0; NLOG("push descriptors: programs with up to %u descriptors", N.maxpush); }
     nr_mt_install();   // (DM_NR_MT: the submission's commands recorded on worker threads, nr_mt.c; after every vkCmd* is loaded, before anything records)
+    { void nr_mm_install(void); nr_mm_install(); }   // (DM_NR_MM=<folder>, a PC test: the frame written out for the Mali cost model, nr_mm.c)
     if (N.host_import && !nrv.vkGetPhysicalDeviceProperties2) N.host_import = 0;
     if (N.host_import) { VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &hp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2); N.import_align = hp.minImportedHostPointerAlignment; }
