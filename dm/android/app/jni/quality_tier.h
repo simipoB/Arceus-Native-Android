@@ -85,6 +85,9 @@ static int qt_engine_settings(int tier, struct qt_set *out) {
     out[n++] = (struct qt_set){ "DM_NR_SC_LIMIT", "1080" };
     out[n++] = (struct qt_set){ "DM_AUDIO_BATCH", "2" };
     if (tier == QT_TOP) out[n++] = (struct qt_set){ "DM_NR_LIGHT_SHADERS", "1" };
+    // mid / low: fragment float maths at 16 bits where the range guard allows (nr_shader.c DM_NR_FS_RELAXED=2, nvn_spv.c spv_relaxed: positions, depth, coordinates,
+    //   divisions and normalisations stay 32-bit). Mali and mid-range Adreno run 16-bit at about twice the rate; the Adreno 830 gained 1 % (11-24), so top stays as is
+    if (tier != QT_TOP) out[n++] = (struct qt_set){ "DM_NR_FS_RELAXED", "2" };
     return n;
 }
 // Whether the tier may set a setting whose current value is cur (NULL: unset). lite: the fps guard set it (DM_LITE_AUTO=1, Sword / Shield's shadows low and draw

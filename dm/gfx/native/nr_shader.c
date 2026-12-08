@@ -135,6 +135,54 @@ static void spv_written(const uint32_t *code, size_t words, uint8_t wb[256]) {
         i += n; }
     free(root); free(bind); free(isvar);
 }
+// The Switch's float rules written into every shader, on every GPU (DM_NR_SPV_NORM: a mask of the steps below, default NORM_ALL; 0 none).
+// The shaders are Maxwell machine code translated to SPIR-V, and they count on Maxwell's answers where SPIR-V leaves the result to the driver: min / max / saturate
+// that drop NaN, log2 (0) = -inf and exp2 of it 0, registers read before written as 0, textureQueryLod clamped to the levels there are. Mesa's compilers and Adreno's
+// happen to give those answers; Arm's and Samsung's own drivers do not, and the old engine fixed it there by vendor (vk_quirks.h Q_FLOAT_CONTROLS, Q_NAN_MINMAX,
+// Q_EXACT_MATH, Q_INIT_LOCALS, Q_CLAMP_ZERO: the Mali white scene, #47 #110 #111 #128). The native renderer had none of it. Here the answers are written into the SPIR-V
+// itself for every driver, so every GPU runs the same defined maths and no rule asks which driver it is:
+//   NORM_FCTL     the module asks for SignedZeroInfNanPreserve (where the device has it), so a driver may not assume no value is NaN or infinite and fold the rules away
+//   NORM_NANMM    FMin / FMax / FClamp → NMin / NMax / NClamp (the NaN rule by definition; same length)
+//   NORM_CLAMP0   a clamp's constant zero hidden from the compiler (Arm erratum 3779215 compiles it away; elsewhere one load, the same answer)
+//   NORM_NANSEL   the NaN rule also written out as isnan + select after each min / max / clamp (Arm's driver ignored the N forms, #111): only with NORM_FCTL in effect
+//   NORM_EXACT    log2 / exp2 / inversesqrt / sqrt / float→int at their edge cases as Maxwell gives them (scalar ops, as the translator writes them)
+//   NORM_INITLOC  the translator's registers (Function variables) start at zero
+//   NORM_QLOD     textureQueryLod's level clamped to the texture's levels
+//   NORM_FMZ      (off by default: a multiply by 0 gives 0 even for inf / NaN, on every multiply; the shader no longer says which ones Maxwell marked)
+// Cost: selects and compares, a few % more instructions in the shaders that have such ops; on the Adreno 830 shader arithmetic cuts of 40 % moved nothing (11-25).
+enum { NORM_FCTL = 1, NORM_NANMM = 2, NORM_CLAMP0 = 4, NORM_NANSEL = 8, NORM_EXACT = 16, NORM_INITLOC = 32, NORM_QLOD = 64, NORM_FMZ = 128, NORM_ALL = 127 };
+static unsigned norm_mask(void) {
+    static int v = -1;
+    if (__atomic_load_n(&v, __ATOMIC_ACQUIRE) < 0) { const char *e = getenv("DM_NR_SPV_NORM"); int m = e && *e ? (int)strtol(e, NULL, 0) : NORM_ALL;
+        if (!N.fctl) m &= ~(NORM_FCTL | NORM_NANSEL);   // (without float controls a driver may drop the isnan selects: no point adding them)
+        NLOG("shaders: the Switch's float rules written in (mask %#x%s)", m, N.fctl ? "" : "; no float controls on this GPU: the NaN selects left out");
+        __atomic_store_n(&v, m, __ATOMIC_RELEASE); }
+    return (unsigned)v;
+}
+static unsigned g_norm_n; static unsigned long long g_norm_w0, g_norm_w1;   // (under g_shload: loads are serialised)
+static void spv_norm(uint32_t **code, size_t *ns, const char *hex) {
+    unsigned m = norm_mask(); if (!m) return;
+    { static unsigned seq; const char *r = getenv("DM_NR_SPV_NORM_RANGE"); unsigned a = 0, b = 0; seq++;   // (a test: only the a-th to b-th modules rewritten, to find one shader)
+      if (r && sscanf(r, "%u-%u", &a, &b) == 2 && (seq < a || seq > b)) return;
+      if (r && getenv("DM_NR_SPV_NORM_LOG") && seq >= a && seq <= b) NLOG("spv_norm #%u: %s", seq, hex); }
+    size_t w0 = *ns / 4, nw; uint32_t *c2;
+#define STEP(bit, call) if ((m & (bit)) && (c2 = (call))) { free(*code); *code = c2; *ns = nw * 4; }
+    STEP(NORM_FCTL, spv_float_controls(*code, *ns / 4, &nw))
+    STEP(NORM_NANMM, spv_nan_minmax(*code, *ns / 4, &nw))      // (before spv_clamp_zero, which knows both forms)
+    STEP(NORM_CLAMP0, spv_clamp_zero(*code, *ns / 4, &nw))
+    STEP(NORM_NANSEL, spv_nan_select(*code, *ns / 4, &nw))     // (after spv_clamp_zero: its zero is the operand selected)
+    STEP(NORM_FMZ, spv_fmz(*code, *ns / 4, &nw))
+    STEP(NORM_EXACT, spv_exact_math(*code, *ns / 4, &nw, EXACT_ALL))
+    STEP(NORM_INITLOC, spv_init_locals(*code, *ns / 4, &nw))
+    STEP(NORM_QLOD, spv_query_lod(*code, *ns / 4, &nw))
+#undef STEP
+    unsigned n = ++g_norm_n; g_norm_w0 += w0; g_norm_w1 += *ns / 4;
+    if (n == 64 || n == 1024 || n == 8192) NLOG("shaders: %u written with the Switch's float rules, %.1f %% more words", n, 100.0 * ((double)g_norm_w1 - (double)g_norm_w0) / (double)g_norm_w0);
+}
+static void spv_dump(const uint32_t *code, size_t ns) {   // DM_NR_SPV_DUMP=<folder> (a test): every module as it goes to the driver, for spirv-val
+    const char *d = getenv("DM_NR_SPV_DUMP"); if (!d || !*d) return;
+    static unsigned k; char p[1200]; snprintf(p, sizeof p, "%s/%u.spv", d, ++k); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, ns, f); fclose(f); }
+}
 static nr_shader *shader_load(const uint8_t key[8]) {
     char hex[17]; for (int i = 0; i < 8; i++) sprintf(hex + 2 * i, "%02x", key[i]);
     uint32_t *code = NULL; char *meta = NULL; size_t ns = 0, nr = 0;
@@ -194,6 +242,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     c1_store(s, c1 ? c1 : (const uint8_t *)"", c1n); free(c1); free(meta);
     // the patches every driver needs (nvn_spv.c): bindings moved to this stage's range, unused capabilities and clip / cull arrays dropped, image capabilities,
     // vertex outputs starting at (0, 0, 0, 1) as on the hardware
+    spv_norm(&code, &ns, hex);
     if (s->shift) spv_rebind(code, ns / 4, s->shift);
     ns = spv_strip_unused(code, ns / 4) * 4;
     ns = spv_strip_clipcull(code, ns / 4) * 4;
@@ -203,8 +252,11 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     if (st == 1) spv_frag_outputs(code, ns / 4, s->out_cls);
     if (st == 1) {   // DM_NR_FS_RELAXED=1 / 2 (a test, off): fragment float math 16 bits would not break marked RelaxedPrecision (Adreno and Mali run it at about twice the rate)
         static int lv = -1; if (lv < 0) { const char *e = getenv("DM_NR_FS_RELAXED"); lv = e ? atoi(e) : 0; if (lv) NLOG("fragment shaders: RelaxedPrecision level %d (DM_NR_FS_RELAXED)", lv); }
-        if (lv > 0) { size_t nw; unsigned nr = 0; uint32_t *rc = spv_relaxed(code, ns / 4, lv, &nw, &nr); if (rc) { free(code); code = rc; ns = nw * 4; } } }
+        if (lv > 0) { size_t nw; unsigned nr = 0; uint32_t *rc = spv_relaxed(code, ns / 4, lv, &nw, &nr); if (rc) { free(code); code = rc; ns = nw * 4; }
+            static unsigned nfs, nrel, nnone; nfs++; nrel += nr; nnone += !rc;   // (under g_shload)
+            if (nfs == 64 || nfs == 512 || nfs == 4096) NLOG("fragment shaders: %u loaded, %u ops at 16 bits, %u left all 32-bit", nfs, nrel, nnone); } }
     if (N.props.apiVersion < VK_API_VERSION_1_1) patch(&code, &ns, spv_to_10);   // (a Vulkan 1.0 GPU takes SPIR-V 1.0 only (VUID-VkShaderModuleCreateInfo-pCode-08737): the older engine's converter, nvn_spv.c; its variants are made from this)
+    spv_dump(code, ns);
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ns, .pCode = code };
     if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &s->mod)) { NLOG("[RED] shader %s: module not made", hex); free(code); free(s); return NULL; }
     if (st == 0 && (s->tf_stride[0] | s->tf_stride[1] | s->tf_stride[2] | s->tf_stride[3])) {   // transform feedback: the capture variant
@@ -222,6 +274,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     if (st == 0 && !N.clip_control) { size_t ng = 0; uint32_t *gc = spv_get_gl(key, hex, &ng);
         if (gc && ng >= 20) {
             { spv_res gr[64]; int ngr = 0, gst; uint32_t gls[3]; if (spv_reflect(gc, ng / 4, gr, 64, &ngr, s->glin, 32, &s->nglin, &gst, gls)) s->nglin = -1; }   // (-1: unreadable, the shader's own inputs then)
+            spv_norm(&gc, &ng, hex);
             ng = spv_strip_unused(gc, ng / 4) * 4; ng = spv_strip_clipcull(gc, ng / 4) * 4;
             patch(&gc, &ng, spv_image_caps); patch(&gc, &ng, spv_init_outputs);
             if (N.props.apiVersion < VK_API_VERSION_1_1) patch(&gc, &ng, spv_to_10);   // (a Vulkan 1.0 GPU: SPIR-V 1.0, as the shader itself)

@@ -146,6 +146,9 @@ static void init_once(void) {
     if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
     if ((N.divisor = has_ext(ep, ne, "VK_EXT_vertex_attribute_divisor"))) dext[nde++] = "VK_EXT_vertex_attribute_divisor";
     { const char *e = getenv("DM_NR_PUSH"); if ((N.maxpush = has_ext(ep, ne, "VK_KHR_push_descriptor") && !(e && !strcmp(e, "0")))) dext[nde++] = "VK_KHR_push_descriptor"; }
+    // Float controls (the Switch's float rules kept by the driver, nr_shader.c spv_norm): core in 1.2, an extension on 1.1 (Mali-G52 / G72 / G76 phones list it there)
+    int fctl_ext = N.props.apiVersion >= VK_API_VERSION_1_1 && N.props.apiVersion < VK_API_VERSION_1_2 && has_ext(ep, ne, "VK_KHR_shader_float_controls");
+    if (fctl_ext) dext[nde++] = "VK_KHR_shader_float_controls";
     free(ep);
     if (!N.host_import) nr_pool_fd_dev_exts(dext, &nde);   // (phones: GPU memory mapped over the pools, nr_pool_fd.c)
     // features: everything the device has, as queried (the game was made for a GPU that has it all)
@@ -192,6 +195,10 @@ static void init_once(void) {
     N.depth_clamp = f2.features.depthClamp; N.nonsolid = f2.features.fillModeNonSolid; N.ind_blend = f2.features.independentBlend;
     N.geom = f2.features.geometryShader; N.tess = f2.features.tessellationShader; N.vstores = f2.features.vertexPipelineStoresAndAtomics;
     N.u8_index = N.u8_index && f8.indexTypeUint8; N.clip_control = N.clip_control && fdc.depthClipControl; N.custom_border = N.custom_border && fcb.customBorderColorWithoutFormat;
+    if ((N.props.apiVersion >= VK_API_VERSION_1_2 || fctl_ext) && nrv.vkGetPhysicalDeviceProperties2) {   // (a property, not a feature: nothing to ask at device creation)
+        VkPhysicalDeviceFloatControlsProperties fc = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES };
+        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &fc }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
+        N.fctl = fc.shaderSignedZeroInfNanPreserveFloat32; }
     // Two queues of the family where it has them: presents go on the second (nr_queue_present), so vkQueuePresentKHR blocking in the window system (Android's
     //   queueBuffer with the FIFO full, a vsync or more) no longer holds the lock every vkQueueSubmit takes: in Scarlet the game then waited 47 ms a frame on fences
     //   for work its GPU did in 18-20 (12-02, phone). DM_NR_PRESENT_QUEUE=0: one queue as before

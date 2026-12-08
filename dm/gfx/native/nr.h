@@ -77,6 +77,7 @@ typedef struct {
     uint32_t maxpush;         // VK_KHR_push_descriptor: a program with at most this many descriptors has them pushed into the command buffer, no set (0: none; DM_NR_PUSH=0)
     int dynren;               // dynamic rendering (Vulkan 1.3 or VK_KHR_dynamic_rendering, feature on); without it (Vulkan 1.0-1.2 GPUs) every pass is a render pass (nr_rp.c)
     int vstores;              // vertexPipelineStoresAndAtomics (transform feedback captures store from the vertex shader; else as points, nr_tfp.c)
+    int fctl;                 // shaders may ask for SignedZeroInfNanPreserve on 32-bit floats (Vulkan 1.2, or VK_KHR_shader_float_controls enabled): nr_shader.c spv_norm
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size

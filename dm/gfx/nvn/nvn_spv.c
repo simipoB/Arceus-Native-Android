@@ -1748,7 +1748,8 @@ static int relax_glsl(uint32_t e) {   // the GLSL.std.450 instructions that may 
     case 1: case 2: case 3: case 4: case 6: case 8: case 9: case 10:   // Round RoundEven Trunc FAbs FSign Floor Ceil Fract
     case 13: case 14: case 28: case 30: case 31:                       // Sin Cos Log Log2 Sqrt
     case 37: case 40: case 43: case 46: case 48: case 49: case 50:     // FMin FMax FClamp FMix Step SmoothStep Fma
-    case 68: case 70: case 71: return 1;                               // Cross FaceForward Reflect
+    case 68: case 70: case 71:                                         // Cross FaceForward Reflect
+    case 79: case 80: case 81: return 1;                               // NMin NMax NClamp (the NaN-defined forms spv_nan_minmax writes)
     default: return 0; }
 }
 uint32_t *spv_relaxed(const uint32_t *code, size_t words, int level, size_t *out_words, unsigned *nrelaxed) {
@@ -1788,7 +1789,7 @@ uint32_t *spv_relaxed(const uint32_t *code, size_t words, int level, size_t *out
         uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i;
         if (((op >= 87 && op <= 98) || (op >= 305 && op <= 315) || op == OpImageQueryLod) && n >= 5) { for (uint32_t k = 4; k < n; k++) R_MARK(x[k]); }
         else if (op == OpImageWrite) { for (uint32_t k = 1; k < n; k++) R_MARK(x[k]); }
-        else if ((op == OpConvertFToU || op == OpConvertFToS || op == OpBitcast || op == OpIsNan || op == OpIsInf || (op >= 207 && op <= 215)) && n >= 4) R_MARK(x[3]);
+        else if ((op == OpConvertFToU || op == OpConvertFToS || op == OpBitcast || op == OpIsInf || (op >= 207 && op <= 215)) && n >= 4) R_MARK(x[3]);   // (not IsNan: a NaN is one at 16 bits too, and the Switch's NaN rules, nr_shader.c spv_norm, put an isnan beside every min / max)
         else if (((op >= 180 && op <= 191) || op == OpFDiv) && n >= 5) { R_MARK(x[3]); R_MARK(x[4]); }
         else if (op == OpExtInst && n >= 6 && x[3] == glsl && (x[4] == 26 || x[4] == 27 || x[4] == 29 || x[4] == 32 || x[4] == 66 || x[4] == 67 || x[4] == 69)) { for (uint32_t k = 5; k < n; k++) R_MARK(x[k]); }
         else if (op == OpStore && n >= 3 && x[1] < bound && (fl[R_VAR(x[1])] & F_ROOTVAR)) R_MARK(x[2]);
