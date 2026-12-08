@@ -938,6 +938,28 @@ static void galar_ui_hook(void) {
         LOG("%s: touch: nn::ui2d::Layout::Draw goes through the host (%s): the menus' panes come from what the game draws", m->name, gi == 1 ? "Shield 1.3.2" : "Sword 1.3.2");
         return; }
 }
+// The same for Legends: Arceus 1.1.1 (12-08; found by shape, the code is compiled differently): nn::ui2d::Layout::Draw is main+0x1353e0 (its draw-info helper,
+//   +0x12d610, is byte for byte Shield's), slot 12 of two vtables: Layout (+0x404b510, slot +0x404b570) and a subclass (+0x404bb90, slot +0x404bbf0). GF's uikit
+//   list (vtable +0x416df78; slot 32 the same -0x48 marker as Shield's) has its per-frame input in slot 27 (+0x2710f10: cursor model at list +0x468, direction at
+//   +0x410) and its cursor-moved routine at +0x270e96c (list, new, old, 0): Shield's set-cursor is the model's index written and that routine called, which
+//   touch_menu.c does itself here. Items: [[model +0x40] +0x20], 0x28 bytes each. Every slot is checked to hold the expected function first
+__attribute__((weak)) void *dm_ui_list_input_install_arc(void *orig, void *moved);
+static void arc_ui_hook(void) {
+    if (!dm_ui_layout_draw_install) return;
+    for (int i = 0; i < g_nmod; i++) { module_t *m = &g_mod[i]; if (strcmp(m->name, "main") || strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) continue;
+        const uint64_t fn = 0x1353e0, slots[2] = { 0x404b570, 0x404bbf0 }, lslot = 0x416df78 + 27 * 8, lin = 0x2710f10, moved = 0x270e96c; uint64_t v;
+        if (lslot + 8 > m->size) return;
+        for (int k = 0; k < 2; k++) { memcpy(&v, m->base + slots[k], 8);
+            if (v != (uint64_t)(uintptr_t)(m->base + fn)) { LOG("[RED] %s: touch: the ui2d Layout vtable %d differs (slot holds %#llx): menus keep the memory scans", m->name, k, (unsigned long long)v); return; } }
+        void *h = dm_ui_layout_draw_install(m->base + fn); if (!h) return;
+        memcpy(&v, m->base + lslot, 8);
+        if (dm_ui_list_input_install_arc && v == (uint64_t)(uintptr_t)(m->base + lin)) {
+            void *lh = dm_ui_list_input_install_arc(m->base + lin, m->base + moved); if (lh) { memcpy(m->base + lslot, &lh, 8); LOG("%s: touch: the uikit list takes taps directly (Legends: Arceus 1.1.1)", m->name); } }
+        else LOG("[RED] %s: touch: the uikit list class differs (slot holds %#llx): its taps walk the cursor", m->name, (unsigned long long)v);
+        for (int k = 0; k < 2; k++) memcpy(m->base + slots[k], &h, 8);
+        LOG("%s: touch: nn::ui2d::Layout::Draw goes through the host (Legends: Arceus 1.1.1): the menus' panes come from what the game draws", m->name);
+        return; }
+}
 static int words_are(module_t *m, int64_t p0, int64_t p1, const uint64_t *off, const uint32_t *orig, int n) {
     for (int i = 0; i < n; i++) { uint32_t w; if (off[i] + 4 > m->text_end) return 0; memcpy(&w, m->base + off[i], 4); if (w != orig[i] || overlaps_rewrite(m, off[i], 4, p0, p1)) return 0; }
     return 1;
@@ -1393,6 +1415,7 @@ void load_modules(const char *dir, const char **names, int n) {
     t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
     force_check();
     galar_ui_hook();   // (the Layout vtable is relocated data: written after relocation)
+    arc_ui_hook();
     { void recomp_init(void); recomp_init(); }   // (DM_RECOMP: the recompiled library, its functions switched in; relocated data is final now)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);

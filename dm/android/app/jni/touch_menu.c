@@ -91,20 +91,33 @@ static void press(uint64_t b); static int pane_get(uintptr_t a, pane_t *p);
 typedef uint64_t (*lin_t)(void *list, int kind);
 typedef void (*setcur_t)(void *list, int32_t *cr, int notify, int x);
 static lin_t g_lin[2]; static setcur_t g_setcur;
+// Legends: Arceus 1.1.1 (12-08): the same widget, other offsets (cursor model at list +0x468, items [[model +0x40] +0x20], 0x28 bytes: which of the first four
+//   words is the id is not known yet, so all four are compared), and no set-cursor function to call: the model's index is written and the list's cursor-moved
+//   routine (main+0x270e96c: highlight, callbacks) called, which is all Shield's set-cursor does. Any menu (Arceus has no battles-only rule)
+typedef void (*moved_t)(void *list, int32_t now, int32_t old, int x);
+static moved_t g_moved; static unsigned g_mo = 0x408, g_io = 0x40, g_is = 16, g_iw = 1;
+static _Atomic int g_feed_now; static _Atomic uint64_t g_lin_ns;   // (the last time a hooked list took input: a screen without one is not waited on)   // (Arceus: the draw feed for a tap on a list item only; the watcher and everything else keep the memory scans they were tuned on)
 static struct { uint64_t h[24]; int n; _Atomic int state; int idx; char name[25]; } g_lt;   // state: 1 asked, 2 done, 3 not in the focused list
 static int list_find(uintptr_t l) {   // the tapped item's index in this list, or -1
     uintptr_t m, a, b; int32_t cols, rows;
-    if (rd(l + 0x408, &m, 8) != 8 || !m || rd(m + 0xc, &cols, 4) != 4 || rd(m + 0x10, &rows, 4) != 4 || cols <= 0 || rows <= 0 || cols * rows > 512) return -1;
-    if (rd(m + 0x40, &a, 8) != 8 || !a || rd(a + 0x40, &b, 8) != 8 || !b) return -1;
-    for (int k = 0; k < g_lt.n; k++) for (int i = 0; i < cols * rows; i++) { uint64_t id; if (rd(b + 16 * (uintptr_t)i, &id, 8) == 8 && id == g_lt.h[k]) return i; }
+    if (rd(l + g_mo, &m, 8) != 8 || !m || rd(m + 0xc, &cols, 4) != 4 || rd(m + 0x10, &rows, 4) != 4 || cols <= 0 || rows <= 0 || cols * rows > 512) return -1;
+    if (rd(m + 0x40, &a, 8) != 8 || !a || rd(a + g_io, &b, 8) != 8 || !b) return -1;
+    for (int k = 0; k < g_lt.n; k++) for (int i = 0; i < cols * rows; i++) for (unsigned w = 0; w < g_iw; w++) { uint64_t id; if (rd(b + g_is * (uintptr_t)i + 8 * w, &id, 8) == 8 && id == g_lt.h[k]) return i; }
+    static int dumps; if (g_moved && dumps < 6) { dumps++;   // (Arceus: what an item holds, to tell which word is the id)
+        fprintf(stderr, "[touch-menu] list %lx: %d x %d, no item matched; first items:", (unsigned long)l, cols, rows);
+        for (int i = 0; i < cols * rows && i < 4; i++) { uint64_t w[5] = { 0 }; rd(b + g_is * (uintptr_t)i, w, sizeof w); fprintf(stderr, " [%llx %llx %llx %llx %llx]", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4]); }
+        fprintf(stderr, "; tapped names' hashes:"); for (int k = 0; k < g_lt.n && k < 6; k++) fprintf(stderr, " %llx", (unsigned long long)g_lt.h[k]); fprintf(stderr, "\n"); }
     return -1;
 }
 static uint64_t list_input(int w, void *l, int kind) {
+    if (kind == 1) atomic_store(&g_lin_ns, mono_ns());
     if (atomic_load(&g_lt.state) == 1) {
         int i = list_find((uintptr_t)l);
-        if (i >= 0) { uintptr_t m; int32_t cols = 1, rows = 1, lay = 0, cr[2]; rd((uintptr_t)l + 0x408, &m, 8); rd(m + 0xc, &cols, 4); rd(m + 0x10, &rows, 4); rd(m + 0x1c, &lay, 4);
+        if (i >= 0) { uintptr_t m; int32_t cols = 1, rows = 1, lay = 0, cr[2]; rd((uintptr_t)l + g_mo, &m, 8); rd(m + 0xc, &cols, 4); rd(m + 0x10, &rows, 4); rd(m + 0x1c, &lay, 4);
             if (!lay) { cr[0] = i % cols; cr[1] = i / cols; } else { cr[0] = i / rows; cr[1] = i % rows; }
-            g_setcur(l, cr, 1, 0); g_lt.idx = i; atomic_store(&g_lt.state, 2); }
+            if (g_setcur) g_setcur(l, cr, 1, 0);
+            else { int32_t *ix = (int32_t *)(m + 8), old = *ix; *ix = i; if (old != i) g_moved(l, i, old, 0); }   // (Arceus: Shield's set-cursor, done here)
+            g_lt.idx = i; atomic_store(&g_lt.state, 2); }
         else atomic_store(&g_lt.state, 3); }
     return g_lin[w](l, kind);
 }
@@ -113,6 +126,10 @@ static uint64_t list_input1(void *l, int kind) { return list_input(1, l, kind); 
 void *dm_ui_list_input_install(int w, void *orig, void *setcur) {
     const char *e = getenv("DM_TOUCH_UI_HOOK"); if ((e && !strcmp(e, "0")) || w < 0 || w > 1) return NULL;
     g_lin[w] = (lin_t)orig; g_setcur = (setcur_t)setcur; return w ? (void *)list_input1 : (void *)list_input0;
+}
+void *dm_ui_list_input_install_arc(void *orig, void *moved) {
+    const char *e = getenv("DM_TOUCH_UI_HOOK"); if (e && !strcmp(e, "0")) return NULL;
+    g_lin[0] = (lin_t)orig; g_moved = (moved_t)moved; g_mo = 0x468; g_io = 0x20; g_is = 0x28; g_iw = 4; return (void *)list_input0;
 }
 static uint64_t fnv64(const char *s) { uint64_t h = 0xcbf29ce484222645ull; for (; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull; return h; }
 // Battles only (12-07): the widget names the battle UI code uses for its buttons (moves, Max Moves, Fight / Pokémon / Bag / Run, the party, raids); a tap
@@ -125,13 +142,14 @@ static int battle_name(const char *n) {
 }
 // 1 = the tapped item was selected in the focused list and A pressed
 static int list_tap(float x, float y) {
-    if (!g_setcur) return 0;
+    if (!g_setcur && !g_moved) return 0;
     pane_t p, best; float ba = 1e30f; int ok = 0;
     for (int i = 0; i < g_nfound; i++) { if (!pane_get(g_found[i], &p) || !p.vis || x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1) continue;
         float ar = (p.x1 - p.x0) * (p.y1 - p.y0); if (ar < 16 || ar >= 1920 * 1080 * 0.4f || ar >= ba) continue; ba = ar; best = p; ok = 1; }
     if (!ok) return 0;
     g_lt.n = 0; uintptr_t a = best.a; int bt = 0, cancel = 0;   // its name and its parents' (an item is a parts pane holding the tapped picture or text)
     for (int d = 0; a && d < 24; d++) { char nm[25]; if (rd(a + 0xb0, nm, 24) != 24) break; nm[24] = 0; if (nm[0]) { g_lt.h[g_lt.n++] = fnv64(nm); bt |= battle_name(nm); cancel |= !strncmp(nm, "btn_cancel", 10); } if (rd(a + 0x18, &a, 8) != 8) break; }
+    if (!g_setcur) bt = 1, cancel = 0;   // (Arceus: every menu; Back stays touch_ui.c's button)
     if (cancel && !bt) {   // the battle screens' Back button (a button of its own, in no list): B, while a battle screen is drawn
         int on = 0; for (int i = 0; i < g_nfound && !on; i++) if (pane_get(g_found[i], &p) && p.vis && battle_name(p.name)) on = 1;
         if (on) { press(DM_BTN_B); fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: battle Back, B\n", x, y, best.name); return 1; } }
@@ -140,7 +158,7 @@ static int list_tap(float x, float y) {
     atomic_store(&g_lt.state, 1);
     for (int k = 0; k < 30 && atomic_load(&g_lt.state) == 1; k++) usleep(10000);   // (the focused list's next input call, on the game's thread)
     int st = atomic_exchange(&g_lt.state, 0);
-    if (st != 2) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: %s\n", x, y, best.name, st == 3 ? "not an item of the focused list" : "no list took input"); return 0; }
+    if (st != 2) { if (g_setcur) fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: %s\n", x, y, best.name, st == 3 ? "not an item of the focused list" : "no list took input"); return 0; }
     press(DM_BTN_A);
     fprintf(stderr, "[touch-menu] tap (%.0f, %.0f) on %s: item %d of the focused list selected, A\n", x, y, best.name, g_lt.idx);
     return 1;
@@ -152,7 +170,7 @@ static void feed_walk(uintptr_t p, int depth) {
     for (int k = 0; n && n != head && k < 4096; k++) { feed_walk(n - 8, depth + 1); if (rd(n + 8, &n, 8) != 8) break; }
 }
 static int feed_scan(void) {   // 1 = done from the feed (the panes of the layouts drawn in the last 0.3 s)
-    if (!g_ldraw) return 0;
+    if (!g_ldraw || (!g_setcur && !atomic_load(&g_feed_now))) return 0;
     double t0 = now_s(); uint64_t now = mono_ns(); int nl = 0; g_nfound = 0; g_nlists = 0; g_npops = 0;
     for (int j = 0; j < NLAY; j++) { uintptr_t a = atomic_load(&g_lay[j].lay); if (!a || now - atomic_load(&g_lay[j].t) > 300000000ull) continue;
         uintptr_t root; if (rd(a + 0x18, &root, 8) != 8 || !root) continue; nl++; feed_walk(root, 0); }
@@ -488,9 +506,16 @@ static uint64_t map_button(float x, float y) {
     return 0;
 }
 // steers the cursor into the target with D-pad presses (re-reading where it went after each one), then presses A
+static void drive_walk(float tx, float ty);
 static void drive(float tx, float ty) {
-    pane_t t; float cx, cy; uintptr_t lock = 0;
     if (g_setcur) { scan(0); list_tap(tx, ty); return; }   // (Sword / Shield: battles only, the focused list selects the tapped item itself; no cursor walk, no B)
+    if (g_moved && mono_ns() - atomic_load(&g_lin_ns) < 150000000ull) {   // (Arceus: an item of the focused list selected at once from the drawn panes; anything else the old way, scans and all)
+        atomic_store(&g_feed_now, 1); scan(0); atomic_store(&g_feed_now, 0); if (list_tap(tx, ty)) { scan(0); return; }   // (after it: the watcher's panes from memory again)
+        scan(0); }   // (the old way from here: its panes, lists and pop-ups from memory)
+    drive_walk(tx, ty);
+}
+static void drive_walk(float tx, float ty) {
+    pane_t t; float cx, cy; uintptr_t lock = 0;
     if (!g_nfound || !cursor_at(&cx, &cy, 0)) scan(0);
     if (!cursor_at(&cx, &cy, 0)) full_scan();
     if (!cursor_at(&cx, &cy, 0)) { fprintf(stderr, "[touch-menu] tap (%.0f, %.0f): no cursor showing (not a menu)\n", tx, ty); diag(tx, ty); return; }
