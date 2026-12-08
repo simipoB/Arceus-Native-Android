@@ -151,9 +151,34 @@ static void spv_written(const uint32_t *code, size_t words, uint8_t wb[256]) {
 //   NORM_FMZ      (off by default: a multiply by 0 gives 0 even for inf / NaN, on every multiply; the shader no longer says which ones Maxwell marked)
 // Cost: selects and compares, a few % more instructions in the shaders that have such ops; on the Adreno 830 shader arithmetic cuts of 40 % moved nothing (11-25).
 enum { NORM_FCTL = 1, NORM_NANMM = 2, NORM_CLAMP0 = 4, NORM_NANSEL = 8, NORM_EXACT = 16, NORM_INITLOC = 32, NORM_QLOD = 64, NORM_FMZ = 128, NORM_ALL = 127 };
+// Float controls proven by the driver before every shader asks for them (the older engine's self-test, nvn_vk.c mtl_init): an empty compute shader patched by
+//   spv_float_controls must make a pipeline. A marker file beside the pipeline cache is written before and removed after, so a driver that crashed building it
+//   is not asked again at the next start (DM_NR_FCTL_RETRY=1 tries again). Decided by what the driver does, not by its name
+static int fctl_proven(void) {
+    if (!N.fctl) return 0;
+    char mk[1200] = ""; const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL;
+    if (sl) snprintf(mk, sizeof mk, "%.*s/nr_float_controls.mark", (int)(sl - pc), pc);
+    FILE *f = *mk ? fopen(mk, "r") : NULL;
+    if (f) { fclose(f); if (!getenv("DM_NR_FCTL_RETRY")) { NLOG("[RED] float controls: the driver crashed on their test shader at an earlier start: not asked for (DM_NR_FCTL_RETRY=1 tries again)"); return 0; } }
+    f = *mk ? fopen(mk, "w") : NULL; if (f) { fputs("building the float-controls test shader; if this file is still here the driver crashed doing so\n", f); fclose(f); }
+    static const uint32_t tiny[] = { 0x07230203, 0x00010300, 0, 5, 0, 2u << 16 | 17, 1, 3u << 16 | 14, 0, 1, 5u << 16 | 15, 5, 1, 0x6e69616d, 0, 6u << 16 | 16, 1, 17, 1, 1, 1,
+                                     2u << 16 | 19, 2, 3u << 16 | 33, 3, 2, 5u << 16 | 54, 2, 1, 0, 3, 2u << 16 | 248, 4, 1u << 16 | 253, 1u << 16 | 56 };   // (main(): local size 1, returns)
+    size_t nw; uint32_t *c = spv_float_controls(tiny, sizeof tiny / 4, &nw); VkShaderModule m = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE; VkPipeline pp = VK_NULL_HANDLE; VkResult r = VK_ERROR_UNKNOWN;
+    VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = c };
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    if (c && !nrv.vkCreateShaderModule(N.dev, &mci, NULL, &m) && !nrv.vkCreatePipelineLayout(N.dev, &pli, NULL, &pl)) {
+        VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl,
+            .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main" } };
+        r = nrv.vkCreateComputePipelines(N.dev, VK_NULL_HANDLE, 1, &ci, NULL, &pp); }
+    if (pp) nrv.vkDestroyPipeline(N.dev, pp, NULL); if (pl) nrv.vkDestroyPipelineLayout(N.dev, pl, NULL); if (m) nrv.vkDestroyShaderModule(N.dev, m, NULL); free(c);
+    if (*mk) remove(mk);
+    if (r != VK_SUCCESS) { NLOG("[RED] float controls: the driver refused a test shader asking for them (%d): not this start", (int)r); return 0; }
+    return 1;
+}
 static unsigned norm_mask(void) {
     static int v = -1;
     if (__atomic_load_n(&v, __ATOMIC_ACQUIRE) < 0) { const char *e = getenv("DM_NR_SPV_NORM"); int m = e && *e ? (int)strtol(e, NULL, 0) : NORM_ALL;
+        if ((m & (NORM_FCTL | NORM_NANSEL)) && !fctl_proven()) { N.fctl = 0; }
         if (!N.fctl) m &= ~(NORM_FCTL | NORM_NANSEL);   // (without float controls a driver may drop the isnan selects: no point adding them)
         NLOG("shaders: the Switch's float rules written in (mask %#x%s)", m, N.fctl ? "" : "; no float controls on this GPU: the NaN selects left out");
         __atomic_store_n(&v, m, __ATOMIC_RELEASE); }
