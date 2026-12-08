@@ -212,6 +212,7 @@ static void mw_draw_rect(float vx, float vy, float vw, float vh, const VkRect2D 
 static int g_clampzero; static _Atomic int g_clampzero_n;   // shaders get spv_clamp_zero (Arm erratum 3779215: mtl_init decides); how many it changed
 static int g_fmz; static _Atomic int g_fmz_n;   // shaders get spv_fmz (every multiply by 0 gives 0, as Maxwell's FMZ: DM_VK_FMZ=1, a test); how many it changed
 static unsigned g_exact; static _Atomic int g_exact_n;
+static int g_layer_loc = -1; static _Atomic int g_layer_n;   // gl_Layer as a flat varying at this location (spv_layer_varying; -1: off): Arm GPUs and GPUs without geometry shaders
 static int g_qlod; static _Atomic int g_qlod_n;   // shaders get spv_query_lod (textureQueryLod's level clamped: mtl_init decides)
 static int g_initloc; static _Atomic int g_initloc_n;   // shaders get spv_init_locals (the translator's registers start at zero, as Mesa's compilers treat undefined values: mtl_init decides)   // shaders get spv_exact_math (Maxwell's log2 / exp2 / inversesqrt / sqrt / F2I at their edge cases: mtl_init decides)
 static int g_nanmm; static _Atomic int g_nanmm_n;           // shaders get spv_nan_minmax (min / max / saturate drop NaN as on Maxwell: mtl_init decides; 2: spv_nan_select too); how many it changed
@@ -814,6 +815,12 @@ static void mtl_init_(void) {
       MISS(g_f_biasclamp, "depth bias clamp (unclamped)"); MISS(g_f_aniso, "anisotropic filtering (off)");
       #undef MISS
       if (ml) VLOG("optional Vulkan features this device lacks%s: %s", minf ? " (DM_VK_MIN_FEATURES)" : "", miss);
+      // a fragment shader's gl_Layer as a flat varying (spv_layer_varying): Mali-G57 under PanVK failed every pipeline whose fragment shader reads it (Legends: Z-A's
+      //   colour-grading table, a black picture, 12-07 report). The location: the last the limits allow both stages. DM_VK_LAYER_VARYING=1 / 0: on / off on any GPU
+      { const char *e = getenv("DM_VK_LAYER_VARYING"); int on = e && *e ? *e != '0' : (g_gpuid.vendor == 0x13B5 || !(g_feat_have & SPV_NEED_GEOM));
+        uint32_t lim = g_props.limits.maxVertexOutputComponents < g_props.limits.maxFragmentInputComponents ? g_props.limits.maxVertexOutputComponents : g_props.limits.maxFragmentInputComponents;
+        lim /= 4; if (lim > 32) lim = 32;
+        if (on && lim >= 2) { g_layer_loc = (int)lim - 1; VLOG("gl_Layer in fragment shaders: passed as a flat varying at location %d (DM_VK_LAYER_VARYING=0: the built-in)", g_layer_loc); } }
       if (!(g_feat_have & SPV_NEED_GEOM) || !(g_feat_have & SPV_NEED_TESS))
           VLOG("shader stages this device lacks: %s%s%s (programs with them are skipped)", g_feat_have & SPV_NEED_GEOM ? "" : "geometry", !(g_feat_have & SPV_NEED_GEOM) && !(g_feat_have & SPV_NEED_TESS) ? ", " : "", g_feat_have & SPV_NEED_TESS ? "" : "tessellation"); }
     // The BC layer's set-up builds and runs its shaders on this GPU: a start that dies there leaves the marker, and later starts on this driver convert on the CPU
@@ -3831,6 +3838,10 @@ static vshader *shader_load(const uint8_t key[8], int st, const char *live) {
     if (g_initloc) { size_t nw; uint32_t *c2 = spv_init_locals(code, ns / 4, &nw); if (c2) { free(code); code = c2; ns = nw * 4; atomic_fetch_add(&g_initloc_n, 1); } }
     if (g_qlod) { size_t nw; uint32_t *c2 = spv_query_lod(code, ns / 4, &nw); if (c2) { free(code); code = c2; ns = nw * 4; atomic_fetch_add(&g_qlod_n, 1); } }
     if (spst == 0 || spst == 2) { size_t nw; uint32_t *c2 = spv_init_outputs(code, ns / 4, &nw); if (c2) { free(code); code = c2; ns = nw * 4; } }   // outputs start at (0, 0, 0, 1) as on the hardware
+    if (g_layer_loc >= 0) { uint64_t im, om; spv_io_masks(code, ns / 4, &im, &om);
+        if (((im | om) >> g_layer_loc) & 1) { size_t nw; uint32_t *c2 = spv_layer_varying(code, ns / 4, (uint32_t)g_layer_loc, &nw); if (c2) { free(c2); RED_ONCE(167, "shader %s: gl_Layer left as the built-in: the shader uses location %d itself", hex, g_layer_loc); } }
+        else { size_t nw; uint32_t *c2 = spv_layer_varying(code, ns / 4, (uint32_t)g_layer_loc, &nw);
+            if (c2) { free(code); code = c2; ns = nw * 4; if (!atomic_fetch_add(&g_layer_n, 1)) VLOG("gl_Layer: shader %s is the first passing it as a varying", hex); } } }
     if (st == 0 && glcode) {
         size_t nw;
         if (s->shift) spv_rebind(glcode, ngl / 4, s->shift);
@@ -3849,6 +3860,8 @@ static vshader *shader_load(const uint8_t key[8], int st, const char *live) {
         if (g_initloc && (c2 = spv_init_locals(glcode, ngl / 4, &nw))) { free(glcode); glcode = c2; ngl = nw * 4; }
         if (g_qlod && (c2 = spv_query_lod(glcode, ngl / 4, &nw))) { free(glcode); glcode = c2; ngl = nw * 4; }
         c2 = spv_init_outputs(glcode, ngl / 4, &nw); if (c2) { free(glcode); glcode = c2; ngl = nw * 4; }
+        if (g_layer_loc >= 0) { uint64_t im, om; spv_io_masks(glcode, ngl / 4, &im, &om);
+            if (!(((im | om) >> g_layer_loc) & 1) && (c2 = spv_layer_varying(glcode, ngl / 4, (uint32_t)g_layer_loc, &nw))) { free(glcode); glcode = c2; ngl = nw * 4; } }
         if (g_yflip && (c2 = spv_flip_y(glcode, ngl / 4, &nw))) { free(glcode); glcode = c2; ngl = nw * 4; }
         { spv_res gres[64]; int gnr = 0, gst; uint32_t gls[3]; if (spv_reflect(glcode, ngl / 4, gres, 64, &gnr, s->glin, 32, &s->nglin, &gst, gls)) s->nglin = 0; }
         if (!g_drawp) { nw = ngl / 4; glcode = dp_fix(s, glcode, &nw, hex); ngl = nw * 4; }

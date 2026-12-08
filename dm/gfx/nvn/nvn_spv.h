@@ -31,6 +31,7 @@ uint32_t *spv_drop_outputs(const uint32_t *code, size_t words, uint64_t drop, si
 // shaders that write only some components (or none) of an output the next stage reads (dmsh_build.py vs_init / vs_pad on the Metal side). NULL if nothing to do
 uint32_t *spv_init_outputs(const uint32_t *code, size_t words, size_t *out_words);
 uint32_t *spv_layer_out(const uint32_t *code, size_t words, uint32_t spec_id, size_t *out_words);   // a vertex shader that also writes gl_Layer = specialization constant spec_id (NULL: not a vertex shader, or it writes a layer already)
+uint32_t *spv_layer_varying(const uint32_t *code, size_t words, uint32_t loc, size_t *out_words);   // gl_Layer as a flat varying at loc (GPUs without geometry shaders)
 enum { PROBE_SAMPLES = 1, PROBE_INPUTS = 2, PROBE_DIV = 4, PROBE_OUTPUT = 8, PROBE_MUL = 16, PROBE_ADD = 32, PROBE_FMA = 64, NAN_FIX_OUT = 128, NAN_FIX_TEX = 256 };
 uint32_t *spv_probe(const uint32_t *code, size_t words, size_t *out_words, unsigned mask);   // diagnostic clamps in fragment shaders (DM_VK_PROBE)
 uint32_t *spv_swap_out01(const uint32_t *code, size_t words, size_t *out_words);   // fragment outputs at locations 0 and 1 swapped (dual-source blending emulated)

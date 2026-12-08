@@ -2118,3 +2118,44 @@ uint32_t *spv_relaxed(const uint32_t *code, size_t words, int level, size_t *out
 none:
     free(fl); free(def); free(base); free(stk); free(o); return NULL;
 }
+
+// ---- gl_Layer read by a fragment shader, on GPUs without geometry shaders (12-08). In SPIR-V a fragment shader's Layer input needs the Geometry capability, which
+//   needs the geometryShader feature. Legends: Z-A's 21 layered passes (its 3D colour-grading table: vertex writes gl_Layer, fragment reads it to pick the slice)
+//   failed to build on Mali-G57 under PanVK (VK_ERROR_UNKNOWN, 12-07 debug report): the table stayed empty and the graded picture came out black. Here the
+//   layer goes as an ordinary flat varying at location loc instead: a fragment shader's Layer input becomes that input (Geometry capability dropped when
+//   nothing else needs it); a vertex / tessellation shader that writes Layer also writes the same value to a new output at loc. NULL: nothing to change, or
+//   a form this does not handle (Layer in a block, written through an access chain)
+uint32_t *spv_layer_varying(const uint32_t *code, size_t words, uint32_t loc, size_t *out_words) {
+    if (words < 5 || code[0] != 0x07230203u) return NULL;
+    uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
+    int model = -1; uint32_t lv = 0, lvsc = 0, lvpt = 0; int geo_other = 0, member = 0, chain = 0, stores = 0, flat = 0;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) return NULL; const uint32_t *x = code + i;
+        if (op == OpEntryPoint && n >= 3 && model < 0) model = (int)x[1];
+        else if (op == OpDecorate && n >= 4 && x[2] == DecBuiltIn) { if (x[3] == 9) lv = x[1]; else if (x[3] == 7 || x[3] == 8) geo_other = 1; }   // (9 Layer; 7 PrimitiveId, 8 InvocationId)
+        else if (op == 72 /* OpMemberDecorate */ && n >= 5 && x[3] == DecBuiltIn && x[4] == 9) member = 1;
+        i += n; }
+    if (member || !lv || (model != 0 && model != 2 && model != 4)) return NULL;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i;
+        if (op == OpVariable && n >= 4 && x[2] == lv) { lvpt = x[1]; lvsc = x[3]; }
+        else if ((op == 65 || op == 66 || op == 67) && n >= 4 && x[3] == lv) chain = 1;   // (an access chain into it)
+        else if (op == 62 /* OpStore */ && n >= 3 && x[1] == lv) stores++;
+        else if (op == OpDecorate && n == 3 && x[1] == lv && x[2] == 14) flat = 1;   // (the translator's own Flat on it)
+        i += n; }
+    if (!lvpt || chain) return NULL;
+    int frag = model == 4; if (frag ? lvsc != SC_Input : (lvsc != SC_Output || !stores)) return NULL;
+    size_t cap = words + 16 + 3 * (size_t)stores; uint32_t *o = malloc(sizeof(uint32_t) * cap); if (!o) return NULL;
+    memcpy(o, code, 20); size_t w = 5; uint32_t nv = bound; int entry_done = 0;
+    if (!frag) o[3] = bound + 1;   // (the new output's id: the old bound)
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i;
+        if (frag && op == 17 && n == 2 && x[1] == 2 && !geo_other) { i += n; continue; }   // OpCapability Geometry: only the Layer input needed it
+        if (frag && op == OpDecorate && n == 4 && x[1] == lv && x[2] == DecBuiltIn && x[3] == 9) {
+            o[w++] = 4u << 16 | OpDecorate; o[w++] = lv; o[w++] = DecLocation; o[w++] = loc;
+            if (!flat) { o[w++] = 3u << 16 | OpDecorate; o[w++] = lv; o[w++] = 14 /* Flat */; } i += n; continue; }
+        if (!frag && op == OpEntryPoint && !entry_done) { o[w++] = (n + 1) << 16 | op; memcpy(o + w, x + 1, 4 * (n - 1)); w += n - 1; o[w++] = nv; entry_done = 1; i += n; continue; }
+        memcpy(o + w, x, 4 * n); w += n;
+        if (!frag && op == OpDecorate && n == 4 && x[1] == lv && x[2] == DecBuiltIn && x[3] == 9) { o[w++] = 4u << 16 | OpDecorate; o[w++] = nv; o[w++] = DecLocation; o[w++] = loc; }
+        if (!frag && op == OpVariable && n >= 4 && x[2] == lv) { o[w++] = 4u << 16 | OpVariable; o[w++] = lvpt; o[w++] = nv; o[w++] = SC_Output; }
+        if (!frag && op == 62 && n >= 3 && x[1] == lv) { o[w++] = 3u << 16 | 62; o[w++] = nv; o[w++] = x[2]; }
+        i += n; }
+    *out_words = w; return o;
+}

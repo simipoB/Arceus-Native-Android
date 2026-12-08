@@ -112,6 +112,25 @@ static void c1_store(nr_shader *s, const uint8_t *c1, uint32_t n) {   // the tra
         g_cbank_map = m; g_cbank_used = 0; memset(m, 0, g_cbank_size); }
     memcpy(g_cbank_map + g_cbank_used, c1, n); s->c1buf = g_cbank; s->c1off = g_cbank_used; s->c1len = n ? (n + 15) & ~15u : 16; g_cbank_used += need;
 }
+// A fragment shader's gl_Layer as a flat varying (nvn_spv.c spv_layer_varying, as the older engine): in SPIR-V that input needs the Geometry capability, and
+//   Mali-G57 under PanVK failed every pipeline with it (Legends: Z-A's colour-grading table, a black picture, 12-07 report). On Arm GPUs and GPUs without
+//   geometry shaders, at the last location both stages' limits allow; vertex shaders that write gl_Layer write the same value there. DM_VK_LAYER_VARYING=1 / 0
+static int layer_loc(void) {
+    static int v = -2; if (v != -2) return v;
+    const char *e = getenv("DM_VK_LAYER_VARYING"); int on = e && *e ? *e != '0' : (N.props.vendorID == 0x13B5 || !N.geom);
+    uint32_t lim = N.props.limits.maxVertexOutputComponents < N.props.limits.maxFragmentInputComponents ? N.props.limits.maxVertexOutputComponents : N.props.limits.maxFragmentInputComponents;
+    lim /= 4; if (lim > 32) lim = 32;
+    v = on && lim >= 2 ? (int)lim - 1 : -1;
+    if (v >= 0) NLOG("gl_Layer in fragment shaders: passed as a flat varying at location %d (DM_VK_LAYER_VARYING=0: the built-in)", v);
+    return v;
+}
+static void layer_varying(uint32_t **code, size_t *ns, const char *hex) {
+    int loc = layer_loc(); if (loc < 0) return;
+    uint64_t im, om; spv_io_masks(*code, *ns / 4, &im, &om); size_t nw;
+    uint32_t *c2 = spv_layer_varying(*code, *ns / 4, (uint32_t)loc, &nw); if (!c2) return;
+    if (((im | om) >> loc) & 1) { free(c2); NRED_ONCE(247, "shader %s: gl_Layer left as the built-in: the shader uses location %d itself", hex, loc); return; }
+    free(*code); *code = c2; *ns = nw * 4;
+}
 static void patch(uint32_t **code, size_t *ns, uint32_t *(*f)(const uint32_t *, size_t, size_t *)) {
     size_t nw; uint32_t *c2 = f(*code, *ns / 4, &nw); if (c2) { free(*code); *code = c2; *ns = nw * 4; }
 }
@@ -343,6 +362,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     ns = spv_strip_clipcull(code, ns / 4) * 4;
     patch(&code, &ns, spv_image_caps);
     if (st == 0 || st == 4) patch(&code, &ns, spv_init_outputs);   // (vertex, tess eval)
+    layer_varying(&code, &ns, hex);   // (gl_Layer as a flat varying: Arm GPUs, GPUs without geometry shaders)
     spv_io_masks(code, ns / 4, &s->in_mask, &s->out_mask);
     if (st == 1) spv_frag_outputs(code, ns / 4, s->out_cls);
     if (st == 1) { uint64_t h = 0xcbf29ce484222325ull; const uint8_t *b = (const uint8_t *)code; for (size_t i = 0; i < ns; i++) { h ^= b[i]; h *= 0x100000001b3ull; } s->fnv = h; }
@@ -373,6 +393,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
             spv_norm_c(&gc, &ng, hex, key, 1);
             ng = spv_strip_unused(gc, ng / 4) * 4; ng = spv_strip_clipcull(gc, ng / 4) * 4;
             patch(&gc, &ng, spv_image_caps); patch(&gc, &ng, spv_init_outputs);
+            layer_varying(&gc, &ng, hex);
             if (N.props.apiVersion < VK_API_VERSION_1_1) patch(&gc, &ng, spv_to_10);   // (a Vulkan 1.0 GPU: SPIR-V 1.0, as the shader itself)
             VkShaderModuleCreateInfo gci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = ng, .pCode = gc };
             if (nrv.vkCreateShaderModule(N.dev, &gci, NULL, &s->glmod)) { s->glmod = VK_NULL_HANDLE; NRED_ONCE(145, "shader %s: GL depth variant module not made", hex); }
