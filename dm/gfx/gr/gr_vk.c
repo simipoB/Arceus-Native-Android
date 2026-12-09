@@ -551,7 +551,7 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
         if (!rt->color[i]) continue;
         nr_img *x; uint32_t w, h, l, f; VkImageView v = att_view(rt->color[i], &rt->cview[i], rt->has_cview[i], &x, &w, &h, &l, &f);
         if (!v || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples; P.ax[i] = x; P.aw[i] = w; P.ah[i] = h; P.al[i] = l;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
+        P.ncolor = i + 1; ca[i].imageView = v; P.cfmt[i] = f; P.samples = x->samples; P.ax[i] = x; x->sgsr_ok = 0;   /* (drawn into: its SGSR twin is old, as nr_exec.c pass_begin; 12-09: left set, Scarlet's 3D froze after the first resolution step while the HUD moved) */ P.aw[i] = w; P.ah[i] = h; P.al[i] = l;   // (the count ends at the last real target, as the pipelines': nr_exec.c)
         for (int k = 0; k < nclear; k++) if (clears[k].index == i) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(f, clears[k].rgba); }
         if (nr_st_skip_at(P.pidx, i, x, f)) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[i] = 1; }   // (nothing reads what this pass leaves in it: on a tiler, not written back)
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
@@ -566,7 +566,7 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
         int cs = -1; for (int k = 0; k < 8; k++) if (P.ax[k]) { cs = P.ax[k]->scaled; break; }
         if (dv && P.ax[0] && P.ax[0]->half && x && !x->half && half_drop_ds()) { dv = VK_NULL_HANDLE; static uint64_t n; if (!n++) NLOG("[gr] DM_GR_HALF: the half-size pass drawn without its full-size depth / stencil target (their tests left out)"); }
         if (dv && cs == 0 && x && x->scaled && nr_res_on()) { dv = VK_NULL_HANDLE; static uint64_t n; if (!n++) NLOG("[gr] resolution scale: a pass with full-size colour targets over the scaled depth target: drawn without that depth (the HUD stays sharp)"); }
-        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { P.ax[8] = x; P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
+        if (dv && !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { x->sgsr_ok = 0; P.ax[8] = x; P.aw[8] = w; P.ah[8] = h; P.al[8] = l; P.dfmt = (uint32_t)x->fmt; P.hd = (x->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; P.hs = (x->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0; P.samples = x->samples;
             if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l; } else dv = VK_NULL_HANDLE; }
     P.scx = P.scy = 1; P.scaled = 0;
     for (int k = 0, seen = 0; k < 9; k++) { nr_img *x = P.ax[k]; if (!x) continue;
