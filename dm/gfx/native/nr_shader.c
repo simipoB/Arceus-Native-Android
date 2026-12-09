@@ -210,6 +210,74 @@ static void spv_dump(const uint32_t *code, size_t ns) {   // DM_NR_SPV_DUMP=<fol
     const char *d = getenv("DM_NR_SPV_DUMP"); if (!d || !*d) return;
     static unsigned k; char p[1200]; snprintf(p, sizeof p, "%s/%u.spv", d, ++k); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, ns, f); fclose(f); }
 }
+static int pcache_path(char *out, size_t n);
+// The rewritten shaders kept on disk (DM_NR_NORM_CACHE=0: off): spv_norm's result depends only on the shader, the mask (this phone's float controls, its test
+//   and DM_NR_SPV_NORM) and the rewrite code, so it is made once per phone: nr_norm_cache.bin beside the pipeline cache. A file made under another mask or
+//   NR_NORM_VER is started again. Each entry carries the input's length and a hash of its words, so a shader whose SPIR-V changed (a new pack) is rewritten
+//   again rather than taken from the file. Grows to NC_MAX at most; under g_shload like every load. Bump NR_NORM_VER when nvn_spv.c's output for these steps changes
+#define NR_NORM_VER 1u
+#define NC_MAX (192u << 20)
+struct nc_ent { uint8_t key[8]; uint32_t gl, inh, inw, nw; long off; };
+static struct nc_ent *g_nc; static size_t g_ncn, g_ncc; static uint32_t *g_nct; static size_t g_nctn;   // (entries; open-addressed index of entry + 1)
+static FILE *g_ncf; static long g_nc_end; static int g_nc_st; static unsigned g_nc_hit, g_nc_miss;   // (st: 0 not opened, 1 on, -1 off)
+static uint32_t nc_hash(const uint32_t *w, size_t n) { uint32_t h = 0x811c9dc5u ^ (uint32_t)n; for (size_t i = 0; i < n; i++) { h = (h ^ w[i]) * 0x9e3779b1u; h ^= h >> 15; } return h; }
+static size_t nc_slot(const uint8_t key[8], uint32_t gl) { uint32_t k; memcpy(&k, key, 4); return (size_t)((k ^ gl * 0x85ebca6bu) * 0x9e3779b1u) & (g_nctn - 1); }
+static void nc_index(size_t i) {
+    if (g_ncn * 2 >= g_nctn) { size_t on = g_nctn; uint32_t *ot = g_nct; g_nctn = on ? on * 2 : 4096; g_nct = calloc(g_nctn, 4);
+        for (size_t j = 0; j < on; j++) if (ot[j]) { size_t s = nc_slot(g_nc[ot[j] - 1].key, g_nc[ot[j] - 1].gl); while (g_nct[s]) s = (s + 1) & (g_nctn - 1); g_nct[s] = ot[j]; }
+        free(ot); }
+    size_t s = nc_slot(g_nc[i].key, g_nc[i].gl);
+    while (g_nct[s]) { struct nc_ent *o = &g_nc[g_nct[s] - 1]; if (!memcmp(o->key, g_nc[i].key, 8) && o->gl == g_nc[i].gl) { g_nct[s] = (uint32_t)i + 1; return; } s = (s + 1) & (g_nctn - 1); }   // (a newer entry for the same shader wins)
+    g_nct[s] = (uint32_t)i + 1;
+}
+static struct nc_ent *nc_add(void) { if (g_ncn == g_ncc) { g_ncc = g_ncc ? g_ncc * 2 : 1024; g_nc = realloc(g_nc, g_ncc * sizeof *g_nc); } return &g_nc[g_ncn++]; }
+static void nc_open(unsigned mask) {
+    g_nc_st = -1; const char *e = getenv("DM_NR_NORM_CACHE"); if ((e && !strcmp(e, "0")) || getenv("DM_NR_SPV_NORM_RANGE")) return;
+    char p[1100]; if (!pcache_path(p, sizeof p)) return;
+    char *sl = strrchr(p, '/'); size_t at = sl ? (size_t)(sl + 1 - p) : 0; snprintf(p + at, sizeof p - at, "nr_norm_cache.bin");
+    uint32_t hd[4] = { 0x4d524f4e, NR_NORM_VER, mask, 0 }, fh[4];
+    FILE *f = fopen(p, "r+b"); long end = 16;
+    if (f && fread(fh, 4, 4, f) == 4 && !memcmp(fh, hd, 16)) {
+        fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 16, SEEK_SET);
+        for (;;) { uint32_t r[6]; if (fread(r, 4, 6, f) != 6) break; long body = end + 24;
+            if (!r[5] || r[5] > (1u << 22) || body + (long)r[5] * 4 > len) break;
+            struct nc_ent *x = nc_add(); memcpy(x->key, r, 8); x->gl = r[2]; x->inh = r[3]; x->inw = r[4]; x->nw = r[5]; x->off = body; nc_index(g_ncn - 1);
+            end = body + (long)r[5] * 4; if (fseek(f, end, SEEK_SET)) break; }
+        if (end < len && ftruncate(fileno(f), end)) {}   // (a record cut short by the app being killed: dropped)
+    } else {
+        if (f) { fclose(f); NLOG("shader rewrite cache %s is from another mask or version: started again", p); }
+        f = fopen(p, "w+b"); if (!f || fwrite(hd, 4, 4, f) != 4) { if (f) fclose(f); NLOG("[RED] shader rewrite cache %s: cannot be written", p); return; } }
+    g_ncf = f; g_nc_end = end; g_nc_st = 1;
+    NLOG("shader rewrite cache: %zu shaders on disk (%.1f MB)", g_ncn, end / 1048576.0);
+}
+static int nc_get(const uint8_t key[8], uint32_t gl, uint32_t inh, uint32_t inw, uint32_t **code, size_t *ns) {
+    if (!g_nctn) return 0;
+    for (size_t s = nc_slot(key, gl); g_nct[s]; s = (s + 1) & (g_nctn - 1)) { struct nc_ent *x = &g_nc[g_nct[s] - 1];
+        if (memcmp(x->key, key, 8) || x->gl != gl) continue;
+        if (x->inh != inh || x->inw != inw) return 0;   // (the shader's SPIR-V changed: rewritten again, the new entry then wins)
+        uint32_t *c = malloc((size_t)x->nw * 4);
+        if (!c || fseek(g_ncf, x->off, SEEK_SET) || fread(c, 4, x->nw, g_ncf) != x->nw || c[0] != 0x07230203) { free(c); return 0; }
+        free(*code); *code = c; *ns = (size_t)x->nw * 4; return 1; }
+    return 0;
+}
+static void nc_put(const uint8_t key[8], uint32_t gl, uint32_t inh, uint32_t inw, const uint32_t *code, size_t nw) {
+    if ((unsigned long)g_nc_end + 24 + nw * 4 > NC_MAX) return;
+    uint32_t r[6]; memcpy(r, key, 8); r[2] = gl; r[3] = inh; r[4] = inw; r[5] = (uint32_t)nw;
+    if (fseek(g_ncf, g_nc_end, SEEK_SET) || fwrite(r, 4, 6, g_ncf) != 6 || fwrite(code, 4, nw, g_ncf) != nw || fflush(g_ncf)) {
+        NLOG("[RED] shader rewrite cache: a write failed, not written to again this run"); g_nc_st = -1; return; }
+    struct nc_ent *x = nc_add(); memcpy(x->key, key, 8); x->gl = gl; x->inh = inh; x->inw = inw; x->nw = (uint32_t)nw; x->off = g_nc_end + 24; nc_index(g_ncn - 1);
+    g_nc_end += 24 + (long)nw * 4;
+}
+// spv_norm through the cache: gl 1 for the GL-depth variant (the same key, other code)
+static void spv_norm_c(uint32_t **code, size_t *ns, const char *hex, const uint8_t key[8], uint32_t gl) {
+    unsigned m = norm_mask(); if (!m) return;
+    if (!g_nc_st) nc_open(m);
+    if (g_nc_st < 0) { spv_norm(code, ns, hex); return; }
+    uint32_t inw = (uint32_t)(*ns / 4), inh = nc_hash(*code, inw);
+    if (nc_get(key, gl, inh, inw, code, ns)) g_nc_hit++;
+    else { spv_norm(code, ns, hex); g_nc_miss++; if (g_nc_st > 0) nc_put(key, gl, inh, inw, *code, *ns / 4); }
+    unsigned n = g_nc_hit + g_nc_miss; if (n == 64 || n == 1024 || n == 8192) NLOG("shader rewrite cache: %u from disk, %u rewritten", g_nc_hit, g_nc_miss);
+}
 static nr_shader *shader_load(const uint8_t key[8]) {
     char hex[17]; for (int i = 0; i < 8; i++) sprintf(hex + 2 * i, "%02x", key[i]);
     uint32_t *code = NULL; char *meta = NULL; size_t ns = 0, nr = 0;
@@ -269,7 +337,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     c1_store(s, c1 ? c1 : (const uint8_t *)"", c1n); free(c1); free(meta);
     // the patches every driver needs (nvn_spv.c): bindings moved to this stage's range, unused capabilities and clip / cull arrays dropped, image capabilities,
     // vertex outputs starting at (0, 0, 0, 1) as on the hardware
-    spv_norm(&code, &ns, hex);
+    spv_norm_c(&code, &ns, hex, key, 0);
     if (s->shift) spv_rebind(code, ns / 4, s->shift);
     ns = spv_strip_unused(code, ns / 4) * 4;
     ns = spv_strip_clipcull(code, ns / 4) * 4;
@@ -301,7 +369,7 @@ static nr_shader *shader_load(const uint8_t key[8]) {
     if (st == 0 && !N.clip_control) { size_t ng = 0; uint32_t *gc = spv_get_gl(key, hex, &ng);
         if (gc && ng >= 20) {
             { spv_res gr[64]; int ngr = 0, gst; uint32_t gls[3]; if (spv_reflect(gc, ng / 4, gr, 64, &ngr, s->glin, 32, &s->nglin, &gst, gls)) s->nglin = -1; }   // (-1: unreadable, the shader's own inputs then)
-            spv_norm(&gc, &ng, hex);
+            spv_norm_c(&gc, &ng, hex, key, 1);
             ng = spv_strip_unused(gc, ng / 4) * 4; ng = spv_strip_clipcull(gc, ng / 4) * 4;
             patch(&gc, &ng, spv_image_caps); patch(&gc, &ng, spv_init_outputs);
             if (N.props.apiVersion < VK_API_VERSION_1_1) patch(&gc, &ng, spv_to_10);   // (a Vulkan 1.0 GPU: SPIR-V 1.0, as the shader itself)
