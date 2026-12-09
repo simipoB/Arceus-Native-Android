@@ -998,7 +998,7 @@ void nr_res_frame(void) {
         if (!g_res_auto ? want != g_res_cur : g_res_cur > want + 0.001f) { res_request(want); return; } }
     if (!g_res_auto) return;
     static double sum; static int n, up_ok, cool; static double budget0 = -1;
-    if (budget0 < 0) { double budget; const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); budget = b ? atof(b) : 1000.0 / (t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; budget0 = budget; }
+    if (budget0 < 0) { double budget; const char *b = getenv("DM_NR_RES_BUDGET"), *t = getenv("DM_FPS_TARGET"); const char *cp = getenv("DM_FPS_CAP"); budget = b ? atof(b) : 1000.0 / (cp && atoi(cp) == 40 ? 40 : t && atoi(t) == 60 ? 60 : 30); if (budget < 4) budget = 33.3; budget0 = budget; }
     double g = nr_gpu_last_ms(); if (g > 0 && g < 1000) { sum += g; n++; }
     if (n < 60) return;
     double avg = sum / n; sum = 0; n = 0;

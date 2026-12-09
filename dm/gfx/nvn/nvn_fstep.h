@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#define FSTEP_SLOTS_MAX 4     // the longest hold in the host's own slots (Sword / Shield in 120 Hz slots: 30 fps = 4); callers that hand the step to a game pass kmax <= FSTEP_MAX
 #define FSTEP_MAX 3           // the largest step: both games' own interval logic uses 1–3 (BotW clamps to [2, 3], TOTK picks 2 or 3), so their integer readers never see 4
 #define FSTEP_LATE 0.1        // a frame is late when it or its GPU work took this many vsyncs (1.7 ms) more than k: 53 fps is not 60 (start-to-start jitter on time is well below)
 #define FSTEP_FIT 0.85        // a frame would fit k − 1 when its cost is at most this share of it
@@ -30,7 +31,7 @@ typedef struct {
 // VFR override; 0 = none), which the host then holds as it is. Returns the step for the next frame; s->k is how long that frame stays on screen
 static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int kmin, int kmax, int fixed) {
     if (kmin < 1) kmin = 1;
-    if (kmax > FSTEP_MAX) kmax = FSTEP_MAX;
+    if (kmax > FSTEP_SLOTS_MAX) kmax = FSTEP_SLOTS_MAX;
     if (kmax < kmin) kmax = kmin;
     if (!s->hold) s->hold = FSTEP_HOLD0;
     if (fixed > 0) {   // the game's own step: speed is right by construction, nothing to pay back

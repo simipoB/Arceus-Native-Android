@@ -603,7 +603,9 @@ __attribute__((weak)) int dm_fps_live;   // loader.c: the live target, 30 or 60 
 static int vstep_on(void) { return &dm_step_hz && dm_step_hz > 0 && &dm_step_word && dm_step_word && !dm_detclock_enabled(); }
 static int live_fps(void) { return &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0; }
 // the hold in use (report_interval): at 60 Hz slots only, where a slot is the Switch's own vsync and the hold is the interval the game would set itself
-static int reported_hold(void) { return vstep_on() && dm_step_hz == 60 ? atomic_load(&g_fs_k) : 0; }
+static int reported_hold(void) { return !vstep_on() ? 0 : dm_step_hz == 60 ? atomic_load(&g_fs_k) : dm_step_hz == 120 ? (atomic_load(&g_fs_k) + 1) / 2 : 0; }   // (120 Hz slots: in 60 Hz vsyncs)
+// Sword / Shield's frame-rate cap in 120 Hz slots (android_main.c, DM_FPS_SLOTS=120): DM_FPS_CAP=40 holds 40 / 30 (3 / 4 slots), else 60 / 40 / 30 (2 / 3 / 4)
+static int fps_cap40(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FPS_CAP"); v = e && atoi(e) == 40; } return v; }
 // Scarlet / Violet up to 60 (loader.c paldea_fps_patch, dm_dynfps): presentation paced in whole vsyncs of 60 Hz, and the game's step the time each frame took (dm_dyn_step)
 __attribute__((weak)) void dm_lua_step_tick(int k);
 __attribute__((weak)) int dm_dynfps; __attribute__((weak)) uint8_t *dm_dyn_step;   // graphics unit tests have no loader
@@ -677,7 +679,7 @@ static void fstep_tick(const win_t *o) {
 static nvn_fstep g_vs;   // present thread only
 _Atomic int dm_fps_dyn;   // frame rate Dynamic: the game step follows the hold (android_main.c sets it at start and when the menu changes the frame rate)
 static void vstep_tick(const win_t *o) {
-    static uint64_t prev, held[FSTEP_MAX + 1]; static int nlog;
+    static uint64_t prev, held[FSTEP_SLOTS_MAX + 1]; static int nlog;
     const double v = 1e9 / dm_step_hz;
     uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait; g_fs_start = g_fs_wait = 0;
     double shown = prev ? (st - prev) / v : 0, gpu = 0; prev = st;
@@ -689,7 +691,10 @@ static void vstep_tick(const win_t *o) {
     { extern _Atomic uint64_t g_nvn_game_work_ns; double w = atomic_load(&g_nvn_game_work_ns) / v; if (w > 0 && w < cpu) cpu = w; }
     double cost = cpu > gpu ? cpu : gpu;
     // at most 2 slots: 30 fps is the floor, 60 when frames fit (a 3-slot hold, 20 fps, swung the picture between 20 and 60). The live target 30 holds every frame 2
-    int k0 = g_vs.k, n = nvn_fstep_next(&g_vs, shown, cost, live_fps() == 30 ? 2 : 1, 2, 0);
+    // 120 Hz slots (Sword / Shield on a 120 Hz screen, 12-09: at most 40 fps by default, 60 for the phones that hold it): 2 / 3 / 4 slots = 60 / 40 / 30, each shown
+    //   evenly on the 120 Hz display; the step follows the hold (Dynamic), so the world keeps its real speed at each
+    int s120 = dm_step_hz == 120, kmin = s120 ? (live_fps() == 30 ? 4 : fps_cap40() ? 3 : 2) : live_fps() == 30 ? 2 : 1, kmax = s120 ? 4 : 2;
+    int k0 = g_vs.k, n = nvn_fstep_next(&g_vs, shown, cost, kmin, kmax, 0);
     // The game's step: the 60 FPS mod's (Fl4sh's pchtxt for Sword / Shield 1.3.2, loader.c fps_patch), and nothing else: the interval-2 entry of the game's
     //   frame-time table holds one constant step, 1 / fps (16.67 ms; 33.33 ms while the live rate is 30), written when it changes; the rest of the table stays
     //   the game's own. The world and its animations move by the same step every frame (a step that followed real time, v0.73, moved them by 1-2-3 slots:
@@ -698,15 +703,16 @@ static void vstep_tick(const win_t *o) {
     // Frame rate Dynamic (dm_fps_dyn): the step follows the hold, 1 slot at 60, 2 at 30, so the world moves at its real speed whichever the phone holds (a constant
     //   1 / 60 at a 2-slot hold walked the player at half speed, S25+ 2026-11-20). The hold changes only after 3 late frames or a 30-frame trial, never frame by frame,
     //   so the step does not swing between frames (the pose swing of the real-time step, #190)
-    int mult = live_fps() == 30 && dm_step_hz == 60 ? 2 : atomic_load(&dm_fps_dyn) && dm_step_hz == 60 && g_vs.k >= 1 && g_vs.k <= 2 ? g_vs.k : 1;
+    int mult = s120 ? (live_fps() == 30 ? 4 : atomic_load(&dm_fps_dyn) && g_vs.k >= 2 && g_vs.k <= 4 ? g_vs.k : 2)
+                    : live_fps() == 30 && dm_step_hz == 60 ? 2 : atomic_load(&dm_fps_dyn) && dm_step_hz == 60 && g_vs.k >= 1 && g_vs.k <= 2 ? g_vs.k : 1;
     uint32_t ns = (uint32_t)((1000000000ull * (uint64_t)mult + (uint64_t)dm_step_hz - 1) / (uint64_t)dm_step_hz);
     { static uint32_t last; if (ns != last) { dm_guest_write_prepare(dm_step_word, 4); __atomic_store_n((uint32_t *)dm_step_word, ns, __ATOMIC_RELAXED); last = ns;
           LOG("[nvn] game step: %.2f ms a frame%s", ns / 1e6, atomic_load(&dm_fps_dyn) ? " (Dynamic: the step follows the hold)" : ", as the 60 FPS mod"); } }
     atomic_store(&g_fs_k, g_vs.k); held[g_vs.k]++;
     if (k0 && g_vs.k != k0 && nlog < 40) LOG("[nvn] frame step: hold %d → %d slots of %.2f ms at present %llu (cost %.2f slots, GPU %.2f)%s", k0, g_vs.k, v / 1e6,
                                              (unsigned long long)o->presents, cost, gpu, ++nlog == 40 ? "; further changes not logged" : "");
-    if (o->presents % 1800 == 0) { LOG("[nvn] frame step: held 1 / 2 / 3 slots %llu / %llu / %llu frames, %llu late", (unsigned long long)held[1], (unsigned long long)held[2],
-                                       (unsigned long long)held[3], (unsigned long long)g_vs.late); memset(held, 0, sizeof held); }
+    if (o->presents % 1800 == 0) { LOG("[nvn] frame step: held 1 / 2 / 3 / 4 slots of %.2f ms %llu / %llu / %llu / %llu frames, %llu late", v / 1e6, (unsigned long long)held[1], (unsigned long long)held[2],
+                                       (unsigned long long)held[3], (unsigned long long)held[4], (unsigned long long)g_vs.late); memset(held, 0, sizeof held); }
 }
 // Scarlet / Violet at up to 60: the same controller as vstep_tick: 2 vsyncs (30 fps) while frames do not fit in one, 1 (60 fps) after a run that fits, never 3.
 //   Frames steady at 30 rather than swinging between 24 and 50 as each one finished. The game's next step is the hold it is shown for (paldea_fps.h): 16.67 ms at 1,
