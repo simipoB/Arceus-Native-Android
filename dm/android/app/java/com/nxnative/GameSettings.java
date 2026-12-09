@@ -113,7 +113,7 @@ final class GameSettings {
     static boolean has60(Context c) { return galar(c) ? get(c, "DM_UNLOCK_EXPERIMENTS").equals("1") : paldea(c) || arceus(c); }
     static boolean galar(Context c) { String id = game(c)[0]; return "01008DB008C2C000".equalsIgnoreCase(id) || "0100ABF008968000".equalsIgnoreCase(id); }
     // Frame generation and Faster rendering are locked off for now on Sword / Shield and Scarlet / Violet (android_main.c forces them off); env.txt DM_UNLOCK_EXPERIMENTS=1 lifts the lock (development)
-    static boolean experimentsUnlocked(Context c) { return arceus(c) || get(c, "DM_UNLOCK_EXPERIMENTS").equals("1"); }   // (Legends: Arceus: never locked, as its releases: android_main.c leaves DM_FRAMEGEN alone for DM_PORT_ARCEUS)
+    static boolean experimentsUnlocked(Context c) { return get(c, "DM_UNLOCK_EXPERIMENTS").equals("1"); }   // (12-09: frame generation dropped in every game, Arceus too: android_main.c)   // (Legends: Arceus: never locked, as its releases: android_main.c leaves DM_FRAMEGEN alone for DM_PORT_ARCEUS)
     // Pokémon Legends: Arceus: its "Lower specs" (the POTATO mod's RomFS files, android_main.c lowspec); 60 fps since its frame step follows the frame time (hle_nvn.c arc_step)
     static boolean arceus(Context c) { return "01001F5010DFA000".equalsIgnoreCase(game(c)[0]); }
     // Legends: Arceus "No reflections": the ground's normal maps made flat (setup_game.py flat_normals, android_main.c flat_normals): on unless DM_FLAT_NORMALS=0
