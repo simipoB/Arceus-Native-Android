@@ -196,6 +196,7 @@ static void init_once(void) {
     { int dp = N.props.apiVersion >= VK_API_VERSION_1_2 ? f11.shaderDrawParameters : N.props.apiVersion >= VK_API_VERSION_1_1 ? fdp.shaderDrawParameters : drawp_ext;
       if (!dp) NLOG("[RED] no shader draw parameters on this GPU (VK_KHR_shader_draw_parameters / shaderDrawParameters): the shaders that read the base vertex or instance are not valid here"); }
     N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
+    N.out_layer = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.shaderOutputLayer && f12.shaderOutputViewportIndex;
     N.imageless = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.imagelessFramebuffer;   // (nr_rp.c: render passes only with it)
     // robustBufferAccess stays as queried: reads past a bound range give 0 or stay in it instead of running off (the games read past their bound sizes)
     if (getenv("DM_VK_NO_BC") && atoi(getenv("DM_VK_NO_BC"))) f2.features.textureCompressionBC = VK_FALSE;   // (a test: the path of GPUs without BC on any GPU, as the older engine's switch)

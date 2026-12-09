@@ -254,6 +254,52 @@ uint32_t *spv_init_outputs(const uint32_t *code, size_t words, size_t *out_words
     return o;
 }
 
+// A vertex shader that also writes gl_Layer, from a specialization constant (int, SpecId spec_id, default 0): the game renderer's layered passes (gr_vk.c
+//   DM_GR_LAYERED: a cube map's faces drawn in one pass, each draw on its own layer). Capability ShaderViewportIndexLayerEXT with its extension (any SPIR-V version;
+//   the device's shaderOutputLayer + shaderOutputViewportIndex, Vulkan 1.2). The output joins the entry point's interface; the store goes first in the entry
+//   function's first block. NULL: not a vertex shader, it writes a layer already, the SpecId is taken, or no decoration section to put ours in
+uint32_t *spv_layer_out(const uint32_t *code, size_t words, uint32_t spec_id, size_t *out_words) {
+    if (words < 5 || code[0] != 0x07230203u) return NULL;
+    uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
+    static const char ext[] = "SPV_EXT_shader_viewport_index_layer"; const uint32_t ew = (uint32_t)(sizeof ext + 3) / 4;   // (36 bytes with its 0: 9 words)
+    uint32_t entry = 0, tint = 0; int has_ext = 0;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) return NULL; const uint32_t *x = code + i;
+        if (op == OpEntryPoint && n >= 3 && !entry) { if (x[1] != 0) return NULL; entry = x[2]; }   // (execution model 0: Vertex)
+        else if (op == OpTypeInt && n == 4 && x[2] == 32 && x[3] == 1) tint = x[1];
+        else if (op == OpDecorate && n >= 4 && x[2] == DecBuiltIn && x[3] == 9) return NULL;   // (BuiltIn Layer already)
+        else if (op == OpDecorate && n >= 4 && x[2] == 1 && x[3] == spec_id) return NULL;   // (SpecId taken)
+        else if (op == 10 && n == 1 + ew && !memcmp(x + 1, ext, sizeof ext)) has_ext = 1;
+        i += n; }
+    if (!entry) return NULL;
+    uint32_t nb = bound, ti = tint ? tint : nb++, ptr = nb++, var = nb++, spc = nb++;
+    size_t cap = words + 64; uint32_t *o = malloc(sizeof(uint32_t) * cap); size_t w = 5; memcpy(o, code, 20);
+    int caps = 0, decs = 0, types = 0, in_entry = 0, stored = 0;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i;
+        if (w + n + 48 > cap) { cap = cap * 2 + n; o = realloc(o, sizeof(uint32_t) * cap); }
+        if (!caps && op != 17 /* OpCapability */) { o[w++] = 2u << 16 | 17; o[w++] = 5254;   // ShaderViewportIndexLayerEXT
+            if (!has_ext) { o[w++] = (1 + ew) << 16 | 10; memset(o + w, 0, 4 * ew); memcpy(o + w, ext, sizeof ext); w += ew; }
+            caps = 1; }
+        if (op == OpEntryPoint && n >= 3 && x[2] == entry) { o[w++] = (n + 1) << 16 | OpEntryPoint; memcpy(o + w, x + 1, 4 * (n - 1)); w += n - 1; o[w++] = var; i += n; continue; }
+        if (!decs && (op == OpDecorate || op == 72 /* OpMemberDecorate */ || op == 73 /* OpDecorationGroup */ || op == 332 /* OpDecorateId */)) {
+            o[w++] = 4u << 16 | OpDecorate; o[w++] = var; o[w++] = DecBuiltIn; o[w++] = 9;   // Layer
+            o[w++] = 4u << 16 | OpDecorate; o[w++] = spc; o[w++] = 1; o[w++] = spec_id;   // SpecId
+            decs = 1; }
+        if (op == 54 /* OpFunction */ && !types) {
+            if (!decs) { free(o); return NULL; }
+            if (!tint) { o[w++] = 4u << 16 | OpTypeInt; o[w++] = ti; o[w++] = 32; o[w++] = 1; }
+            o[w++] = 4u << 16 | OpTypePointer; o[w++] = ptr; o[w++] = 3; o[w++] = ti;   // Output
+            o[w++] = 4u << 16 | OpVariable; o[w++] = ptr; o[w++] = var; o[w++] = 3;
+            o[w++] = 4u << 16 | 50 /* OpSpecConstant */; o[w++] = ti; o[w++] = spc; o[w++] = 0;
+            types = 1; }
+        if (op == 54 && n >= 3 && x[2] == entry) in_entry = 1;
+        if (in_entry && !stored && op != 248 /* OpLabel */ && op != OpVariable && op != 54 && op != 55 /* OpFunctionParameter */ && op != 8 /* OpLine */ && op != 317 /* OpNoLine */) {
+            o[w++] = 3u << 16 | 62 /* OpStore */; o[w++] = var; o[w++] = spc; stored = 1; }
+        memcpy(o + w, x, 4 * n); w += n; i += n;
+    }
+    if (!stored) { free(o); return NULL; }
+    o[3] = nb; *out_words = w; return o;
+}
+
 // ---- Clean-up for strict drivers (Adreno): the translator declares capabilities every shader of a stage gets, whether it uses them or not ----
 // Also (Vulkan 1.0 baseline, every device): the subgroup capabilities (Vote / Ballot / Shuffle: every translated shader declares them, none of 77,002 Sword / Shield
 //   shaders uses one; a Vulkan 1.1 driver need only support them in the stages its subgroupSupportedStages lists, Adreno 6xx not the vertex stage) and ImageGatherExtended

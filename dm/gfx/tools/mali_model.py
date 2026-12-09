@@ -50,7 +50,8 @@ def parse(path, frame=None):   # frame: None all; -1 the last (after the last "f
             passes[int(t[1])] = dict(id=int(t[1]), kind=t[3], area=(int(t[5]), int(t[6]), int(t[7]), int(t[8])), att=[], samp={}, draws=[])
         elif t[0] == 'att':
             p = passes.get(int(t[1]))
-            if p is not None: p['att'].append(dict(role=t[2], fmt=int(t[3]), w=int(t[4]), h=int(t[5]), s=int(t[6]), ld=int(t[7]), st=int(t[8]), img=t[9], resolve=len(t) > 10))
+            if p is not None: p['att'].append(dict(role=t[2], fmt=int(t[3]), w=int(t[4]), h=int(t[5]), s=int(t[6]), ld=int(t[7]), st=int(t[8]), img=t[9], resolve='resolve' in t[10:],
+                                                   layers=next((int(x[1:]) for x in t[10:] if x[:1] == 'L'), 1)))   # (L<n>: a layered view, nr_mm.c)
         elif t[0] == 'samp':
             p = passes.get(int(t[1]))
             if p is not None: p['samp'][t[2]] = int(t[3])
@@ -153,7 +154,7 @@ def model(folder, gpu, top, jout, frame=None):
         dimg = {a['img'] for a in p['att'] if a['role'] == 'd'}
         def nbytes(a):   # bytes one load or store of it moves (a stencil aspect of a combined depth / stencil image: counted with the depth)
             if a['role'] == 's' and a['img'] in dimg: return 0
-            return px * fmt_bytes(a['fmt']) * max(a['s'], 1) * (AFBC if fmt_bytes(a['fmt']) <= 4 else 1.0)
+            return px * a['layers'] * fmt_bytes(a['fmt']) * max(a['s'], 1) * (AFBC if fmt_bytes(a['fmt']) <= 4 else 1.0)
         for a in p['att']:
             b = nbytes(a)
             if not a['resolve'] and a['role'] != 's': cbits += 0 if is_depth(a['fmt']) else fmt_bytes(a['fmt']) * 8 * max(a['s'], 1)
@@ -184,7 +185,8 @@ def model(folder, gpu, top, jout, frame=None):
                                               '' if used_after(a['img'], i) else '; nothing reads it after: its store goes too')))
         if cbits > G['tile_bpp']: cand['tile_over'].append((0.0, p['id'], '%d colour bits per pixel > %d: Mali halves the tile size (more tiles, more per-tile cost)' % (cbits, G['tile_bpp'])))
         if ndead: cand['dead_vertex'].append((ms(dead_v), p['id'], '%d draws with no primitive left after clipping / culling still run their vertex shaders' % ndead))
-        tiles = max(1, -(-aw // 16) * -(-ah // 16)) * (2 if cbits > G['tile_bpp'] else 1); ec = min(cores, tiles) if FIXED else cores   # (over the tile budget: half-size tiles, twice as many)
+        tiles = max(1, -(-aw // 16) * -(-ah // 16)) * (2 if cbits > G['tile_bpp'] else 1) * max([a['layers'] for a in p['att']] or [1])   # (over the tile budget: half-size tiles, twice as many; a layered pass: each layer's tiles)
+        ec = min(cores, tiles) if FIXED else cores
         floor = fsinv / (G['ppc'] * ec * hz) * 1e3
         core_ms = max(1e3 * fcyc / (ec * hz), floor); bw_ms = msb(rb + wb)
         fixed = (G['pass_us'] / 1e3 + 1e3 * tiles * TILE_CYC / (ec * hz)) if FIXED else 0.0

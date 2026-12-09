@@ -226,6 +226,7 @@ static int rt_subset(const p_set_rt *s, const p_set_rt *o, uint16_t *mask) {   /
 }
 static void set_rt(const p_set_rt *rt) {   // (the same targets again: the pass stays open, as nr_exec.c's, no store, barrier and load in between)
     if (P.open && P.rt_set && rt_same(rt, &P.rt)) { g_rt_merged++; g_sub.on = 0; return; }   // (DM_GR_SUBSET: the whole set again, every slot written as the game asks)
+    if (P.open && P.rt_set && !pend_any() && gr_vk_layer_next && gr_vk_layer_next(rt)) { g_sub.on = 0; P.rt = *rt; g_rt_skip = shadow_skip(rt); return; }   // (DM_GR_LAYERED: another layer of the open layered pass's image)
     { uint16_t m; if (P.open && P.rt_set && subset_on() && !g_rt_skip && rt_subset(rt, &P.rt, &m)) { if (!g_sub.on) g_sub.merged++; g_sub.on = 1; g_sub.mask = m; g_sub.rt = *rt; return; } }
     pass_end();
     if (g_rt_skip) { PD.cn = 0; PD.dson = 0; }   // (a skipped shadow map's waiting clears: dropped)
@@ -611,7 +612,9 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_RESET_COUNTER: break;   // (nothing to do, as nr_exec.c: counts read as visible; ending the pass for it split Scarlet's depth prepass by draw)
     case OP_REPORT_COUNTER: if (!state_only && !into) { if (gr_vk_report_counter) gr_vk_report_counter(a); else { outside(); gr_vk_nvn_op(h, a); } } break;   // (inside the open pass, as nr_exec.c: Scarlet reports a counter between every depth-prepass draw, and ending the pass for each split one pass into 503)
     case OP_BARRIER: if (!state_only && !into) { uint32_t bits = (uint32_t)*(const int32_t *)a; if (bits) { if (P.open) { if (!bar_keep()) pass_end(); } else { clears_out(); gr_vk_barrier(bits); } } } break;
-    case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); outside(); gr_vk_copy_buffer(d, s, n); } break;
+    case OP_COPY_B2B: if (!state_only && !into) { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
+        if (P.open && !g_ncr && !pend_any() && gr_vk_copy_fwd && gr_vk_copy_fwd(d, s, n)) break;   // (DM_GR_CBFWD: taken inside the pass, made at its end, gr_vk.c)
+        outside(); gr_vk_copy_buffer(d, s, n); } break;
     case OP_UPDATE_UB: if (!state_only && !into) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); outside(); gr_vk_update_buffer(d, n, (const uint8_t *)a + 16); } break;
     case OP_COPY_B2T: case OP_COPY_T2B: if (!state_only && !into) { outside(); gr_vk_copy_b2t(a, &g_row_stride, &g_img_stride, h->op == OP_COPY_T2B); } break;
     case OP_COPY_T2T: if (!state_only && !into) { if (!(P.open && gr_vk_hoist_copy_ok && gr_vk_hoist_copy_ok(a, g_ncr || pend_any()))) outside(); gr_vk_copy_t2t(a); } break;   // (DM_GR_HOIST: before the pass, gr_vk.c)

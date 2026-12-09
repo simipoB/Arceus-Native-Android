@@ -89,6 +89,7 @@ typedef struct {
     int clip_control;         // VK_EXT_depth_clip_control: NVN's GL depth mode (z in [-w, w])
     int dtiming;              // VK_GOOGLE_display_timing (Android): frame pacing (nr_api.c nr_pace)
     int mdic;                 // vkCmdDraw(Indexed)IndirectCount (Vulkan 1.2 drawIndirectCount): the GPU reads a multi-draw's count
+    int out_layer;            // vertex shaders may write gl_Layer (Vulkan 1.2 shaderOutputLayer + shaderOutputViewportIndex): gr_vk.c DM_GR_LAYERED
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
     int divisor;              // VK_EXT_vertex_attribute_divisor
@@ -202,6 +203,9 @@ void nr_tex_pool_gone(const void *base, uint64_t size);   // nr_tex.c: the game'
 void nr_img_undrop(nr_img *x);               // DM_NR_TEX_LOD: a dropped texture made whole (its top level back), before a copy or clear touches it
 float nr_res_scale(void);                     // DM_NR_RES_SCALE: 1 (off) or 0.25 .. 0.99 (auto: the current one)
 int nr_res_on(void);
+#define NR_LAYER_SPEC 0x4c59u                 // the gl_Layer variant's SpecId (nr_shader.c; the pipeline key's pad_[1] = layer + 1)
+struct nr_shader;
+int nr_vs_layer_ok(struct nr_shader *vs);           // its gl_Layer variant can be made (gr_vk.c DM_GR_LAYERED)
 void nr_img_half(nr_img *x);                 // this target kept at half the 3D targets' scale from the frame's end on (gr_vk.c DM_GR_HALF: one costly full-screen pass's own target)
 void nr_res_host(float s);                    // the settings' 3D render scale (0.25 .. 1), applied at a frame's end (native renderer)
 // Upscaling at the scale's boundary (nr_sgsr.c, optional: weak here): a scaled image sampled by a pass drawing into full-size targets is read through its twin,
@@ -270,7 +274,8 @@ typedef struct nr_shader {
     VkShaderModule tfmod;                       // their capture variant (spv_tf_variant): the outputs stored into storage buffers NR_TF_BIND + b
     spv_input glin[32]; int nglin;              // (the GL-depth variant's own inputs: their types decide the vertex formats when it is used, pso_make)
     uint32_t *vcode, *glcode; size_t vnw, glnw;   // vertex shaders: their code (and the GL-depth variant's), kept for the integer-read variants below
-    struct { uint32_t um, sm; int gl; uint64_t drop; VkShaderModule m; } vraw[16]; int nvraw;   // (vertex variants: 8 / 16-bit integer formats under float inputs read as integers and bitcast, spv_vin_raw (Arm GPUs); outputs the fragment stage never reads dropped, spv_drop_outputs)
+    struct { uint32_t um, sm; int gl, lay; uint64_t drop; VkShaderModule m; } vraw[16]; int nvraw;   // (lay: gl_Layer from SpecId NR_LAYER_SPEC, spv_layer_out)
+    int8_t lay_ok;                              // (vertex shaders: 0 not asked yet, 1 the gl_Layer variant can be made, -1 not: nr_vs_layer_ok)   // (vertex variants: 8 / 16-bit integer formats under float inputs read as integers and bitcast, spv_vin_raw (Arm GPUs); outputs the fragment stage never reads dropped, spv_drop_outputs)
     VkShaderModule glmod;                       // vertex shaders on a GPU without VK_EXT_depth_clip_control (Mali): the translator's GL-depth variant (<key>.gl.spv, z remapped from [-w, w]), used for GL-depth draws
     VkShaderModule ptsmod;                      // and as points (spv_tf_points_variant, nr_tfp.c), where vertex shaders cannot store
     int8_t sidx[64]; uint8_t nsidx;             // each texture / image binding's place among the support buffer's render scales (the translator's descriptor order: textures by
