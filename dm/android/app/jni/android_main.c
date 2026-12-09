@@ -1763,7 +1763,7 @@ static void host_start(void) {
     //   flicker on a Galaxy S25+, title screen and field. Its default (Auto) is the quirk table's Q_NVN_ASYNC (vk_quirks.h: Adreno, Arm's own driver, PowerVR and
     //   Xclipse since perf-1124 fix 3): hle_nvn.c rq_on
 #if 1   // 12-09 (the owner): frame generation dropped in every game, Legends: Arceus too: on the S25+ its pictures froze or doubled the screen (40-shot bursts, vc176)
-    { const char *u = getenv("DM_UNLOCK_EXPERIMENTS"); if (!(u && !strcmp(u, "1"))) {
+    { const char *u = getenv("DM_FRAMEGEN_DEV"); if (!(u && !strcmp(u, "1"))) {   // (development only: DM_UNLOCK_EXPERIMENTS no longer lifts it, players had it set)
         const char *fg = getenv("DM_FRAMEGEN");
         if (fg && *fg && strcmp(fg, "0") && strcmp(fg, "off"))
             fprintf(stderr, "boot: frame generation is locked off for now (env.txt had DM_FRAMEGEN=%s)\n", fg);
