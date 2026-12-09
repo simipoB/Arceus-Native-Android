@@ -97,16 +97,22 @@ int nr_fg_pictures(uint64_t refresh_ns, uint64_t frame_ns) {
 
 static struct { lsfg ls; int tried, dead, p; uint32_t cw, ch; VkFormat fmt; nr_img s[LS_MAXGEN]; uint64_t n_gen, n_plain; } F;
 static void s_free(void) {
+    for (int k = 0; k < LS_MAXGEN; k++) { for (int i = 0; i < F.s[k].nviews; i++) if (F.s[k].views[i].v) nrv.vkDestroyImageView(N.dev, F.s[k].views[i].v, NULL);   // (the upscaler's views of it)
+        free(F.s[k].views); F.s[k].views = NULL; F.s[k].nviews = 0; }
     for (int k = 0; k < LS_MAXGEN; k++) { if (F.s[k].img) nrv.vkDestroyImage(N.dev, F.s[k].img, NULL); if (F.s[k].dmem) nrv.vkFreeMemory(N.dev, F.s[k].dmem, NULL); memset(&F.s[k], 0, sizeof F.s[k]); }
 }
 static int s_make(nr_img *s, VkFormat fmt, uint32_t w, uint32_t h) {   // a picture in the frame's own format: copied into, blitted from (GENERAL)
     VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     if (nrv.vkCreateImage(N.dev, &ci, NULL, &s->img)) return 0;
     VkMemoryRequirements rq; nrv.vkGetImageMemoryRequirements(N.dev, s->img, &rq);
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = rq.size, .memoryTypeIndex = nr_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
     if (nrv.vkAllocateMemory(N.dev, &ai, NULL, &s->dmem) || nrv.vkBindImageMemory(N.dev, s->img, s->dmem, 0)) return 0;
-    s->fmt = fmt; s->w = w; s->h = h; return 1;
+    // sampled too, and described as the present's upscaler reads an image (nr_scale.c nr_scale_draw): the pictures go the frame's way (turned for a pre-rotated
+    //   swapchain, the menu's colour and sharpening). Before 12-09 they were blit-only, so on a turned swapchain (S25+, DM_NR_PRETRANSFORM) every generated
+    //   picture was blitted unturned: half the frames black with the picture squeezed into strips
+    s->fmt = fmt; s->w = s->lw = w; s->h = s->lh = h; s->levels = 1; s->layers = 1; s->samples = 1; s->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    s->usage = ci.usage; return 1;
 }
 static void fg_dead(const char *why) { F.dead = 1; NLOG("[RED] Lossless Scaling frame generation: %s: normal presentation", why); }
 // ready for frames of this size and format (images made again when they change: the device waits idle first); 0: no pictures this frame
