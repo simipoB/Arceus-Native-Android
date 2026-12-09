@@ -59,7 +59,7 @@ fi
 
 step "2/8 the engine (libnxnative.so)"
 make -C "$A" -f Makefile.host GAME=$GAME NDK="$NDK" API=$API NATIVE_ONLY=${NATIVE_ONLY:-0} -j"$(nproc)" lib | tail -1   # (NATIVE_ONLY=1: no NVN->Vulkan engine)
-cp "$A/out/host-$GAME-vulkan$([ "${NATIVE_ONLY:-0}" = 1 ] && echo -nat)/lib/libnxnative.so" "$LIBS/"
+cp "$A/out/host-$GAME-vulkan$([ "${NATIVE_ONLY:-0}" = 1 ] && echo -nat)/lib/libnxnative.so" "$A/out/host-$GAME-vulkan$([ "${NATIVE_ONLY:-0}" = 1 ] && echo -nat)/lib/libdmprobe.so" "$LIBS/"   # (the driver check too: without it $LIBS kept a 12-03 copy)
 
 step "3/8 the shader translator (.NET NativeAOT for Android)"
 rm -f "$LIBS/libnx_extract.so"   # (the NSP / XCI unpacker: no longer in the app, setup takes extracted ExeFS / RomFS folders)
