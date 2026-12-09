@@ -644,20 +644,29 @@ static int vdrop_on(void) { static int v = -1; if (v < 0) { const char *e = gete
 static _Atomic unsigned g_vdrop_n, g_vdrop_slots;
 // the vertex module variant a pipeline gets: integer reads (um / sm) and dropped outputs (drop), made once per combination, kept per shader (16 at most:
 //   past that a drop-only variant is not made, the shader's own module serves; an integer-read one is made and not kept, as before)
-static VkShaderModule vraw_module(nr_shader *vs, int gl, uint32_t um, uint32_t sm, uint64_t drop) {   // (under g_vrmu: pipelines are made on several threads)
+static VkShaderModule vraw_module(nr_shader *vs, int gl, uint32_t um, uint32_t sm, uint64_t drop, int lay) {   // (under g_vrmu: pipelines are made on several threads)
     static pthread_mutex_t g_vrmu = PTHREAD_MUTEX_INITIALIZER; VkShaderModule m = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_vrmu);
-    for (int i = 0; i < vs->nvraw; i++) if (vs->vraw[i].um == um && vs->vraw[i].sm == sm && vs->vraw[i].gl == gl && vs->vraw[i].drop == drop) { m = vs->vraw[i].m; pthread_mutex_unlock(&g_vrmu); return m; }
-    if (!(um | sm) && vs->nvraw >= 16) { pthread_mutex_unlock(&g_vrmu); return VK_NULL_HANDLE; }
+    for (int i = 0; i < vs->nvraw; i++) if (vs->vraw[i].um == um && vs->vraw[i].sm == sm && vs->vraw[i].gl == gl && vs->vraw[i].drop == drop && vs->vraw[i].lay == lay) { m = vs->vraw[i].m; pthread_mutex_unlock(&g_vrmu); return m; }
+    if (!(um | sm) && !lay && vs->nvraw >= 16) { pthread_mutex_unlock(&g_vrmu); return VK_NULL_HANDLE; }
     const uint32_t *c = gl ? vs->glcode : vs->vcode; size_t cw = gl ? vs->glnw : vs->vnw, nw = 0; uint32_t *rc = NULL;
     if (c && (um | sm)) { rc = spv_vin_raw(c, cw, 0, um, sm, &nw); if (!rc) NRED_ONCE(147, "vertex shader %s: integer-read variant not made: the integer formats read as they are", vs->hex); }
     if (c && drop) { size_t n2; uint32_t *d = spv_drop_outputs(rc ? rc : c, rc ? nw : cw, drop, &n2);
         if (d) { free(rc); rc = d; nw = n2; g_vdrop_n++; g_vdrop_slots += (unsigned)__builtin_popcountll(drop);
                  unsigned n = g_vdrop_n; if (n == 16 || n == 256 || n == 2048) NLOG("vertex shaders: %u pipelines' variants without the outputs their fragment shader never reads (%.1f slots each)", n, (double)g_vdrop_slots / n); } }
+    if (c && lay) { size_t n2; uint32_t *d = spv_layer_out(rc ? rc : c, rc ? nw : cw, NR_LAYER_SPEC, &n2); free(rc); rc = d; nw = n2;   // (no variant: no module, the pipeline is not made)
+        if (!d) NRED_ONCE(218, "vertex shader %s: its gl_Layer variant not made", vs->hex); }
     if (rc) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = rc }; spv_dump(rc, nw * 4); if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = VK_NULL_HANDLE; free(rc); }
-    if (vs->nvraw < 16) { vs->vraw[vs->nvraw].um = um; vs->vraw[vs->nvraw].sm = sm; vs->vraw[vs->nvraw].gl = gl; vs->vraw[vs->nvraw].drop = drop; vs->vraw[vs->nvraw++].m = m; }
+    if (vs->nvraw < 16) { vs->vraw[vs->nvraw].um = um; vs->vraw[vs->nvraw].sm = sm; vs->vraw[vs->nvraw].gl = gl; vs->vraw[vs->nvraw].lay = lay; vs->vraw[vs->nvraw].drop = drop; vs->vraw[vs->nvraw++].m = m; }
     pthread_mutex_unlock(&g_vrmu);
     return m;
+}
+// (gr_vk.c DM_GR_LAYERED: asked before a draw goes into a layered pass, so a shader whose variant cannot be made ends that pass instead of drawing on layer 0)
+int nr_vs_layer_ok(struct nr_shader *vs) {
+    if (!vs || !N.out_layer) return 0;
+    if (!vs->lay_ok) { size_t n = 0; uint32_t *d = vs->vcode ? spv_layer_out(vs->vcode, vs->vnw, NR_LAYER_SPEC, &n) : NULL; uint32_t *g = d && vs->glcode ? spv_layer_out(vs->glcode, vs->glnw, NR_LAYER_SPEC, &n) : NULL;
+        vs->lay_ok = d && (!vs->glcode || g) ? 1 : -1; free(d); free(g); }
+    return vs->lay_ok > 0;
 }
 static VkPipeline pso_make(const nr_pkey *k) {
     { static int lk = -1; if (lk < 0) lk = getenv("DM_NR_LOGPSO") != NULL;   // (diagnosis: each new pipeline's key, to compare the game renderer's with the native renderer's)
@@ -711,6 +720,7 @@ static VkPipeline pso_make(const nr_pkey *k) {
                              VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
     VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 7, .pDynamicStates = dyn };
     VkPipelineShaderStageCreateInfo st[5]; uint32_t nst = 0; uint64_t written = vs->out_mask;
+    uint32_t lval = k->pad_[1] ? (uint32_t)k->pad_[1] - 1 : 0; VkSpecializationMapEntry lme = { NR_LAYER_SPEC, 0, 4 }; VkSpecializationInfo lsi = { 1, &lme, 4, &lval };   // (DM_GR_LAYERED)
     for (int i = 2; i <= 4; i++) if (pr->sh[i]) written = pr->sh[i]->out_mask;   // (the last stage before the fragment one)
     if (k->tfcap == 2) {   // a capture as points (nr_tfp.c): the point variant, and the fragment shader copying its outputs into the targets
         VkShaderModule f = nr_tfp_frag(k->pad_[0]); if (!vs->ptsmod || !f) return VK_NULL_HANDLE;
@@ -725,10 +735,12 @@ static VkPipeline pso_make(const nr_pkey *k) {
         if ((i == 2 && !N.geom) || ((i == 3 || i == 4) && !N.tess)) { NRED_ONCE(44, "a program with a geometry / tessellation stage this device lacks: not drawn"); return VK_NULL_HANDLE; }
         VkShaderModule m = i == 1 ? frag_module(s, written, k->cfmt) : s->mod;
         if (i == 0 && glv) m = s->glmod;   // (GL depth on a GPU without clip control: the vertex stage's variant)
+        int lay = i == 0 && k->pad_[1] && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];   // (DM_GR_LAYERED: the draw's layer from the specialization constant)
         if (i == 0) { uint64_t vdrop = 0;   // (outputs the fragment stage never reads; a program with tessellation / geometry stages keeps them all)
             if (vdrop_on() && pr->sh[1] && !k->discard && !pr->sh[2] && !pr->sh[3] && !pr->sh[4]) vdrop = s->out_mask & ~pr->sh[1]->in_mask;
-            if (raw_u | raw_s | vdrop) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s, vdrop); if (rm) m = rm; } }   // (its integer-read / fewer-outputs variant)
-        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main" }; }
+            if (raw_u | raw_s | vdrop | lay) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s, vdrop, lay); if (rm) m = rm; else if (lay) return VK_NULL_HANDLE; } }   // (its integer-read / fewer-outputs / layer variant)
+        if (i == 0 && k->pad_[1] && !lay) { NRED_ONCE(219, "DM_GR_LAYERED: a layered draw with geometry / tessellation stages: not drawn"); return VK_NULL_HANDLE; }
+        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main", .pSpecializationInfo = lay ? &lsi : NULL }; }
     VkPipelineTessellationStateCreateInfo ts = { .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = 3 };
     VkFormat dsf = (VkFormat)k->dfmt;
     VkPipelineRenderingCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ncb, .pColorAttachmentFormats = cf,

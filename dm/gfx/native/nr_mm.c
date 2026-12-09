@@ -146,7 +146,8 @@ static void samp_draw(VkCommandBuffer cb, uint32_t pass) {   // (under g_mu) the
 // ---------- recording ----------
 static void att_line(uint32_t pass, const char *role, VkImageView v, uint32_t ld, uint32_t st, int resolve) {
     ent *e = tab_get(&T_view, (uint64_t)v, 0);
-    fprintf(g_f, "att %u %s %u %u %u %u %u %u %llx%s\n", pass, role, e ? e->fmt : 0, e ? e->w : 0, e ? e->h : 0, e ? e->s : 1, ld, st, (unsigned long long)(e ? e->a : 0), resolve ? " resolve" : "");
+    char ls[16] = ""; if (e && e->lay > 1 && e->lay != VK_REMAINING_ARRAY_LAYERS) snprintf(ls, sizeof ls, " L%u", e->lay);   // (a layered view: its layers all loaded / stored)
+    fprintf(g_f, "att %u %s %u %u %u %u %u %u %llx%s%s\n", pass, role, e ? e->fmt : 0, e ? e->w : 0, e ? e->h : 0, e ? e->s : 1, ld, st, (unsigned long long)(e ? e->a : 0), resolve ? " resolve" : "", ls);
 }
 static void pass_cb(VkCommandBuffer cb, uint32_t id) { ent *e = tab_get(&T_cb, (uint64_t)cb, 1); e->b = id; }
 static VKAPI_ATTR void VKAPI_CALL w_br(VkCommandBuffer cb, const VkRenderingInfo *ri) {
