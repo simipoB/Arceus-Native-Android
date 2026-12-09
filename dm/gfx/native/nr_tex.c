@@ -940,7 +940,7 @@ static void res_apply_with(float f, int use_pre) {
         n += res_remake(x, img_f(x, f), cb, pre); }
     if (use_pre) { for (int i = 0; i < g_rp.n; i++) img_unmade(g_rp.nn[i]); free(g_rp.x); free(g_rp.nn); g_rp.x = g_rp.nn = NULL; g_rp.n = 0; atomic_store(&g_rp.state, 0); }
     clock_gettime(CLOCK_MONOTONIC, &m);
-    nr_once_end(cb);
+    nr_once_end_nowait(cb);
     if (n) nr_rp_drop_view_fbs();
     clock_gettime(CLOCK_MONOTONIC, &b);
     NLOG("resolution scale: now %d %% (%d targets made again in %.1f ms on the render thread: %.1f recording%s, %.1f the GPU's; %d made ahead)", (int)(f * 100 + 0.5f), n, (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6,

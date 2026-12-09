@@ -154,6 +154,7 @@ void nr_mt_install(void); void nr_mt_slot_begin(int slot); VkCommandBuffer nr_mt
 PFN_vkCmdExecuteCommands nr_mt_exec_fn(PFN_vkCmdExecuteCommands real);   // (gr_vk.c's own vkCmdExecuteCommands, wrapped the same way)
 VkCommandBuffer nr_once_begin(void);   // a one-off command buffer (outside any submission), submitted and waited for by nr_once_end
 void nr_once_end(VkCommandBuffer cb);
+void nr_once_end_nowait(VkCommandBuffer cb);   // submitted, not waited for (same queue: ordered before every later submission); freed once done
 void nr_sub_begin(void);
 void nr_sub_split(void);
 uint64_t nr_cur_frame(void); void nr_frame_gpu_pending(uint64_t f, int d);

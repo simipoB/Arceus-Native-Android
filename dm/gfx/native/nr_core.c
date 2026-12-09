@@ -835,3 +835,22 @@ void nr_once_end(VkCommandBuffer cb) {
     pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueSubmit(N.q, 1, &si, g_once_fence); pthread_mutex_unlock(&g_nr_qmu);
     nrv.vkWaitForFences(N.dev, 1, &g_once_fence, VK_TRUE, UINT64_MAX);
 }
+// Without the CPU's wait (resolution scale changes, nr_tex.c res_apply: S25+ Scarlet 12-08, 28.7 ms of the render thread waiting out the frame before and the
+//   blits = an uneven frame at every step). The barrier at its end orders it before every later submission on this queue; what it replaced goes to the grave
+//   (8 frames). Its command buffer is freed when its fence has signalled; with every slot busy, the oldest is waited for. DM_NR_RES_NOWAIT=0: waited for, as before
+#define ONCE_NW 8
+static struct { VkCommandBuffer cb; VkFence f; } g_onw[ONCE_NW];
+void nr_once_end_nowait(VkCommandBuffer cb) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_RES_NOWAIT"); on = !(e && !strcmp(e, "0")); }
+    if (!on) { nr_once_end(cb); return; }
+    int slot = -1;
+    for (int i = 0; i < ONCE_NW; i++) if (g_onw[i].cb && nrv.vkGetFenceStatus(N.dev, g_onw[i].f) == VK_SUCCESS) { nrv.vkFreeCommandBuffers(N.dev, g_once_pool, 1, &g_onw[i].cb); g_onw[i].cb = VK_NULL_HANDLE; }
+    for (int i = 0; i < ONCE_NW && slot < 0; i++) if (!g_onw[i].cb) slot = i;
+    if (slot < 0) { slot = 0; nrv.vkWaitForFences(N.dev, 1, &g_onw[0].f, VK_TRUE, UINT64_MAX); nrv.vkFreeCommandBuffers(N.dev, g_once_pool, 1, &g_onw[0].cb); g_onw[0].cb = VK_NULL_HANDLE; }
+    if (!g_onw[slot].f) { VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; if (nrv.vkCreateFence(N.dev, &fi, NULL, &g_onw[slot].f)) { g_onw[slot].f = VK_NULL_HANDLE; nr_once_end(cb); return; } }
+    nr_barrier_all(cb); nrv.vkEndCommandBuffer(cb);
+    nrv.vkResetFences(N.dev, 1, &g_onw[slot].f);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueSubmit(N.q, 1, &si, g_onw[slot].f); pthread_mutex_unlock(&g_nr_qmu);
+    g_onw[slot].cb = cb;
+}
