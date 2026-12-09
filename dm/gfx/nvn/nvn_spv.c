@@ -114,10 +114,10 @@ void spv_io_masks(const uint32_t *code, size_t words, uint64_t *in_mask, uint64_
     if (words < 5 || code[0] != 0x07230203u) return;
     uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return;
     int32_t *loc = malloc(sizeof(int32_t) * bound); uint8_t *bi = calloc(bound, 1); for (uint32_t i = 0; i < bound; i++) loc[i] = -1;
-    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) break; const uint32_t *x = code + i;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words || op == 54) break; const uint32_t *x = code + i;
         if (op == OpDecorate && n >= 3 && x[1] < bound) { if (x[2] == DecLocation && n >= 4) loc[x[1]] = (int32_t)x[3]; else if (x[2] == DecBuiltIn) bi[x[1]] = 1; }
         i += n; }
-    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) break; const uint32_t *x = code + i;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words || op == 54 /* OpFunction: no globals after it */) break; const uint32_t *x = code + i;
         if (op == OpVariable && n >= 4 && x[2] < bound && (x[3] == SC_Input || x[3] == SC_Output) && loc[x[2]] >= 0 && !bi[x[2]]) {
             const uint32_t *p = def_of(code, words, x[1]); uint32_t k = p && (p[0] & 0xffff) == OpTypePointer ? slots_of(code, words, p[3], 0) : 1;
             for (uint32_t s = 0; s < k && loc[x[2]] + s < 64; s++) *(x[3] == SC_Input ? in_mask : out_mask) |= 1ull << (loc[x[2]] + s);
@@ -219,11 +219,11 @@ uint32_t *spv_init_outputs(const uint32_t *code, size_t words, size_t *out_words
     if (words < 5 || code[0] != 0x07230203u) return NULL;
     uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
     uint8_t *ov = calloc(bound, 1), *bi = calloc(bound, 1), *hasloc = calloc(bound, 1); uint32_t *pt = calloc(bound, 4), *dc = calloc(bound, 4); uint32_t entry = 0; int any = 0;
-    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) break; const uint32_t *x = code + i;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words || op == 54) break; const uint32_t *x = code + i;
         if (op == OpDecorate && n >= 3 && x[1] < bound) { if (x[2] == DecLocation) hasloc[x[1]] = 1; else if (x[2] == DecBuiltIn) bi[x[1]] = 1; }
         else if (op == OpEntryPoint && n >= 3 && !entry) entry = x[2];
         i += n; }
-    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) break; const uint32_t *x = code + i;
+    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words || op == 54) break; const uint32_t *x = code + i;
         if (op == OpVariable && n >= 4 && x[2] < bound && x[1] < bound && x[3] == SC_Output && hasloc[x[2]] && !bi[x[2]]) {
             const uint32_t *p = def_of(code, words, x[1]); const uint32_t *d = p ? def_of(code, words, p[3]) : NULL;
             if (d && (d[0] & 0xffff) == OpTypeVector) { ov[x[2]] = 1; pt[x[1]] = 1; any = 1; } }   // vectors only (arrays of them are rare in vertex outputs)
@@ -238,11 +238,13 @@ uint32_t *spv_init_outputs(const uint32_t *code, size_t words, size_t *out_words
         if (op == 54 /* OpFunction */ && n >= 3 && x[2] == entry) in_entry = 1;
         // in the entry function's first block, after its OpVariables: store the default into every user vector output
         if (in_entry && !stored && op != 248 /* OpLabel */ && op != OpVariable && op != 54 && op != 55 /* OpFunctionParameter */ && op != 8 /* OpLine */ && op != 317 /* OpNoLine */) {
-            for (size_t k = 5; k < words;) { uint32_t kn = code[k] >> 16, kop = code[k] & 0xffff; if (!kn || k + kn > words) break; const uint32_t *y = code + k;
+            for (size_t k = 5; k < words;) { uint32_t kn = code[k] >> 16, kop = code[k] & 0xffff; if (!kn || k + kn > words || kop == 54) break; const uint32_t *y = code + k;
                 if (kop == OpVariable && kn >= 4 && y[2] < bound && ov[y[2]]) { const uint32_t *p = def_of(code, words, y[1]);
                     if (p && p[3] < bound && dc[p[3]]) { if (w + 4 > cap) { cap *= 2; o = realloc(o, sizeof(uint32_t) * cap); } o[w++] = 3u << 16 | 62 /* OpStore */; o[w++] = y[2]; o[w++] = dc[p[3]]; } }
                 k += kn; }
             stored = 1;
+            size_t rest = words - i; if (w + rest > cap) { cap = w + rest; o = realloc(o, sizeof(uint32_t) * cap); }   // nothing after changes: the rest in one copy
+            memcpy(o + w, x, 4 * rest); w += rest; break;
         }
         memcpy(o + w, x, 4 * n); w += n; i += n;
     }
@@ -278,7 +280,8 @@ size_t spv_strip_unused(uint32_t *code, size_t words) {
         if (op == 10 && !sg && n >= 2 && (!strncmp((const char *)(x + 1), "SPV_KHR_shader_ballot", 4 * (n - 1)) || !strncmp((const char *)(x + 1), "SPV_KHR_subgroup_vote", 4 * (n - 1)))) drop = 1;
         if (op == 10 /* OpExtension */ && !ilk && n >= 2 && !strncmp((const char *)(x + 1), "SPV_EXT_fragment_shader_interlock", 4 * (n - 1))) drop = 1;
         if (op == OpExecutionMode && n >= 3 && x[2] >= 5366 && x[2] <= 5371 && !ilk) drop = 1;   // the interlock execution modes
-        if (!drop) { memmove(code + w, x, 4 * n); w += n; }
+        if (op == 54 /* OpFunction: nothing past it is dropped */) { if (w != i) memmove(code + w, x, 4 * (words - i)); return w + (words - i); }
+        if (!drop) { if (w != i) memmove(code + w, x, 4 * n); w += n; }
         i += n; }
     return w;
 }
@@ -301,6 +304,7 @@ size_t spv_strip_clipcull(uint32_t *code, size_t words) {
             if (k == ns) { if (ns == MAXS) return words; sid[ns] = x[1]; smask[ns] = sbits[ns][0] = sbits[ns][1] = 0; skeep[ns] = 32; ns++; }
             smask[k] |= 1u << x[2]; sbits[k][x[4] - 3] |= 1u << x[2]; }
         else if (op == OpDecorate && n >= 4 && x[2] == DecBuiltIn) { if (x[3] == 3) var_clip = 1; else if (x[3] == 4) var_cull = 1; }
+        else if (op == 54 /* OpFunction: no decoration after it */ && !ns) return words;
         i += n; }
     if (!ns) return words;
     uint8_t *of = calloc(bound, 1); uint32_t *cv = calloc(bound, 4);   // of: 1 + the struct's index for its pointer types and variables (bit 7: a variable); cv: constants + 1
@@ -338,6 +342,7 @@ size_t spv_strip_clipcull(uint32_t *code, size_t words) {
         if (k >= 0 && op == OpTypeStruct) nn = 2 + skeep[k];
         else if (k >= 0 && n >= 3 && x[2] >= skeep[k]) drop = 1;   // (their member decorations and names)
         if (op == 17 /* OpCapability */ && n == 2 && ((x[1] == 32 && !left_clip) || (x[1] == 33 && !left_cull))) drop = 1;
+        if (op == 54 /* OpFunction: nothing past it changes */) { memmove(code + w, x, 4 * (words - i)); return w + (words - i); }
         if (!drop) { memmove(code + w, x, 4 * nn); code[w] = nn << 16 | op; w += nn; }
         i += n; }
     return w;
@@ -963,6 +968,8 @@ uint32_t *spv_query_lod(const uint32_t *code, size_t words, size_t *out_words) {
            OpImageQueryLod = 105, OpImageQueryLevels = 106, OpConvertSToF = 111, OpConvertUToF = 112, OpFSub = 131, FClamp = 43, CapImageQuery = 50 };
     if (words < 5 || code[0] != 0x07230203u) return NULL;
     uint32_t bound = code[3]; if (!bound || bound > (1u << 22)) return NULL;
+    { int any = 0; for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16; if (!n || i + n > words) return NULL; if ((code[i] & 0xffff) == OpImageQueryLod) { any = 1; break; } i += n; }
+      if (!any) return NULL; }
     uint32_t *ty = calloc(bound, 4), *info = calloc(bound, 4);   // ty: an id's result type (of a sampled image type: its image type); info: 1 f32, 2 / 3 i32 signed / unsigned, image 0x1000 | dim << 4 | arrayed << 2 | ms << 1 | sampled==1, sampled image 0x2000
     if (!ty || !info) { free(ty); free(info); return NULL; }
     size_t first_fn = 0, last_cap = 0; int has_cap = 0, nq = 0; uint32_t f32 = 0, i32 = 0, i32u = 0, glsl = 0;
@@ -988,12 +995,13 @@ uint32_t *spv_query_lod(const uint32_t *code, size_t words, size_t *out_words) {
     uint32_t c0 = next++, c1 = next++;
     o[w++] = 4u << 16 | 43 /* OpConstant */; o[w++] = f32; o[w++] = c0; o[w++] = 0;
     o[w++] = 4u << 16 | 43; o[w++] = f32; o[w++] = c1; o[w++] = 0x3F800000u;
-    int done = 0;
+    int done = 0; size_t rs = first_fn;   // rs: the start of the run not yet copied
     for (size_t i = first_fn; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; const uint32_t *x = code + i;
         if (op == OpImageQueryLod && n == 5 && x[3] < bound) {
             uint32_t sit = ty[x[3]], imt = sit && sit < bound && info[sit] == 0x2000 ? ty[sit] : 0, ii = imt && imt < bound ? info[imt] : 0, dim = ii >> 4 & 0xf;
             if ((ii & 0xf000) == 0x1000 && dim <= 3 && !(ii & 2)) {   // Dim 1D / 2D / 3D / Cube, not multisampled
                 uint32_t q = next++, img = next++, lv = next++, lvf = next++, mx = next++, y = next++, l = next++;
+                memcpy(o + w, code + rs, 4 * (i - rs)); w += i - rs; rs = i + n;
                 memcpy(o + w, x, 4 * n); o[w + 2] = q; w += n;
                 o[w++] = 4u << 16 | OpImage; o[w++] = imt; o[w++] = img; o[w++] = x[3];
                 o[w++] = 4u << 16 | OpImageQueryLevels; o[w++] = it; o[w++] = lv; o[w++] = img;
@@ -1005,7 +1013,8 @@ uint32_t *spv_query_lod(const uint32_t *code, size_t words, size_t *out_words) {
                 i += n; done++; continue;
             }
         }
-        memcpy(o + w, x, 4 * n); w += n; i += n; }
+        i += n; }
+    memcpy(o + w, code + rs, 4 * (words - rs)); w += words - rs;
     free(ty); free(info);
     if (!done) { free(o); return NULL; }
     o[3] = next; *out_words = w; return o;
@@ -1033,8 +1042,11 @@ uint32_t *spv_float_controls(const uint32_t *code, size_t words, size_t *out_wor
     int need_ext = !has_ext && code[1] < 0x10400;   // SPIR-V 1.4 has it in the core
     size_t add = (has_cap ? 0 : 2) + (need_ext ? 1 + extw : 0) + 4 * nep;
     uint32_t *o = malloc(4 * (words + add)); if (!o) return NULL;
-    size_t w = 0, ins_ext = last_ext > last_cap ? last_ext : last_cap;
+    size_t w = 0, ins_ext = last_ext > last_cap ? last_ext : last_cap, end = last_mode;
+    if (end < last_cap) end = last_cap;
+    if (need_ext && end < ins_ext) end = ins_ext;
     for (size_t i = 0; i < words;) {
+        if (i >= end) { memcpy(o + w, code + i, 4 * (words - i)); w += words - i; break; }
         size_t n = i < 5 ? 5 : code[i] >> 16; memcpy(o + w, code + i, 4 * n); w += n; i += n;
         if (i == last_cap && !has_cap) { o[w++] = 2u << 16 | OpCapability; o[w++] = CapSZINP; }
         if (i == ins_ext && need_ext) { o[w++] = (1 + extw) << 16 | OpExtension; memset(o + w, 0, 4 * extw); memcpy(o + w, ext, sizeof ext); w += extw; }
@@ -1050,15 +1062,13 @@ uint32_t *spv_float_controls(const uint32_t *code, size_t words, size_t *out_wor
 uint32_t *spv_nan_minmax(const uint32_t *code, size_t words, size_t *out_words) {
     enum { OpExtInstImport = 11, OpExtInst = 12, FMin = 37, FMax = 40, FClamp = 43, NMin = 79, NMax = 80, NClamp = 81 };
     if (words < 5 || code[0] != 0x07230203u) return NULL;
-    uint32_t glsl = 0; size_t hits = 0;
-    for (size_t i = 5; i < words;) { uint32_t n = code[i] >> 16, op = code[i] & 0xffff; if (!n || i + n > words) return NULL; const uint32_t *x = code + i;
-        if (op == OpExtInstImport && n >= 3 && !strncmp((const char *)(x + 2), "GLSL.std.450", 4 * (n - 2))) glsl = x[1];
-        else if (op == OpExtInst && n >= 5 && glsl && x[3] == glsl && (x[4] == FMin || x[4] == FMax || x[4] == FClamp)) hits++;
-        i += n; }
-    if (!hits) return NULL;
+    uint32_t glsl = 0; size_t hits = 0;   // (the GLSL import comes before any use of it)
     uint32_t *o = malloc(4 * words); if (!o) return NULL; memcpy(o, code, 4 * words);
-    for (size_t i = 5; i < words; i += o[i] >> 16) { uint32_t n = o[i] >> 16, *x = o + i;
-        if ((x[0] & 0xffff) == OpExtInst && n >= 5 && x[3] == glsl) x[4] = x[4] == FMin ? NMin : x[4] == FMax ? NMax : x[4] == FClamp ? NClamp : x[4]; }
+    for (size_t i = 5; i < words;) { uint32_t n = o[i] >> 16, op = o[i] & 0xffff, *x = o + i; if (!n || i + n > words) { free(o); return NULL; }
+        if (op == OpExtInstImport && n >= 3 && !strncmp((const char *)(x + 2), "GLSL.std.450", 4 * (n - 2))) glsl = x[1];
+        else if (op == OpExtInst && n >= 5 && glsl && x[3] == glsl && (x[4] == FMin || x[4] == FMax || x[4] == FClamp)) { hits++; x[4] = x[4] == FMin ? NMin : x[4] == FMax ? NMax : NClamp; }
+        i += n; }
+    if (!hits) { free(o); return NULL; }
     *out_words = words; return o;
 }
 
@@ -1085,16 +1095,17 @@ uint32_t *spv_nan_select(const uint32_t *code, size_t words, size_t *out_words) 
         i += n; }
     if (!hits || !first_fn) { free(nc); return NULL; }
     uint32_t *o = malloc(4 * (words + extra + 2 + 3 * 4)); if (!o) { free(nc); return NULL; }
-    uint32_t next = bound; size_t w = 0;
+    uint32_t next = bound; size_t w = 0, rs = 0;   // rs: the start of the run not yet copied
     for (size_t i = 0; i < words;) {
         size_t n = i < 5 ? 5 : code[i] >> 16; const uint32_t *x = code + i;
         if (i == first_fn) {   // the types the selects need, where the module has none
+            memcpy(o + w, code + rs, 4 * (i - rs)); w += i - rs; rs = i;
             if (!tbool) { tbool = next++; o[w++] = 2u << 16 | OpTypeBool; o[w++] = tbool; }
             for (uint32_t k = 2; k <= 4; k++) if (need[k] && !bvec[k]) { bvec[k] = next++; o[w++] = 4u << 16 | OpTypeVector; o[w++] = bvec[k]; o[w++] = tbool; o[w++] = k; }
         }
-        memcpy(o + w, x, 4 * n);
         if (i >= 5 && (x[0] & 0xffff) == OpExtInst && n >= 7 && NAN_OP(x, n)) {
             uint32_t T = x[1], res = x[2], k = nc[T], B = k == 1 ? tbool : bvec[k], m = next++;
+            memcpy(o + w, code + rs, 4 * (i + n - rs)); w += i + n - rs; rs = i + n; w -= n;
             o[w + 2] = m; w += n;
             #define ISNAN(id, v) (o[w++] = 4u << 16 | OpIsNan, o[w++] = B, o[w++] = (id), o[w++] = (v))
             #define SELECT(id, c, a, b) (o[w++] = 6u << 16 | OpSelect, o[w++] = T, o[w++] = (id), o[w++] = (c), o[w++] = (a), o[w++] = (b))
@@ -1102,8 +1113,9 @@ uint32_t *spv_nan_select(const uint32_t *code, size_t words, size_t *out_words) 
             else { uint32_t na = next++, nb = next++, t = next++; ISNAN(na, x[5]); ISNAN(nb, x[6]); SELECT(t, nb, x[5], m); SELECT(res, na, x[6], t); }
             #undef ISNAN
             #undef SELECT
-        } else w += n;
+        }
         i += n; }
+    memcpy(o + w, code + rs, 4 * (words - rs)); w += words - rs;
     #undef NAN_OP
     free(nc); o[3] = next; *out_words = w; return o;
 }
@@ -1247,14 +1259,17 @@ uint32_t *spv_init_locals(const uint32_t *code, size_t words, size_t *out_words)
         i += n; }
     if (!hits || !first_fn) goto none;
     uint32_t *o = malloc(4 * (words + hits + 3 * ntypes)); if (!o) goto none;
-    uint32_t next = bound; size_t w = 0;
+    uint32_t next = bound; size_t w = 0, rs = 0;   // rs: the start of the run not yet copied
     for (size_t i = 0; i < words;) {
         size_t n = i < 5 ? 5 : code[i] >> 16; const uint32_t *x = code + i;
+        if (i == first_fn) { memcpy(o + w, code + rs, 4 * (i - rs)); w += i - rs; rs = i; }
         if (i == first_fn) for (uint32_t t = 0; t < bound; t++) if (nul[t] == 1) { nul[t] = next++; o[w++] = 3u << 16 | OpConstantNull; o[w++] = t; o[w++] = nul[t]; }
         if (i >= 5 && (x[0] & 0xffff) == OpVariable && n == 4 && x[3] == Function && x[1] < bound && pointee[x[1]] && pointee[x[1]] < bound && nul[pointee[x[1]]] > 1) {
+            memcpy(o + w, code + rs, 4 * (i - rs)); w += i - rs; rs = i + n;
             o[w++] = 5u << 16 | OpVariable; o[w++] = x[1]; o[w++] = x[2]; o[w++] = Function; o[w++] = nul[pointee[x[1]]];
-        } else { memcpy(o + w, x, 4 * n); w += n; }
+        }
         i += n; }
+    memcpy(o + w, code + rs, 4 * (words - rs)); w += words - rs;
     free(pointee); free(nul); o[3] = next; *out_words = w; return o;
 none:
     free(pointee); free(nul); return NULL;
