@@ -58,8 +58,8 @@ if [ ! -f "$JAR" ] || [ ! -x "$BT/aapt2" ]; then
 fi
 
 step "2/8 the engine (libnxnative.so)"
-make -C "$A" -f Makefile.host GAME=$GAME NDK="$NDK" API=$API -j"$(nproc)" lib | tail -1
-cp "$A/out/host-$GAME-vulkan/lib/libnxnative.so" "$LIBS/"
+make -C "$A" -f Makefile.host GAME=$GAME NDK="$NDK" API=$API NATIVE_ONLY=${NATIVE_ONLY:-0} -j"$(nproc)" lib | tail -1   # (NATIVE_ONLY=1: no NVN->Vulkan engine)
+cp "$A/out/host-$GAME-vulkan$([ "${NATIVE_ONLY:-0}" = 1 ] && echo -nat)/lib/libnxnative.so" "$LIBS/"
 
 step "3/8 the shader translator (.NET NativeAOT for Android)"
 rm -f "$LIBS/libnx_extract.so"   # (the NSP / XCI unpacker: no longer in the app, setup takes extracted ExeFS / RomFS folders)
