@@ -780,10 +780,14 @@ void nr_pso_stats(uint64_t *made, uint64_t *ns);   // (gr_exec.c: how much of a 
 void nr_pso_stats(uint64_t *made, uint64_t *ns) { *made = __atomic_load_n(&g_pso_made, __ATOMIC_RELAXED); *ns = __atomic_load_n(&g_pso_ns, __ATOMIC_RELAXED); }
 static VkPipeline nr_pso_find(const nr_pkey *k);
 static __thread nr_pkey t_lastk; static __thread VkPipeline t_lastp; static __thread int t_last_ok; static __thread uint32_t t_last_gen;   // (the last pipeline this thread got: most draws repeat the state before them)
+// draws left out on a drawing thread for want of a pipeline (still being made): the stores-left-out learning (nr_exec.c st_warm) holds while they happen
+static uint64_t g_pso_absent;
+uint64_t nr_pso_absent(void) { return __atomic_load_n(&g_pso_absent, __ATOMIC_RELAXED); }
 VkPipeline nr_pso_get(const nr_pkey *k) {
     uint32_t gen = atomic_load_explicit(&g_pso_evgen, memory_order_acquire);
     if (t_last_ok && t_last_gen == gen && !memcmp(&t_lastk, k, sizeof *k)) return t_lastp;
     VkPipeline r = nr_pso_find(k);
+    if (!r && !t_prewarm) __atomic_add_fetch(&g_pso_absent, 1, __ATOMIC_RELAXED);
     if (r) { t_lastk = *k; t_lastp = r; t_last_ok = 1; t_last_gen = gen; }   // (a pipeline still being made is not remembered: asked again next time)
     return r;
 }

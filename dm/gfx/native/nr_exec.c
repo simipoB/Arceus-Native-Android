@@ -83,6 +83,12 @@ static void pend_drop(void) { memset(P.pc_on, 0, sizeof P.pc_on); P.pds_asp = 0;
 enum { ST_P = 1024, ST_S = 9 };   // (slots 0-7 colour, 8 depth / stencil)
 static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need; } g_st[ST_P][ST_S];
 static int g_pidx; static uint64_t g_st_skipped, g_st_late;
+// Stores left out learn nothing and leave nothing out in a frame where draws were left out for a pipeline still being made, nor in the frame after: those draws'
+//   reads are missing, so a store they need looked unneeded (Arceus 12-08: slow first shader loads -> a target read by a frame-to-frame effect left out -> black field
+//   for good, as the effect kept the garbage). seen then starts again, so a place is left out only after 3 frames with every draw made
+uint64_t nr_pso_absent(void);
+static uint64_t g_st_abs0, g_st_held; static int g_st_calm;
+static int st_warm(void) { return g_st_calm < 1 || nr_pso_absent() != g_st_abs0; }
 static int g_end_line;   // (DM_NR_LOGPASS: the line that ended the pass)
 static void pass_end_(void);
 #define pass_end() (g_end_line = __LINE__, pass_end_())
@@ -142,7 +148,7 @@ static void pass_end_(void) {
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
         x->wr_p = P.pidx + 1; x->wr_s = (uint8_t)s; x->wr_skipped = P.skip[s];
         if (P.pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[P.pidx][s]; uint32_t f = s == 8 ? P.dfmt : P.cfmt[s];
-            if (t->mem != x->mem || t->fmt != f) { t->mem = x->mem; t->fmt = f; t->seen = 1; t->need = 0; } else if (t->seen < 60000) t->seen++; } }
+            if (t->mem != x->mem || t->fmt != f) { t->mem = x->mem; t->fmt = f; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++; } }
     // every so many draws, at a pass's end, the work so far goes to the GPU (DM_NR_SPLIT=<draws>, 0 off): the GPU starts while the rest is translated
     { static long every = -1; static uint64_t at; extern uint64_t g_nr_draws_total; if (every < 0) { const char *x = getenv("DM_NR_SPLIT"); every = x ? atol(x) : 100; }
       if (every > 0 && g_nr_draws_total - at >= (uint64_t)every) { at = g_nr_draws_total; nr_sub_split(); } }
@@ -177,7 +183,8 @@ void nr_exec_frame_end(void) {
     nr_res_frame();   // (resolution scale: DM_NR_RES_SCALE=auto)
     nr_pso_evict();   // (Q_PIPE_KEEP / DM_VK_PIPE_KEEP: pipelines capped, nr_shader.c)
     { static uint64_t fr; if (narrow_on() && ++fr % 1800 == 0) NLOG("barriers: %llu narrow, %llu passes begun again for a vertex-side read", (unsigned long long)g_nnarrow, (unsigned long long)g_nbreak); }
-    static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx);
+    { uint64_t a = nr_pso_absent(); if (a != g_st_abs0) { g_st_calm = 0; g_st_held++; } else if (g_st_calm < 1000) g_st_calm++; g_st_abs0 = a; }
+    static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame; %llu frames held for pipelines being made)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx, (unsigned long long)g_st_held);
     { static int every = -1; if (every < 0) { const char *x = getenv("DM_NR_STLOG"); every = x ? 1 : 0; }   // (DM_NR_STLOG=1: the counts every frame)
       if (every) NLOG("stores left out so far: %llu, needed after all: %llu (%d passes this frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx); }
     g_pidx = 0;
@@ -188,7 +195,7 @@ int nr_st_pass_next(void) { return g_pidx++; }
 int nr_st_skip_at(int pidx, int slot, const nr_img *x, uint32_t fmt) {
     if (!storeskip_on() || pidx < 0 || pidx >= ST_P || slot < 0 || slot >= ST_S || !x) return 0;
     const __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];
-    if (t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need) { g_st_skipped++; return 1; }
+    if (t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm()) { g_st_skipped++; return 1; }
     return 0;
 }
 void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   // (at the pass's end: it drew x in that slot)
@@ -196,12 +203,12 @@ void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   /
     if (!x || pidx < 0 || slot < 0 || slot >= ST_S) return;
     x->wr_p = pidx + 1; x->wr_s = (uint8_t)slot; x->wr_skipped = (uint8_t)skipped;
     if (pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];
-        if (t->mem != x->mem || t->fmt != fmt) { t->mem = x->mem; t->fmt = fmt; t->seen = 1; t->need = 0; } else if (t->seen < 60000) t->seen++; }
+        if (t->mem != x->mem || t->fmt != fmt) { t->mem = x->mem; t->fmt = fmt; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++; }
 }
 static int st_skip(int slot, const nr_img *x, uint32_t fmt) {
     if (!storeskip_on() || P.pidx >= ST_P) return 0;
     const __typeof__(g_st[0][0]) *t = &g_st[P.pidx][slot];
-    return t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need;
+    return t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm();
 }
 static int g_pend_off = -1;
 static uint64_t g_merged;
