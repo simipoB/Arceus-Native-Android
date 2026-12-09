@@ -629,6 +629,10 @@ static void present_cfg(const win_t *o) {
 static int present_itv(const win_t *o) { int c = fps_step_cap(), k = atomic_load(&g_fs_k); if (!c && (vstep_on() || dyn_on())) return k ? k : 1; return c ? (k && fstep_on() ? k : 60 / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
+    // the slot rate set after the first present (Sword / Shield's 120 Hz slots: the fps patch lands after the title's first frames): the tick follows it, else a hold of
+    //   3 / 4 slots was paced as 3 / 4 sixtieths (12-09 S25+: 40 / 30 shown as 20 / 15). DM_PRESENT_HZ still wins
+    { static int fixed = -1; if (fixed < 0) fixed = getenv("DM_PRESENT_HZ") != NULL;
+      if (!fixed && vstep_on() && dm_step_hz > 0 && g_hz != dm_step_hz) { LOG("[nvn] present tick %d -> %d Hz (the frame step's slots)", g_hz, dm_step_hz); g_hz = dm_step_hz; } }
     int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
     if (want != was) {
         atomic_store(&g_game_itv, want);
