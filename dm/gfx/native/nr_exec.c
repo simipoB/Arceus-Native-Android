@@ -81,7 +81,30 @@ static VkClearColorValue clear_color(uint32_t fmt, const float rgba[4]);
 static int pend_any(void) { if (P.pds_asp) return 1; for (int i = 0; i < 8; i++) if (P.pc_on[i]) return 1; return 0; }
 static void pend_drop(void) { memset(P.pc_on, 0, sizeof P.pc_on); P.pds_asp = 0; }
 enum { ST_P = 1024, ST_S = 9 };   // (slots 0-7 colour, 8 depth / stencil)
-static struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need; } g_st[ST_P][ST_S];
+// A place is (the image's memory, the slot, k): the k-th pass this frame drawing into that image. Before 12-09 it was the pass's number in the frame, and passes
+//   that come and go (shadow maps every other frame, empty passes, merges) moved every later pass onto another's place: a store needed by one pass was left out
+//   for another drawing the same image (S25+ Arceus pint2: black frames with garbage strips now and then). k counts only that image's own writers
+typedef struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need, slot, k, used; } st_ent;
+#define STH 16384
+static st_ent g_sth[STH]; static uint64_t g_st_fr = 1, g_st_full;
+static st_ent *st_find(const uint8_t *mem, int slot, int k, int make) {
+    uint32_t h = (uint32_t)(((uintptr_t)mem >> 6) * 0x9e3779b1u) ^ (uint32_t)(slot * 0x85ebca6bu) ^ (uint32_t)(k * 0xc2b2ae35u);
+    for (int i = 0; i < 64; i++) { st_ent *e = &g_sth[(h + i) & (STH - 1)];
+        if (e->used && e->mem == mem && e->slot == slot && e->k == k) return e;
+        if (!e->used) { if (!make) return NULL; *e = (st_ent){ .mem = mem, .slot = (uint8_t)slot, .k = (uint8_t)k, .used = 1 }; return e; } }
+    g_st_full++; return NULL;   // (crowded: not learnt, never left out)
+}
+static int st_k(nr_img *x, int pidx) {   // this pass's k for x (asked again in the same pass, or for a restart at its place: the same k)
+    if (x->st_fr != g_st_fr) { x->st_fr = g_st_fr; x->st_n = 0; x->st_lastp = -2; }
+    if (pidx == x->st_lastp) return x->st_kcur;
+    x->st_lastp = pidx; x->st_kcur = x->st_n; if (x->st_n < 255) x->st_n++; return x->st_kcur;
+}
+static int st_warm(void);
+static void st_count(nr_img *x, int slot, int k, uint32_t fmt) {   // (at a pass's end: it drew x in slot)
+    st_ent *t = st_find(x->mem, slot, k, 1); if (!t) return;
+    if (t->fmt != fmt || !t->seen) { t->fmt = fmt; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++;
+}
+static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt);
 static int g_pidx; static uint64_t g_st_skipped, g_st_late;
 // Stores left out learn nothing and leave nothing out in a frame where draws were left out for a pipeline still being made, nor in the frame after: those draws'
 //   reads are missing, so a store they need looked unneeded (Arceus 12-08: slow first shader loads -> a target read by a frame-to-frame effect left out -> black field
@@ -146,9 +169,8 @@ static void pass_end_(void) {
     if (narrow_on() && !P.stw) { g_bar_pend = 2; for (int s = 0; s < 9; s++) if (P.sx[s]) P.sx[s]->att_gen = g_full_gen; } else bar_full(CB());
     P.open = 0; nr_mw_pass_end(P.sx, P.cfmt, (uint32_t)(g_draws - P.draws0));   // (nr_mali.c: the white-screen check, Q_MALI_WHITE_CHECK)
     for (int s = 0; s < 9; s++) { nr_img *x = P.sx[s]; if (!x) continue;   // (this pass drew them: their writer now, and what is known about its place)
-        x->wr_p = P.pidx + 1; x->wr_s = (uint8_t)s; x->wr_skipped = P.skip[s];
-        if (P.pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[P.pidx][s]; uint32_t f = s == 8 ? P.dfmt : P.cfmt[s];
-            if (t->mem != x->mem || t->fmt != f) { t->mem = x->mem; t->fmt = f; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++; } }
+        x->wr_p = P.pidx + 1; x->wr_s = (uint8_t)s; x->wr_skipped = P.skip[s]; x->wr_k = (uint8_t)st_k(x, P.pidx);
+        st_count(x, s, x->wr_k, s == 8 ? P.dfmt : P.cfmt[s]); }
     // every so many draws, at a pass's end, the work so far goes to the GPU (DM_NR_SPLIT=<draws>, 0 off): the GPU starts while the rest is translated
     { static long every = -1; static uint64_t at; extern uint64_t g_nr_draws_total; if (every < 0) { const char *x = getenv("DM_NR_SPLIT"); every = x ? atol(x) : 100; }
       if (every > 0 && g_nr_draws_total - at >= (uint64_t)every) { at = g_nr_draws_total; nr_sub_split(); } }
@@ -172,8 +194,8 @@ static int clear_whole(void) {   // the scissor (if any) covers the whole target
 // (sampled, copied, loaded by a later pass, shown) marks it needed for good. A place seen 3 frames with the same image and never needed is left out. DM_NR_NOSTORESKIP=1: never
 static int storeskip_on(void) { static int v = -1; if (v < 0) { const char *x = getenv("DM_NR_NOSTORESKIP"); v = !(x && strcmp(x, "0")); } return v; }
 void nr_img_read(nr_img *x) {
-    if (!x || !x->wr_p) return; int p = x->wr_p - 1, s = x->wr_s;
-    if (p < ST_P && s < ST_S && !g_st[p][s].need) { g_st[p][s].need = 1; if (x->wr_skipped) { g_st_late++; NRED_ONCE(132, "a store left out was needed after all (pass %d slot %d): kept from now on", p, s); } }
+    if (!x || !x->wr_p) return; int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x->mem, s, x->wr_k, 0) : NULL;
+    if (t && !t->need) { t->need = 1; if (x->wr_skipped) { g_st_late++; NRED_ONCE(132, "a store left out was needed after all (pass %d slot %d, the image's pass %d this frame): kept from now on", p, s, x->wr_k); } }
     x->wr_skipped = 0;
 }
 void nr_img_overwritten(nr_img *x) { if (!x) return; nr_img_read(x); x->wr_p = 0; x->sgsr_ok = 0; }
@@ -182,6 +204,7 @@ void nr_exec_frame_end(void) {
     { void nr_gpu_floor_beat(void); nr_gpu_floor_beat(); }   // (DM_NR_GPU_FLOOR=1: nr_gpufloor.c, peanuts-native's clock floor)
     nr_res_frame();   // (resolution scale: DM_NR_RES_SCALE=auto)
     nr_pso_evict();   // (Q_PIPE_KEEP / DM_VK_PIPE_KEEP: pipelines capped, nr_shader.c)
+    g_st_fr++;   // (stores left out: each image's passes counted from 0 again)
     { static uint64_t fr; if (narrow_on() && ++fr % 1800 == 0) NLOG("barriers: %llu narrow, %llu passes begun again for a vertex-side read", (unsigned long long)g_nnarrow, (unsigned long long)g_nbreak); }
     { uint64_t a = nr_pso_absent(); if (a != g_st_abs0) { g_st_calm = 0; g_st_held++; } else if (g_st_calm < 1000) g_st_calm++; g_st_abs0 = a; }
     static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame; %llu frames held for pipelines being made)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx, (unsigned long long)g_st_held);
@@ -194,21 +217,22 @@ void nr_exec_frame_end(void) {
 int nr_st_pass_next(void) { return g_pidx++; }
 int nr_st_skip_at(int pidx, int slot, const nr_img *x, uint32_t fmt) {
     if (!storeskip_on() || pidx < 0 || pidx >= ST_P || slot < 0 || slot >= ST_S || !x) return 0;
-    const __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];
-    if (t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm()) { g_st_skipped++; return 1; }
+    if (st_left_out((nr_img *)x, slot, pidx, fmt)) { g_st_skipped++; return 1; }
     return 0;
 }
 void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   // (at the pass's end: it drew x in that slot)
     if (x && pidx < 0) { x->wr_p = 0; x->wr_skipped = 0; return; }   // (a pass with no place (gr: a shadow map): nothing of its drawing tracked)
     if (!x || pidx < 0 || slot < 0 || slot >= ST_S) return;
-    x->wr_p = pidx + 1; x->wr_s = (uint8_t)slot; x->wr_skipped = (uint8_t)skipped;
-    if (pidx < ST_P) { __typeof__(g_st[0][0]) *t = &g_st[pidx][slot];
-        if (t->mem != x->mem || t->fmt != fmt) { t->mem = x->mem; t->fmt = fmt; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++; }
+    x->wr_p = pidx + 1; x->wr_s = (uint8_t)slot; x->wr_skipped = (uint8_t)skipped; x->wr_k = (uint8_t)st_k(x, pidx);
+    st_count(x, slot, x->wr_k, fmt);
+}
+static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt) {
+    int k = st_k(x, pidx); const st_ent *t = st_find(x->mem, slot, k, 0);
+    return t && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm();
 }
 static int st_skip(int slot, const nr_img *x, uint32_t fmt) {
-    if (!storeskip_on() || P.pidx >= ST_P) return 0;
-    const __typeof__(g_st[0][0]) *t = &g_st[P.pidx][slot];
-    return t->mem == x->mem && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm();
+    if (!storeskip_on()) return 0;
+    return st_left_out((nr_img *)x, slot, P.pidx, fmt);
 }
 static int g_pend_off = -1;
 static uint64_t g_merged;
