@@ -56,7 +56,7 @@ VPX_OBJ = $(patsubst $(VPX)/%.c,$(OUT)/vpx/%.o,$(sort $(shell find $(VPX) -name 
 
 $(OUT)/dmhost: $(OBJ) $(OUT)/libvpx.a
 	$(CC) -o $@ $(OBJ) $(OUT)/libvpx.a -lm -ldl -llog -lz -laaudio -lmediandk $(if $(filter vulkan,$(GFX)),-lvulkan -landroid) -Wl,-z,max-page-size=16384
-$(GAME_H): $(wildcard ../games/*/game.tsv) ../games/game.py   # (every profile: the header lists the games one engine runs, DM_GAME_FAMILY)
+$(GAME_H): $(wildcard ../games/*/game.tsv) $(wildcard ../games/*/dmsh_chain.h) ../games/game.py   # (every profile: the header lists the games one engine runs, DM_GAME_FAMILY; dmsh_chain.h too: nr_shader.c compiles the chain in, and a new chain once left the old one in the build, 12-10 Shield flat blue)
 	@mkdir -p $(dir $@); python3 ../games/game.py header $(GAME) $@
 $(OUT)/obj/%.o: ../%.c $(GAME_H) $(wildcard compat/*.h compat/*/*.h)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -c $< -o $@
