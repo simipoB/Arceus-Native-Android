@@ -19,7 +19,7 @@ void nr_set_tex_pool_n(int n) { N.tex_pool_n = n; }
 // lower-left origin, through a swapchain format of the same sRGB-ness so its bytes reach the screen as they are ----------
 void *front_metal_layer(void) __attribute__((weak));   // the app's window (Android: its ANativeWindow), NULL while there is none
 enum { SC_MAX = 32, NSLOT = 3 };
-static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_MAX]; uint32_t n; VkFormat fmt; VkExtent2D ext, lext; int rot; int srgb;
+static struct { void *win; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[SC_MAX]; uint32_t n; VkFormat fmt; VkExtent2D ext, lext; uint32_t ww, wh; int rot; int srgb;
                 VkSemaphore acq[NSLOT], acqx[NSLOT][3], done[SC_MAX]; VkFence fence[NSLOT]; VkCommandPool pool; VkCommandBuffer cb[NSLOT]; uint32_t slot; } W;
 int nr_sc_rot(void) { return W.rot; }
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
@@ -70,6 +70,7 @@ static int swap_make_now(void *win, int srgb) {
     W.ext = caps.currentExtent;
 #ifdef __ANDROID__
     if (W.ext.width == 0xffffffffu || 1) { W.ext.width = (uint32_t)ANativeWindow_getWidth((ANativeWindow *)win); W.ext.height = (uint32_t)ANativeWindow_getHeight((ANativeWindow *)win); }
+    W.ww = W.ext.width; W.wh = W.ext.height;   // (the window's size the swapchain was made for: present_body remakes it when the window changes size)
 #endif
     // DM_NR_SC_LIMIT=<lines> (opt-in until checked on phones): a window taller than that (a 1440p panel) gets a swapchain that size and the display scales it
     //   up (Android's swapchain scales to the window): no full-panel write each frame, and the game's 3D is never above 1080p anyway
@@ -398,6 +399,12 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
     pthread_mutex_lock(&g_wmu);
     if (present_thread_on() && present_lost_take()) sc_drop();   // (a present found the swapchain out of date: remade below)
     if (W.sc && (W.win != win || W.srgb != srgb)) sc_drop();
+#ifdef __ANDROID__
+    // The window changed size under the same swapchain: back from a portrait home screen, the window is made portrait and then turns landscape. Android scales
+    //   the old swapchain into it and reports nothing (no OUT_OF_DATE), so the game and the touch controls were drawn squeezed into a strip (S25+ 12-10)
+    if (W.sc) { int32_t ww = ANativeWindow_getWidth((ANativeWindow *)win), wh = ANativeWindow_getHeight((ANativeWindow *)win);
+        if (ww > 0 && wh > 0 && ((uint32_t)ww != W.ww || (uint32_t)wh != W.wh)) { NLOG("window: %ux%u -> %dx%d: swapchain made again", W.ww, W.wh, ww, wh); sc_drop(); } }
+#endif
     if (!W.sc && !swap_job(1, win, srgb)) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     uint32_t s = W.slot; W.slot = (W.slot + 1) % NSLOT;
     nrv.vkWaitForFences(N.dev, 1, &W.fence[s], VK_TRUE, UINT64_MAX);
