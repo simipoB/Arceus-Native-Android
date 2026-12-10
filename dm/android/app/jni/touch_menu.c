@@ -696,7 +696,9 @@ static void *watch_main(void *a) {
     return NULL;
 }
 void touch_menu_discover_start(void) {}   // (discovery is for the games without touch_menu)
+int touch_gestures_on(void);   // touch_ui.c (DM_TOUCH_GESTURES)
 int touch_menu_active(void) {
+    if (!touch_gestures_on()) return 0;   // (gestures off: no menu taps, no watcher scanning the game's memory, Arceus #135)
     static int started; if (!started) { started = 1; pthread_t t; if (!pthread_create(&t, NULL, watch_main, NULL)) pthread_detach(t); }
     return atomic_load(&g_menu);
 }
@@ -767,6 +769,7 @@ static void *scroll_main(void *a) { prctl(PR_SET_NAME, "dm-scroll", 0, 0, 0);
     return NULL;
 }
 void touch_menu_drag_rate(float r) {
+    if (!touch_gestures_on()) return;
     int m = (int)(r * 1000); if (m > 1000) m = 1000; if (m < -1000) m = -1000;
     static _Atomic int started; if (m && !atomic_exchange(&started, 1)) { pthread_t t; if (!pthread_create(&t, NULL, scroll_main, NULL)) pthread_detach(t); }
     atomic_store(&g_rate, m); touch_menu_drag(m != 0);
@@ -792,11 +795,13 @@ static void driver_start_locked(void) { if (!g_started) { pthread_t t; if (!pthr
 } }
 // a swipe on the open menu: D-pad steps (right / down; negative = left / up), in place of any still waiting, to the driver thread
 void touch_menu_scroll(int right, int down) {
+    if (!touch_gestures_on()) return;
     pthread_mutex_lock(&g_mu); driver_start_locked(); g_sx = right; g_sy = down; pthread_cond_signal(&g_cv); pthread_mutex_unlock(&g_mu);
     fprintf(stderr, "[touch-menu] swipe: %d right, %d down\n", right, down);
 }
 // a quick tap at screen point (x, y) of a w x h window showing the game picture where the presentation puts it (nvn_ovl.h dm_picture_box): to the driver thread
 void touch_menu_tap(float x, float y, float w, float h) {
+    if (!touch_gestures_on()) return;
     int32_t box[4]; dm_picture_box((int32_t)w, (int32_t)h, 1920, 1080, box);
     float lx = (x - box[0]) / box[2] * 1920 - 960, ly = 540 - (y - box[1]) / box[3] * 1080;
     if (lx < -960 || lx > 960 || ly < -540 || ly > 540) return;

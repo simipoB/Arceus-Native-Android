@@ -51,6 +51,7 @@ static int g_edit;   // the layout editor is on (touch_ui_event, front_overlay)
 //   (players opened menus by accident while turning the camera, Arceus-Native-Android#5). Menus already open still take taps and swipes. -1: not read yet
 static int g_field_gest = -1;
 static int field_gest(void) { if (g_field_gest < 0) { const char *e = getenv("DM_TOUCH_GESTURES"); g_field_gest = !(e && !strcmp(e, "off")); } return g_field_gest; }
+int touch_gestures_on(void) { return field_gest(); }   // (touch_menu.c: with gestures off the menu taps and their scans are off too, Arceus #135)
 static double g_touch_t; static double g_two_t, g_tap_mute;   // two-finger tap: when the second finger landed; single taps ignored until g_tap_mute
 int touch_menu_active(void);   // touch_menu.c: one of the game's menus shows
 int touch_menu_map(void);   // touch_menu.c: the map is open (a drag pans it, a pinch zooms)
