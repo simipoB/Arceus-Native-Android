@@ -164,7 +164,7 @@ static void layout(float w, float h) {
     { float k = size_k(); if (k != 1.0f) for (int c = 0; c < NCTL; c++) if (c != C_CAM && c != C_SEL && c != C_BACK) {
         g_c[c].r *= k; g_c[c].cx = clampf(g_c[c].cx, g_c[c].r, w - g_c[c].r); g_c[c].cy = clampf(g_c[c].cy, g_c[c].r, h - g_c[c].r); } }
     if (!l3r3_on()) g_c[C_L3].shown = g_c[C_R3].shown = 0;   // (an option, off by default: the layout editor's own choice only counts while it is on)
-    if (float_on()) g_c[C_RSTICK].shown = g_c[C_R3].shown = 0;   // (floating: the right half drags the camera; R3 went with the stick it sat on)
+    if (float_on()) g_c[C_RSTICK].shown = 0;   // (floating: the right half drags the camera; R3 stays where the stick was, when L3 / R3 are on: it vanished, Galar #410)
     { int rs_off(void); if (rs_off()) g_c[C_RSTICK].shown = g_c[C_R3].shown = 0; }   // (DM_TOUCH_RSTICK=off: the right stick hidden, whatever the saved layout says)
     if (!g_stick_on) { g_stick_x = g_knob_x = g_c[C_STICK].cx; g_stick_y = g_knob_y = g_c[C_STICK].cy; }
 }
@@ -430,13 +430,15 @@ static struct { int c, active; float d0, r0; } g_pinch;
 //   on the control itself, which small ones (− + ☰, L3 / R3) do not leave room for; and a finger resting on + for 2 s resets the whole layout
 static int g_sel = -1;
 static int g_last_tap_c = -1; static double g_last_tap_t;
-static int edit_hit(float x, float y) {   // the smallest control (shown or not) under the finger
-    int best = -1; float br = 1e9f;
-    for (int c = 0; c < NCTL; c++) { if (c == C_CAM || ctl_off(c) || (!g_c[c].shown && !g_ov[c].set && c != C_STICK)) continue;
-        if (c == C_BACK || c == C_SEL) continue;   // (placed by the game's own list / HUD: not the player's to move)
-        if (GESTURES_ON && !g_c[c].shown && !g_ov[c].set && c != C_PLUS && c != C_MINUS && c != C_MENU) continue;
-        float dx = x - g_c[c].cx, dy = y - g_c[c].cy, r = g_c[c].r * 1.2f; if (dx * dx + dy * dy <= r * r && g_c[c].r < br) { br = g_c[c].r; best = c; } }
-    return best;
+static int edit_hit(float x, float y) {   // the smallest control under the finger: a shown one first, else a hidden one (a double tap shows it: ZL / ZR in Sword /
+    //   Shield are hidden by default and could not be brought back, Galar #410)
+    for (int pass = 0; pass < 2; pass++) { int best = -1; float br = 1e9f;
+        for (int c = 0; c < NCTL; c++) { if (c == C_CAM || ctl_off(c)) continue;
+            if (c == C_BACK || c == C_SEL) continue;   // (placed by the game's own list / HUD: not the player's to move)
+            int shown = g_c[c].shown || g_ov[c].set || c == C_STICK; if (pass == 0 ? !shown : shown) continue;
+            float dx = x - g_c[c].cx, dy = y - g_c[c].cy, r = g_c[c].r * 1.2f; if (dx * dx + dy * dy <= r * r && g_c[c].r < br) { br = g_c[c].r; best = c; } }
+        if (best >= 0) return best; }
+    return -1;
 }
 static void edit_store(int c) { g_ov[c].set = 1; g_ov[c].fx = g_c[c].cx / g_w; g_ov[c].fy = g_c[c].cy / g_h; g_ov[c].fr = g_c[c].r / size_k() / g_h; g_ov[c].shown = g_c[c].shown; }
 static void edit_event(const AInputEvent *e) {

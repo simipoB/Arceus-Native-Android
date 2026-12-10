@@ -222,6 +222,11 @@ HLE_FORCE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", "UTC calendar
 // (a game's local timestamps were off by the time zone's offset). The SDK on a real Switch converts by the system time zone, so only following the host system time zone here is consistent;
 // the host TZ normally = the system time zone, and is pinned to UTC only for deterministic comparison with DM_FIXED_TIME (main.c). The struct tm layout is the same on both sides (9 ints, long offset, time zone name pointer).
 // gmtime / gmtime_r / timegm are UTC anyway and are not taken over. The same-named pass-through entries in hle_table.c only take effect when the symbol has no definition (the SDK defines them), hence HLE_FORCE
-HLE_FORCE("localtime", "local time → host localtime (follows the system time zone)", struct tm *, h_localtime, const int64_t *t) { time_t v = (time_t)*t; return localtime(&v); }
-HLE_FORCE("localtime_r", "local time → host localtime_r (follows the system time zone)", struct tm *, h_localtime_r, const int64_t *t, struct tm *out) { time_t v = (time_t)*t; return localtime_r(&v, out); }
-HLE_FORCE("mktime", "local calendar → absolute seconds, host mktime (follows the system time zone)", int64_t, h_mktime, struct tm *tm) { return (int64_t)mktime(tm); }
+// The Pokémon games keep their clock as "local seconds" (the local calendar turned into seconds with the GMT rule, above) and break it into hours with the C library's
+//   localtime_r (Sword / Shield main+0xf29b00, the day = those seconds / 86400 at main+0xf29b30): the SDK's own C library works in UTC, so that gives the local hour.
+//   Following the phone's zone here took the offset off twice: a phone at UTC-3 showed 19:51 at 22:51 (Galar #421). UTC, as on the Switch; DM_LIBC_LOCALTIME=host: the
+//   phone's zone, as before 1.1
+static int libc_host_tz(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_LIBC_LOCALTIME"); v = e && !strcmp(e, "host"); } return v; }
+HLE_FORCE("localtime", "local time → UTC, as the SDK's own C library (DM_LIBC_LOCALTIME=host: the phone's zone)", struct tm *, h_localtime, const int64_t *t) { time_t v = (time_t)*t; return libc_host_tz() ? localtime(&v) : gmtime(&v); }
+HLE_FORCE("localtime_r", "local time → UTC, as the SDK's own C library (DM_LIBC_LOCALTIME=host: the phone's zone)", struct tm *, h_localtime_r, const int64_t *t, struct tm *out) { time_t v = (time_t)*t; return libc_host_tz() ? localtime_r(&v, out) : gmtime_r(&v, out); }
+HLE_FORCE("mktime", "local calendar → seconds as UTC, as the SDK's own C library (DM_LIBC_LOCALTIME=host: the phone's zone)", int64_t, h_mktime, struct tm *tm) { return libc_host_tz() ? (int64_t)mktime(tm) : (int64_t)timegm(tm); }
