@@ -1050,7 +1050,8 @@ static int emg_init(void) {
     return g_emg_used && g_emg_run;
 }
 static void *emg_alloc(uint64_t size, uint64_t align, int *got) {
-    *got = 0; if (!g_emg || !size || size > GFL_EMG_SIZE / 4) return NULL;
+    *got = 0; if (!g_emg || size > GFL_EMG_SIZE / 4) return NULL;
+    if (!size) size = 1;   // (a 0-byte request gets a page of its own, as a real allocator gives a unique pointer: NULL there crashed the game, #392)
     size_t np = (size_t)((size + g_emg_pg - 1) / g_emg_pg), step = align > g_emg_pg ? (size_t)(align / g_emg_pg) : 1; void *r = NULL;
     pthread_mutex_lock(&g_emg_mu);
     for (int pass = 0; pass < 2 && !r; pass++) {   // next fit from where the last block ended, then once from the start

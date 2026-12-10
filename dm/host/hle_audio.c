@@ -90,9 +90,15 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
             if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); }
             memset(dst, 0, n); break; }
         gbuf *b = a->q[qh & (QMAX - 1)];
+        // a buffer with no memory, an impossible size, or read past its end (Arceus #148: memcpy from a wild pointer on the audio thread, PanVK G720): silence for
+        //   it, and it goes back to the game as played. (Not a check of the address range: the host's own renderer plays from host memory)
+        { int bad = (uintptr_t)b->ptr < 0x10000 || b->size > (64u << 20) || a->pos > b->size;
+          if (bad) { static int said; if (!said++) LOG("[RED] audio: a buffer at %p (%llu bytes, at %llu) is not in the game's memory: played as silence", b->ptr, (unsigned long long)b->size, (unsigned long long)a->pos);
+              uint64_t k0 = b->size > a->pos ? b->size - a->pos : 0; if (k0 > n) k0 = n; memset(dst, 0, k0); dst += k0; n -= k0; a->pos = b->size; goto done_buf; } }
         uint64_t k = b->size - a->pos; if (k > n) k = n;
         memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
         dst += k; n -= k; a->pos += k;
+        done_buf:
         if (a->pos >= b->size) {
             uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
             uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);
