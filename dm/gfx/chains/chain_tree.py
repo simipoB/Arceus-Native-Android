@@ -25,6 +25,9 @@ PARTS = ['gfx/tools', 'ios/tools', 'third_party/ryujinx', 'android/xlate_aot']
 GENS = {
     'pre-fmz': 'the translator before chain 2026-11-13 (Galar Native v0.8x): no FMZ in Ryujinx InstEmitFloatArithmetic.cs, the else-if fold in AstOptimizer.cs, '
                'XLATE_DEBUG 1 by default (dmsh_chain.py / dmsh_build.py), Program.cs without the DebugMode retry; Arceus Native and Paldea Native ship it',
+    's2-ampere': 'the live tools with a Program.cs for Switch 2 (Ampere, arch sm86) programs: jobs may carry arch / nvn2_cs / stage_memory / stage_input_words, '
+                 'c1 size answered, the drawp and 128-lane subgroup answers of pre-fmz-drawp-sg, the softfloat64 retry falls back to DebugMode; '
+                 'not shipped yet, no profile uses it (Z-A Switch 2 work), so its files may still change',
 }
 
 
