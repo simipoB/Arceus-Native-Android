@@ -160,8 +160,10 @@ static int shadow_target(const p_set_rt *rt) {   // (a depth-only format, as sha
 }
 // A reflection cube (Sword / Shield: two 128 x 128 cubes, each face's 8 levels filtered in a pass each, and two small ones, 108 of route 4's 185 target sets a
 //   frame; Legends: Arceus a 64 x 64 one, its six faces at once with 46 draws): every colour target the same square 2D array or cube texture of six layers (a
-//   multiple), 256 or under, any depth of its size. Skipped with the shadow maps (DM_GR_PROBE_HALF=0: never); its key is its texture
-static int probe_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_GR_PROBE_HALF"); m = !(e && !strcmp(e, "0")); } return m; }
+//   multiple), 256 or under, any depth of its size. Skipped with the shadow maps only with DM_GR_PROBE_HALF=1; its key is its texture
+// Legends: Arceus off unless DM_GR_PROBE_HALF=1: its cube is not drawn whole each frame, and one held back a frame left sky-coloured (cyan) streaks on rock
+//   edges in the fields (S25+, 12-09)
+static int probe_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("DM_GR_PROBE_HALF"); m = e && !strcmp(e, "1"); } return m; }
 static const void *probe_target(const p_set_rt *rt) {
     const tex_t *t = NULL; if (!probe_mode() || rt->n <= 0) return NULL;
     for (int i = 0; i < rt->n && i < 8; i++) { const tex_t *c = rt->color[i]; if (!c) continue;
