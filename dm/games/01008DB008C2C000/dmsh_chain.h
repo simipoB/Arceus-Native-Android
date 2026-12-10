@@ -1,2 +1,2 @@
-// Generated file (dm/gfx/tools/dmsh_chain.py --header, game 0100ABF008968000): the B shader library translation chain version this source tree expects (default options); the host loads only <library dir>/b-<V>/
-#define DMSH_CHAIN "bc2f6b2e5f0d"
+// Generated file (dm/gfx/tools/dmsh_chain.py --header, game 01008DB008C2C000): the B shader library translation chain version this source tree expects (default options); the host loads only <library dir>/b-<V>/
+#define DMSH_CHAIN "83587cfdf9b0"
