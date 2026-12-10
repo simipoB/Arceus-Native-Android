@@ -45,5 +45,12 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         VertexIndex,
         ViewportIndex,
         ViewportMask,
+        // nxnative (Ampere frontend, ported from seedds/nxnative): at the end, so the others keep their numbers
+        HelperInvocation,
+        BaryCoord,          // the pixel's barycentric coordinates, perspective (a[0x3b4]) and screen-linear (a[0x3a8])
+        BaryCoordNoPersp,
+        // a user attribute at one of the triangle's three vertices, as Ampere's LDTRAM reads it (InstEmitAmpereMem ALdTram); the location is the attribute's location x 3 + the vertex
+        UserDefinedPerVertex,
+        SampleId,
     }
 }

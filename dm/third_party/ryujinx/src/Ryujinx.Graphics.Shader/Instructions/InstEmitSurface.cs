@@ -19,6 +19,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitSuatom(
                 context,
                 op.Dim,
+                0,
                 op.Op,
                 op.Size,
                 0,
@@ -38,6 +39,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitSuatom(
                 context,
                 op.Dim,
+                0,
                 op.Op,
                 op.Size,
                 op.TidB,
@@ -57,6 +59,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitSuatom(
                 context,
                 op.Dim,
+                0,
                 op.Op,
                 op.Size,
                 0,
@@ -77,6 +80,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 context,
                 op.Dim,
                 0,
+                0,
                 op.Size,
                 0,
                 op.SrcA,
@@ -95,6 +99,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitSuatom(
                 context,
                 op.Dim,
+                0,
                 0,
                 op.Size,
                 op.TidB,
@@ -139,14 +144,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             InstSuredB op = context.GetOp<InstSuredB>();
 
-            EmitSured(context, op.Dim, op.Op, op.Size, 0, op.SrcA, op.Dest, op.SrcC, op.Ba, isBindless: true);
+            EmitSured(context, op.Dim, 0, op.Op, op.Size, 0, op.SrcA, op.Dest, op.SrcC, op.Ba, isBindless: true);
         }
 
         public static void Sured(EmitterContext context)
         {
             InstSured op = context.GetOp<InstSured>();
 
-            EmitSured(context, op.Dim, op.Op, op.Size, op.TidB, op.SrcA, op.Dest, 0, op.Ba, isBindless: false);
+            EmitSured(context, op.Dim, 0, op.Op, op.Size, op.TidB, op.SrcA, op.Dest, 0, op.Ba, isBindless: false);
         }
 
         public static void SustDB(EmitterContext context)
@@ -177,9 +182,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitSust(context, op.CacheOp, op.Dim, 0, op.TidB, op.Rgba, op.SrcA, op.Dest, 0, useComponents: true, false, isBindless: false);
         }
 
+        // nxnative (Ampere frontend, ported from seedds/nxnative): an atomic on an image whose handle the game keeps in its own uniform buffer (Unreal Engine 5.4 on the Switch 2:
+        // every image is in c[3]): no descriptor to ask at build time, so the instruction's size says
+        private static TextureFormat UniformHandleAtomicFormat(SuatomSize size)
+        {
+            return size is SuatomSize.S32 or SuatomSize.Sd32 ? TextureFormat.R32Sint : TextureFormat.R32Uint;
+        }
+
+        // clamp: the surface instruction's out-of-bounds policy, which upstream carries for its Metal image atomics; unused here.
+        // hasPredicateResult, cbufSlot: the Ampere frontend's (a handle in a uniform buffer slot other than the driver's)
         private static void EmitSuatom(
             EmitterContext context,
             SuDim dimensions,
+            Clamp clamp,
             SuatomOp atomicOp,
             SuatomSize size,
             int imm,
@@ -189,7 +204,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int dest,
             bool byteAddress,
             bool isBindless,
-            bool compareAndSwap)
+            bool compareAndSwap,
+            bool hasPredicateResult = false,
+            int cbufSlot = TextureOperation.DefaultCbufSlot)
         {
             SamplerType type = ConvertSamplerType(dimensions);
 
@@ -259,7 +276,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // TODO: FP and 64-bit formats.
             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
-                ? (isBindless ? TextureFormat.Unknown : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm))
+                ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm)))
                 : GetTextureFormat(size);
 
             if (compareAndSwap)
@@ -283,7 +300,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 type,
                 format,
                 flags,
-                TextureOperation.DefaultCbufSlot,
+                cbufSlot,
                 imm);
 
             Operand res = context.ImageAtomic(type, format, flags, setAndBinding, sources);
@@ -303,7 +320,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int srcC,
             bool useComponents,
             bool byteAddress,
-            bool isBindless)
+            bool isBindless,
+            int cbufSlot = TextureOperation.DefaultCbufSlot,
+            RegisterType handleType = RegisterType.Gpr)
         {
             if (srcB == RegisterConsts.RegisterZeroIndex)
             {
@@ -332,7 +351,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(context.Copy(Register(srcC, handleType)));
             }
 
             int coordsCount = type.Dimensions;
@@ -387,14 +406,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     Array.Resize(ref dests, outputIndex);
                 }
 
-                TextureFormat format = isBindless ? TextureFormat.Unknown : ShaderProperties.GetTextureFormat(context.TranslatorContext.GpuAccessor, handle);
+                TextureFormat format = isBindless ? TextureFormat.Unknown : ShaderProperties.GetTextureFormat(context.TranslatorContext.GpuAccessor, handle, cbufSlot);
 
                 SetBindingPair setAndBinding = isBindless ? default : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.ImageLoad,
                     type,
                     format,
                     flags,
-                    TextureOperation.DefaultCbufSlot,
+                    cbufSlot,
                     handle);
 
                 context.ImageLoad(type, format, flags, setAndBinding, (int)componentMask, dests, sources);
@@ -437,7 +456,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     type,
                     format,
                     flags,
-                    TextureOperation.DefaultCbufSlot,
+                    cbufSlot,
                     handle);
 
                 context.ImageLoad(type, format, flags, setAndBinding, compMask, dests, sources);
@@ -463,6 +482,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         private static void EmitSured(
             EmitterContext context,
             SuDim dimensions,
+            Clamp clamp,
             RedOp atomicOp,
             SuatomSize size,
             int imm,
@@ -470,7 +490,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int srcB,
             int srcC,
             bool byteAddress,
-            bool isBindless)
+            bool isBindless,
+            int cbufSlot = TextureOperation.DefaultCbufSlot)
         {
             SamplerType type = ConvertSamplerType(dimensions);
 
@@ -538,7 +559,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             // TODO: FP and 64-bit formats.
             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
-                ? (isBindless ? TextureFormat.Unknown : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm))
+                ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm)))
                 : GetTextureFormat(size);
 
             sourcesList.Add(Rb());
@@ -557,7 +578,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 type,
                 format,
                 flags,
-                TextureOperation.DefaultCbufSlot,
+                cbufSlot,
                 imm);
 
             context.ImageAtomic(type, format, flags, setAndBinding, sources);
@@ -575,7 +596,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int srcC,
             bool useComponents,
             bool byteAddress,
-            bool isBindless)
+            bool isBindless,
+            int cbufSlot = TextureOperation.DefaultCbufSlot,
+            TextureFormat? forcedFormat = null,
+            RegisterType handleType = RegisterType.Gpr)
         {
             SamplerType type = ConvertSamplerType(dimensions);
 
@@ -609,7 +633,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(context.Copy(Register(srcC, handleType)));
             }
 
             int coordsCount = type.Dimensions;
@@ -646,7 +670,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (!isBindless)
                 {
-                    format = ShaderProperties.GetTextureFormat(context.TranslatorContext.GpuAccessor, imm);
+                    format = forcedFormat ?? ShaderProperties.GetTextureFormat(context.TranslatorContext.GpuAccessor, imm, cbufSlot);
                 }
             }
             else
@@ -684,7 +708,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 type,
                 format,
                 flags,
-                TextureOperation.DefaultCbufSlot,
+                cbufSlot,
                 handle);
 
             context.ImageStore(type, format, flags, setAndBinding, sources);

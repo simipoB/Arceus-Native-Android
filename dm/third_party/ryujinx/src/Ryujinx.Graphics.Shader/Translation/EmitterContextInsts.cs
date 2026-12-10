@@ -121,6 +121,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             return dest;
         }
 
+        // nxnative: a barrier for the lanes of one subgroup (SPIR-V OpControlBarrier with subgroup scope)
+        public static Operand SubgroupBarrier(this EmitterContext context)
+        {
+            return context.Add(Instruction.SubgroupBarrier);
+        }
+
         public static Operand Barrier(this EmitterContext context)
         {
             return context.Add(Instruction.Barrier);
@@ -421,6 +427,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             return fpType == Instruction.FP64
                 ? context.Add(fpType | Instruction.Clamp, Local(), a, context.PackDouble2x32(0.0), context.PackDouble2x32(1.0))
                 : context.Add(fpType | Instruction.Clamp, Local(), a, ConstF(0), ConstF(1));
+        }
+
+        // nxnative: Ampere MUFU.TANH
+        public static Operand FPHyperbolicTangent(this EmitterContext context, Operand a)
+        {
+            return context.Add(Instruction.FP32 | Instruction.HyperbolicTangent, Local(), a);
         }
 
         public static Operand FPSine(this EmitterContext context, Operand a)

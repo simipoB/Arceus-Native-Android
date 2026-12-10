@@ -22,6 +22,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 IoVariable.FragmentCoord => (BuiltIn.FragCoord, AggregateType.Vector4 | AggregateType.FP32),
                 IoVariable.FragmentOutputDepth => (BuiltIn.FragDepth, AggregateType.FP32),
                 IoVariable.FrontFacing => (BuiltIn.FrontFacing, AggregateType.Bool),
+                IoVariable.BaryCoord => (BuiltIn.BaryCoordKHR, AggregateType.Vector3 | AggregateType.FP32),   // nxnative (Ampere)
+                IoVariable.BaryCoordNoPersp => (BuiltIn.BaryCoordNoPerspKHR, AggregateType.Vector3 | AggregateType.FP32),
+                IoVariable.HelperInvocation => (BuiltIn.HelperInvocation, AggregateType.Bool),
+                IoVariable.SampleId => (BuiltIn.SampleId, AggregateType.S32),
                 IoVariable.GlobalId => (BuiltIn.GlobalInvocationId, AggregateType.Vector3 | AggregateType.U32),
                 IoVariable.InstanceId => (BuiltIn.InstanceId, AggregateType.S32),
                 IoVariable.InstanceIndex => (BuiltIn.InstanceIndex, AggregateType.S32),

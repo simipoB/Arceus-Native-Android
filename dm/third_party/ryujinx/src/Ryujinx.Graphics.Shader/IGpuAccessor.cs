@@ -19,6 +19,48 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Size in bytes of the constant buffer 1 data the host knows (an Ampere jump table ends there at the latest).
+        /// </summary>
+        int QueryConstantBuffer1Size()
+        {
+            return 0;
+        }
+
+        /// <summary>
+        /// NVN2 (Switch 2) compute shaders: the counts of the shader's own driver constant layout in c[0] (uniform buffer entries, storage buffer entries, texture
+        /// handles), its size and the bytes of its push constants, from the control section; null for other shaders.
+        /// </summary>
+        int[] QueryAmpereComputeC0Layout()
+        {
+            return null;
+        }
+
+        /// <summary>
+        /// NVN2 (Switch 2) task and mesh shaders, translated as compute: the byte offsets in shared memory of the stage memory the build reads back: the
+        /// workgroup's number, the stage input (a task's payload), the outputs (a payload, or a mesh shader's attributes) and a mesh shader's primitive bytes; null for other shaders.
+        /// </summary>
+        int[] QueryAmpereStageMemory()
+        {
+            return null;
+        }
+
+        /// <summary>
+        /// Words of a mesh shader's stage input (ISBERD modes 0x30 / 0x34 / 0x38) kept in its own shared memory apart from the stage memory; 0 when it stays in the stage memory.
+        /// </summary>
+        int QueryAmpereStageInputWords()
+        {
+            return 0;
+        }
+
+        /// <summary>
+        /// nxnative: a 1D integer-coordinate fetch of the bound texture handle was translated as a 2D read at (x &amp; 0x3FFF, x &gt;&gt; 14). Kept for the Ampere frontend's interface.
+        /// </summary>
+        /// <param name="handle">Texture handle</param>
+        void RecordTexelFetch1D(int handle)
+        {
+        }
+
+        /// <summary>
         /// Gets a span of the specified memory location, containing shader code.
         /// </summary>
         /// <param name="address">GPU virtual address of the data</param>

@@ -86,6 +86,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             Add(Instruction.FindMSBU32,               AggregateType.S32,    AggregateType.U32);
             Add(Instruction.Floor,                    AggregateType.Scalar, AggregateType.Scalar);
             Add(Instruction.FusedMultiplyAdd,         AggregateType.Scalar, AggregateType.Scalar,  AggregateType.Scalar,  AggregateType.Scalar);
+            Add(Instruction.HalfFusedMultiplyAdd,     AggregateType.FP32,   AggregateType.FP32,    AggregateType.FP32,    AggregateType.FP32);   // nxnative (Ampere)
             Add(Instruction.ImageLoad,                AggregateType.FP32);
             Add(Instruction.ImageStore,               AggregateType.Void);
             Add(Instruction.ImageAtomic,              AggregateType.S32);
@@ -119,6 +120,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             Add(Instruction.ShuffleUp,                AggregateType.FP32,   AggregateType.FP32,    AggregateType.U32);
             Add(Instruction.ShuffleXor,               AggregateType.FP32,   AggregateType.FP32,    AggregateType.U32);
             Add(Instruction.Sine,                     AggregateType.Scalar, AggregateType.Scalar);
+            Add(Instruction.HyperbolicTangent,        AggregateType.Scalar, AggregateType.Scalar);   // nxnative (Ampere)
             Add(Instruction.SquareRoot,               AggregateType.Scalar, AggregateType.Scalar);
             Add(Instruction.Store,                    AggregateType.Void);
             Add(Instruction.Subtract,                 AggregateType.Scalar, AggregateType.Scalar,  AggregateType.Scalar);

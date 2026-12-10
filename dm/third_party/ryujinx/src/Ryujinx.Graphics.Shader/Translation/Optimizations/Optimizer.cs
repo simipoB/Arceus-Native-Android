@@ -1,3 +1,4 @@
+using Ryujinx.Graphics.Shader.Instructions;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -9,6 +10,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         public static void RunPass(TransformContext context)
         {
+            // nxnative (Ampere frontend): only the Ampere frontend defers FMUL.RZ (Operation.FmulRzFlags); on Maxwell code this finds nothing
+            NarrowDirectedFmulRz(context.Blocks, context.Stage);
+
             for (int blkIndex = 0; blkIndex < context.Blocks.Length; blkIndex++)
             {
                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
@@ -358,6 +362,165 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // If everything matches, we can replace the operation with the input load result.
             operation.TurnIntoCopy(attrMulLhs);
+        }
+
+        // nxnative (ported from seedds/nxnative, for the Ampere frontend's deferred FMUL.RZ):
+        // Resolve deferred unscaled f32 FMUL.RZ ops in SSA: skip software .RZ emulation (keeping hardware .RN)
+        // for the IPA perspective divide, (attr * gl_FragCoord.w) * (1.0 / gl_FragCoord.w) in fragment shaders
+        // (centre or exact EmitIpa pixel-offset form). All other live FMUL.RZ sites expand via InstEmitAluHelper's
+        // shared directed .RZ rounding path, including the 1/(2pi) pre-multiply before MUFU.SIN/COS: games draw
+        // the same geometry with several shaders and rely on bit-identical results (OoT's debris draws a depth
+        // pre-pass and an EQUAL colour pass, and hashes float bits into per-vertex noise), so a site must round the
+        // same way in every shader. Whether the trig narrowing matched depended on the SSA use list at this point,
+        // which still holds dead copies that later passes remove, so the same instruction could round to nearest
+        // in one shader and toward zero in another.
+        private static void NarrowDirectedFmulRz(BasicBlock[] blocks, ShaderStage stage)
+        {
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is not Operation op || op.FmulRzFlags == FmulRzFlags.None)
+                    {
+                        continue;
+                    }
+
+                    FmulRzFlags flags = op.FmulRzFlags;
+                    op.FmulRzFlags = FmulRzFlags.None;
+
+                    if (op.Dest == null || op.Dest.UseOps.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    Operand lhs = op.GetSource(0);
+                    Operand rhs = op.GetSource(1);
+
+                    bool skipRz = stage == ShaderStage.Fragment && IsIpaPerspectiveDivide(lhs, rhs);
+
+                    if (skipRz)
+                    {
+                        if ((flags & FmulRzFlags.Fmz) != 0)
+                        {
+                            InstEmitAluHelper.ExpandDeferredFmulFmz(node, op);
+                        }
+
+                        continue;
+                    }
+
+                    InstEmitAluHelper.ExpandDeferredFmulRz(node, op, (flags & FmulRzFlags.Ftz) != 0, (flags & FmulRzFlags.Fmz) != 0);
+                }
+            }
+        }
+
+        private static Operand UnwrapCopy(Operand op)
+        {
+            for (int depth = 0; depth < 16 && op is { Type: OperandType.LocalVariable, AsgOp: Operation asg } && asg.Inst == Instruction.Copy; depth++)
+            {
+                op = asg.GetSource(0);
+            }
+
+            return op;
+        }
+
+        // Unwrap at most the single Negate/Absolute source modifier emitted by AFmul / EmitFmul.
+        private static Operand UnwrapAbsNeg(Operand op)
+        {
+            op = UnwrapCopy(op);
+            if (op.AsgOp is Operation negOp && negOp.Inst == (Instruction.FP32 | Instruction.Negate))
+            {
+                op = UnwrapCopy(negOp.GetSource(0));
+            }
+
+            if (op.AsgOp is Operation absOp && absOp.Inst == (Instruction.FP32 | Instruction.Absolute))
+            {
+                op = UnwrapCopy(absOp.GetSource(0));
+            }
+
+            return op;
+        }
+
+        // Match only the exact pixel-offset IPA expansion emitted by InstEmitAttribute.EmitIpa:
+        //   base + (ddx(base) * ox + ddy(base) * oy)
+        private static bool TryUnwrapIpaOffset(Operand op, out Operand baseVal)
+        {
+            baseVal = UnwrapCopy(op);
+            if (baseVal.AsgOp is not Operation addOp || addOp.Inst != (Instruction.FP32 | Instruction.Add))
+            {
+                return false;
+            }
+
+            Operand center = UnwrapCopy(addOp.GetSource(0));
+            Operand delta = UnwrapCopy(addOp.GetSource(1));
+            if (delta.AsgOp is not Operation deltaOp || deltaOp.Inst != (Instruction.FP32 | Instruction.Add))
+            {
+                return false;
+            }
+
+            if (IsDerivativeProduct(deltaOp.GetSource(0), Instruction.Ddx, center) &&
+                IsDerivativeProduct(deltaOp.GetSource(1), Instruction.Ddy, center))
+            {
+                baseVal = center;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsDerivativeProduct(Operand op, Instruction derivInst, Operand target)
+        {
+            op = UnwrapCopy(op);
+            if (op.AsgOp is not Operation mulOp || mulOp.Inst != (Instruction.FP32 | Instruction.Multiply))
+            {
+                return false;
+            }
+
+            Operand deriv = UnwrapCopy(mulOp.GetSource(0));
+            return deriv.AsgOp is Operation derivOp &&
+                   derivOp.Inst == derivInst &&
+                   UnwrapCopy(derivOp.GetSource(0)) == target;
+        }
+
+        private static bool IsFragCoordW(Operand op, out bool isOffset)
+        {
+            isOffset = TryUnwrapIpaOffset(op, out Operand center);
+            return Utils.IsInputLoad(center.AsgOp, IoVariable.FragmentCoord, 3);
+        }
+
+        private static bool IsRcpFragCoordW(Operand op, out bool isOffset)
+        {
+            op = UnwrapAbsNeg(op);
+            isOffset = false;
+            if (op.AsgOp is not Operation divOp || divOp.Inst != (Instruction.FP32 | Instruction.Divide))
+            {
+                return false;
+            }
+
+            Operand num = UnwrapCopy(divOp.GetSource(0));
+            return num.Type == OperandType.Constant && num.AsFloat() == 1.0f && IsFragCoordW(divOp.GetSource(1), out isOffset);
+        }
+
+        private static bool IsIpaPerspectiveValue(Operand op, out bool isOffset)
+        {
+            op = UnwrapAbsNeg(op);
+            isOffset = TryUnwrapIpaOffset(op, out Operand center);
+            if (center.AsgOp is not Operation mulOp || mulOp.Inst != (Instruction.FP32 | Instruction.Multiply))
+            {
+                return false;
+            }
+
+            Operand a = UnwrapCopy(mulOp.GetSource(0));
+            Operand b = UnwrapCopy(mulOp.GetSource(1));
+            return (Utils.IsInputLoad(a.AsgOp) && Utils.IsInputLoad(b.AsgOp, IoVariable.FragmentCoord, 3)) ||
+                   (Utils.IsInputLoad(b.AsgOp) && Utils.IsInputLoad(a.AsgOp, IoVariable.FragmentCoord, 3));
+        }
+
+        private static bool IsIpaPerspectiveDivide(Operand lhs, Operand rhs)
+        {
+            return (IsIpaPerspectiveValue(lhs, out bool attrOffset) && IsRcpFragCoordW(rhs, out bool wOffset) && attrOffset == wOffset) ||
+                   (IsIpaPerspectiveValue(rhs, out attrOffset) && IsRcpFragCoordW(lhs, out wOffset) && attrOffset == wOffset);
         }
 
         public static void RemoveNode(BasicBlock block, LinkedListNode<INode> llNode)

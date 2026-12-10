@@ -8,6 +8,9 @@ namespace Ryujinx.Graphics.Shader.Translation
     static class Ssa
     {
         private const int GprsAndPredsCount = RegisterConsts.GprsCount + RegisterConsts.PredsCount;
+        private const int UniformsBase = GprsAndPredsCount + RegisterConsts.FlagsCount;
+        private const int UniformPredsBase = UniformsBase + RegisterConsts.UniformsCount;
+        private const int ShadowsBase = UniformPredsBase + RegisterConsts.UniformPredsCount;
 
         private class DefMap
         {
@@ -15,11 +18,11 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             private readonly long[] _phiMasks;
 
-            public DefMap()
+            public DefMap(int keys)
             {
                 _map = new Dictionary<Register, Operand>();
 
-                _phiMasks = new long[(RegisterConsts.TotalCount + 63) / 64];
+                _phiMasks = new long[(keys + 63) / 64];
             }
 
             public bool TryAddOperand(Register reg, Operand operand)
@@ -68,10 +71,10 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly int[] _uses;
             public int UseCount { get; private set; }
 
-            public LocalDefMap()
+            public LocalDefMap(int keys)
             {
-                _map = new Operand[RegisterConsts.TotalCount];
-                _uses = new int[RegisterConsts.TotalCount];
+                _map = new Operand[keys];
+                _uses = new int[keys];
             }
 
             public Operand Get(int key)
@@ -121,12 +124,48 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public static void Rename(BasicBlock[] blocks)
         {
-            DefMap[] globalDefs = new DefMap[blocks.Length];
-            LocalDefMap localDefs = new();
+            // Size the register maps to the highest shadow register actually present in these blocks.
+            int shadowCount = 0;
+
+            void RecordShadow(Operand operand)
+            {
+                if (operand != null && operand.Type == OperandType.Register)
+                {
+                    Register reg = operand.GetRegister();
+
+                    if (reg.Type == RegisterType.Shadow && reg.Index >= shadowCount)
+                    {
+                        shadowCount = reg.Index + 1;
+                    }
+                }
+            }
 
             for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
             {
-                globalDefs[blkIndex] = new DefMap();
+                for (LinkedListNode<INode> node = blocks[blkIndex].Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is Operation operation)
+                    {
+                        for (int index = 0; index < operation.DestsCount; index++)
+                        {
+                            RecordShadow(operation.GetDest(index));
+                        }
+
+                        for (int index = 0; index < operation.SourcesCount; index++)
+                        {
+                            RecordShadow(operation.GetSource(index));
+                        }
+                    }
+                }
+            }
+
+            int keys = ShadowsBase + shadowCount;
+            DefMap[] globalDefs = new DefMap[blocks.Length];
+            LocalDefMap localDefs = new(keys);
+
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                globalDefs[blkIndex] = new DefMap(keys);
             }
 
             Queue<BasicBlock> dfPhiBlocks = new();
@@ -350,9 +389,21 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 return RegisterConsts.GprsCount + reg.Index;
             }
-            else /* if (reg.Type == RegisterType.Flag) */
+            else if (reg.Type == RegisterType.Flag)
             {
                 return GprsAndPredsCount + reg.Index;
+            }
+            else if (reg.Type == RegisterType.Uniform)
+            {
+                return UniformsBase + reg.Index;
+            }
+            else if (reg.Type == RegisterType.UniformPredicate)
+            {
+                return UniformPredsBase + reg.Index;
+            }
+            else /* if (reg.Type == RegisterType.Shadow) */
+            {
+                return ShadowsBase + reg.Index;
             }
         }
 
@@ -366,9 +417,21 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 return new Register(key - RegisterConsts.GprsCount, RegisterType.Predicate);
             }
-            else /* if (key < RegisterConsts.TotalCount) */
+            else if (key < UniformsBase)
             {
                 return new Register(key - GprsAndPredsCount, RegisterType.Flag);
+            }
+            else if (key < UniformPredsBase)
+            {
+                return new Register(key - UniformsBase, RegisterType.Uniform);
+            }
+            else if (key < ShadowsBase)
+            {
+                return new Register(key - UniformPredsBase, RegisterType.UniformPredicate);
+            }
+            else /* if (reg.Type == RegisterType.Shadow) */
+            {
+                return new Register(key - ShadowsBase, RegisterType.Shadow);
             }
         }
     }

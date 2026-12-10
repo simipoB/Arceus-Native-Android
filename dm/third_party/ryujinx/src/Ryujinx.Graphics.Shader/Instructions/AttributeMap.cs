@@ -78,6 +78,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Add(map, 0x2fc, AggregateType.S32, IoVariable.VertexId, StagesMask.Vertex, StagesMask.None);
             Add(map, 0x300, AggregateType.Vector4 | AggregateType.FP32, IoVariable.TextureCoord, StagesMask.TessellationGeometryFragment, StagesMask.VertexTessellationGeometry);
             Add(map, 0x3a0, AggregateType.Array | AggregateType.S32, IoVariable.ViewportMask, StagesMask.Fragment, StagesMask.VertexTessellationGeometry);
+            // nxnative (Ampere frontend, ported from seedds/nxnative): the pixel's barycentric coordinates, three words each (Mesa NAK's NAK_ATTR_BARY_COORD_NO_PERSP_X..Z at
+            // 0x3a8..0x3b0, NAK_ATTR_BARY_COORD_X..Z at 0x3b4..0x3bc). The perspective ones are read like a perspective attribute, divided by w (InstEmitAttribute.EmitIpa).
+            // Only Ampere programs read them (GenerateAttributeLoad): a Maxwell read of these words stays invalid, as before
+            Add(map, 0x3a8, AggregateType.Vector3 | AggregateType.FP32, IoVariable.BaryCoordNoPersp, StagesMask.Fragment, StagesMask.None);
+            Add(map, AttributeConsts.BaryCoordX, AggregateType.Vector3 | AggregateType.FP32, IoVariable.BaryCoord, StagesMask.Fragment, StagesMask.None);
             Add(map, 0x3fc, AggregateType.Bool, IoVariable.FrontFacing, StagesMask.Fragment, StagesMask.None);
 
             return map.AsReadOnly();
@@ -126,7 +131,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         public static Operand GenerateAttributeLoad(EmitterContext context, Operand primVertex, int offset, bool isOutput, bool isPerPatch)
         {
-            if (!(isPerPatch ? _attributesPerPatch : _attributes).TryGetValue(offset, out AttributeEntry entry))
+            if (!(isPerPatch ? _attributesPerPatch : _attributes).TryGetValue(offset, out AttributeEntry entry) ||
+                (entry.IoVariable is IoVariable.BaryCoord or IoVariable.BaryCoordNoPersp && !context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.Ampere)))
             {
                 context.TranslatorContext.GpuAccessor.Log($"Attribute offset 0x{offset:X} is not valid.");
                 return Const(0);

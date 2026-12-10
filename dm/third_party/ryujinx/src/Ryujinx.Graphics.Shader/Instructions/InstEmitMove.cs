@@ -71,10 +71,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             InstS2r op = context.GetOp<InstS2r>();
 
+            context.Copy(GetDest(op.Dest), EmitSReg(context, op.SReg));
+        }
+
+        // The value of a special register (S2R; the Ampere frontend's S2R / S2UR / CS2R take it too)
+        private static Operand EmitSReg(EmitterContext context, SReg sreg)
+        {
             Operand src;
 
-            switch (op.SReg)
+            switch (sreg)
             {
+                // Ampere only (ported from seedds/nxnative): the fragment's size in pixels, X in bits 8..15, Y in bits 16..23 (Mesa NAK's NAK_SV_VARIABLE_RATE). The host
+                // shades every pixel, so 1 x 1; the 0 an unknown register reads made the area 0. Maxwell keeps the default below
+                case SReg.VariableRate when context.CurrOp.IsAmpere:
+                    src = Const(0x00010100);
+                    break;
+
                 case SReg.LaneId:
                     src = EmitLoadSubgroupLaneId(context);
                     break;
@@ -167,7 +179,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     break;
             }
 
-            context.Copy(GetDest(op.Dest), src);
+            return src;
         }
 
         private static Operand EmitLoadSubgroupLaneId(EmitterContext context)

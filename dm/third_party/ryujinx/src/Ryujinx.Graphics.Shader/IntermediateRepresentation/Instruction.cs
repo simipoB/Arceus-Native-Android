@@ -125,6 +125,16 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         VoteAll,
         VoteAllEqual,
         VoteAny,
+        // nxnative (Ampere frontend, ported from seedds/nxnative): appended after the Maxwell instructions so that their numbers stay as they were
+        HalfFusedMultiplyAdd,
+        // Ampere HMMA.16816 with an f16 accumulator, lowered to a call by TensorPass, and a barrier for the lanes of one subgroup
+        MatrixMultiplyAdd,
+        SubgroupBarrier,
+        // Ampere LDSM / MOVM.16.MT88 in a compute shader, lowered to their per-lane emulation by TensorPass once the HMMAs they feed are known
+        MatrixLoad,
+        MatrixMove,
+        // Ampere MUFU.TANH (InstEmitAmpereAlu.AMufu)
+        HyperbolicTangent,
 
         Count,
 

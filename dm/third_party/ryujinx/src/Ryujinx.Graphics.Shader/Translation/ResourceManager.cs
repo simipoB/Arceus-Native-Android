@@ -46,6 +46,32 @@ namespace Ryujinx.Graphics.Shader.Translation
         public int LocalMemoryId { get; private set; }
         public int SharedMemoryId { get; private set; }
 
+        // nxnative (Ampere frontend, ported from seedds/nxnative): the shared memory of the HMMA emulation's per-subgroup scratch (InstEmitAmpereTensor), declared on first use
+        public int HmmaScratchMemoryId { get; private set; } = -1;
+
+        public int GetHmmaScratchMemoryId(int subgroups)
+        {
+            if (HmmaScratchMemoryId < 0)
+            {
+                HmmaScratchMemoryId = Properties.AddSharedMemory(new MemoryDefinition("hmma_scratch", AggregateType.Array | AggregateType.U32, 256 * subgroups));
+            }
+
+            return HmmaScratchMemoryId;
+        }
+
+        // nxnative (Ampere frontend): a mesh shader's stage input kept apart from its stage memory (InstEmitAmpereMem, QueryAmpereStageInputWords), declared on first use
+        public int StageInputMemoryId { get; private set; } = -1;
+
+        public int GetStageInputMemoryId(int words)
+        {
+            if (StageInputMemoryId < 0)
+            {
+                StageInputMemoryId = Properties.AddSharedMemory(new MemoryDefinition("dm_stage_in", AggregateType.Array | AggregateType.U32, words));
+            }
+
+            return StageInputMemoryId;
+        }
+
         public int LocalVertexDataMemoryId { get; private set; }
         public int LocalTopologyRemapMemoryId { get; private set; }
         public int LocalVertexIndexVertexRateMemoryId { get; private set; }

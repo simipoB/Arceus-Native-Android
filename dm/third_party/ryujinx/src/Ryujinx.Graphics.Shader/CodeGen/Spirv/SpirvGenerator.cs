@@ -73,6 +73,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.AddCapability(Capability.Geometry);
                 }
 
+                // nxnative (Ampere frontend): the sample index (PIXLD.MYINDEX) is a SampleRateShading input; the barycentric coordinates (a[0x3a8] / a[0x3b4]) need
+                // VK_KHR_fragment_shader_barycentric. Maxwell code has neither input
+                if (context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.SampleId)))
+                {
+                    context.AddCapability(Capability.SampleRateShading);
+                }
+
+                if (context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.BaryCoord)) ||
+                    context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.BaryCoordNoPersp)))
+                {
+                    context.AddExtension("SPV_KHR_fragment_shader_barycentric");
+                    context.AddCapability(Capability.FragmentBarycentricKHR);
+                }
+
                 if (context.HostCapabilities.SupportsFragmentShaderInterlock)
                 {
                     context.AddCapability(Capability.FragmentShaderPixelInterlockEXT);

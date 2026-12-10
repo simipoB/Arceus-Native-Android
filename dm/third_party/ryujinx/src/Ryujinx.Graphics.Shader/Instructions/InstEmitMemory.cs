@@ -166,7 +166,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             EmitStore(context, StorageKind.SharedMemory, op.LsSize, GetSrcReg(context, op.SrcA), op.Dest, Imm24ToSInt(op.Imm24));
         }
 
-        private static Operand EmitLoadConstant(EmitterContext context, Operand slot, Operand offset)
+        // banks: the banks a run-time slot can be, when the caller knows them (Ampere's LDC .IS, ARuntimeBanks); else the accessor's bound banks
+        private static Operand EmitLoadConstant(EmitterContext context, Operand slot, Operand offset, uint? banks = null)
         {
             Operand vecIndex = context.ShiftRightU32(offset, Const(2));
             Operand elemIndex = context.BitwiseAnd(offset, Const(3));
@@ -180,7 +181,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 Operand value = Const(0);
 
-                uint cbUseMask = context.TranslatorContext.GpuAccessor.QueryConstantBufferUse();
+                uint cbUseMask = banks ?? context.TranslatorContext.GpuAccessor.QueryConstantBufferUse();
 
                 while (cbUseMask != 0)
                 {
@@ -197,6 +198,41 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 return value;
             }
+        }
+
+        // nxnative (ported from seedds/nxnative; this tree takes it for Ampere programs only, Maxwell's float reductions stay a log line as before): a float atomic add
+        // (RED.F32.FTZ.RN and ATOM's float form), as a compare-and-swap loop on the word. Returns the value before the add
+        private static Operand EmitAtomicAddF32(EmitterContext context, StorageKind storageKind, Operand e0, Operand e1, Operand value)
+        {
+            Operand lblRetry = Label();
+            context.MarkLabel(lblRetry);
+
+            Operand expected = context.Load(storageKind, e0, e1);
+            Operand sum = context.FPAdd(expected, value);
+            Operand found = context.AtomicCompareAndSwap(storageKind, e0, e1, expected, sum);
+
+            context.BranchIfTrue(lblRetry, context.ICompareNotEqual(found, expected));
+
+            return found;
+        }
+
+        // nxnative (as EmitAtomicAddF32): a half-pair atomic add (RED.ADD.F16x2.FTZ.RN and ATOM's F16x2 form), each half added in float32 and rounded to half once
+        // (float32's 24 bits are at least 2 * 11 + 2, so that is the half sum rounded to nearest even). Half denormals are kept. Returns the word before the add
+        private static Operand EmitAtomicAddF16x2(EmitterContext context, StorageKind storageKind, Operand e0, Operand e1, Operand value)
+        {
+            Operand valLo = context.UnpackHalf2x16Low(value);
+            Operand valHi = context.UnpackHalf2x16High(value);
+            Operand lblRetry = Label();
+            context.MarkLabel(lblRetry);
+
+            Operand expected = context.Load(storageKind, e0, e1);
+            Operand lo = context.FPAdd(context.UnpackHalf2x16Low(expected), valLo);
+            Operand hi = context.FPAdd(context.UnpackHalf2x16High(expected), valHi);
+            Operand found = context.AtomicCompareAndSwap(storageKind, e0, e1, expected, context.PackHalf2x16(lo, hi));
+
+            context.BranchIfTrue(lblRetry, context.ICompareNotEqual(found, expected));
+
+            return found;
         }
 
         private static Operand EmitAtomicOp(
@@ -216,6 +252,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     if (type is AtomSize.S32 or AtomSize.U32)
                     {
                         res = context.AtomicAdd(storageKind, e0, e1, value);
+                    }
+                    else if (type == AtomSize.F32FtzRn && context.CurrOp.IsAmpere)
+                    {
+                        res = EmitAtomicAddF32(context, storageKind, e0, e1, value);
+                    }
+                    else if (type == AtomSize.F16x2FtzRn && context.CurrOp.IsAmpere)
+                    {
+                        res = EmitAtomicAddF16x2(context, storageKind, e0, e1, value);
                     }
                     else
                     {
@@ -311,7 +355,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             LsSize2 size,
             Operand srcA,
             int rd,
-            int offset)
+            int offset,
+            int memoryId = -1)
         {
             if (size > LsSize2.B128)
             {
@@ -319,9 +364,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 return;
             }
 
-            int id = storageKind == StorageKind.LocalMemory
-                ? context.ResourceManager.LocalMemoryId
-                : context.ResourceManager.SharedMemoryId;
+            // memoryId: a memory of the caller's own (the Ampere frontend's mesh stage input); -1 the local or shared memory
+            int id = memoryId >= 0
+                ? memoryId
+                : storageKind == StorageKind.LocalMemory
+                    ? context.ResourceManager.LocalMemoryId
+                    : context.ResourceManager.SharedMemoryId;
             bool isSmallInt = size < LsSize2.B32;
 
             int count = size switch

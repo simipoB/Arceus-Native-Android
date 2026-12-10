@@ -42,6 +42,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.AtomicXor,                GenerateAtomicXor);
             Add(Instruction.Ballot,                   GenerateBallot);
             Add(Instruction.Barrier,                  GenerateBarrier);
+            Add(Instruction.SubgroupBarrier,          GenerateSubgroupBarrier);   // nxnative (Ampere)
             Add(Instruction.BitCount,                 GenerateBitCount);
             Add(Instruction.BitfieldExtractS32,       GenerateBitfieldExtractS32);
             Add(Instruction.BitfieldExtractU32,       GenerateBitfieldExtractU32);
@@ -92,6 +93,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.FindMSBU32,               GenerateFindMSBU32);
             Add(Instruction.Floor,                    GenerateFloor);
             Add(Instruction.FusedMultiplyAdd,         GenerateFusedMultiplyAdd);
+            Add(Instruction.HalfFusedMultiplyAdd,     GenerateHalfFusedMultiplyAdd);   // nxnative (Ampere)
             Add(Instruction.GroupMemoryBarrier,       GenerateGroupMemoryBarrier);
             Add(Instruction.ImageAtomic,              GenerateImageAtomic);
             Add(Instruction.ImageLoad,                GenerateImageLoad);
@@ -129,6 +131,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.ShuffleUp,                GenerateShuffleUp);
             Add(Instruction.ShuffleXor,               GenerateShuffleXor);
             Add(Instruction.Sine,                     GenerateSine);
+            Add(Instruction.HyperbolicTangent,        GenerateHyperbolicTangent);   // nxnative (Ampere)
             Add(Instruction.SquareRoot,               GenerateSquareRoot);
             Add(Instruction.Store,                    GenerateStore);
             Add(Instruction.Subtract,                 GenerateSubtract);
@@ -252,6 +255,17 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             context.ControlBarrier(
                 context.Constant(context.TypeU32(), Scope.Workgroup),
                 context.Constant(context.TypeU32(), Scope.Workgroup),
+                context.Constant(context.TypeU32(), MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease));
+
+            return OperationResult.Invalid;
+        }
+
+        // nxnative (Ampere frontend): the lanes of one subgroup, with their workgroup memory accesses ordered (LDSM / MOVM emulation)
+        private static OperationResult GenerateSubgroupBarrier(CodeGenContext context, AstOperation operation)
+        {
+            context.ControlBarrier(
+                context.Constant(context.TypeU32(), Scope.Subgroup),
+                context.Constant(context.TypeU32(), Scope.Subgroup),
                 context.Constant(context.TypeU32(), MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease));
 
             return OperationResult.Invalid;
@@ -579,6 +593,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static OperationResult GenerateFusedMultiplyAdd(CodeGenContext context, AstOperation operation)
         {
             return GenerateTernary(context, operation, context.Delegates.GlslFma, null);
+        }
+
+        // nxnative (Ampere frontend, ported from seedds/nxnative): HFMA2 on packed halves, the exact a * b + c rounded to half. Upstream converts to a 16-bit float type and
+        // fuses there (Float16 capability); this port keeps to Vulkan 1.0 shaders: the fused multiply-add in float32, then OpQuantizeToF16 (core, no capability). The float32
+        // rounding comes first, so a result exactly halfway between two halves after it can round differently from the hardware (double rounding); the operands are halves,
+        // so their product is exact in float32 and only the add can round twice
+        private static OperationResult GenerateHalfFusedMultiplyAdd(CodeGenContext context, AstOperation operation)
+        {
+            SpvInstruction a = context.GetFP32(operation.GetSource(0));
+            SpvInstruction b = context.GetFP32(operation.GetSource(1));
+            SpvInstruction c = context.GetFP32(operation.GetSource(2));
+            SpvInstruction result = context.GlslFma(context.TypeFP32(), a, b, c);
+
+            return new OperationResult(AggregateType.FP32, context.QuantizeToF16(context.TypeFP32(), result));
         }
 
         private static OperationResult GenerateGroupMemoryBarrier(CodeGenContext context, AstOperation operation)
@@ -1120,6 +1148,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static OperationResult GenerateSine(CodeGenContext context, AstOperation operation)
         {
             return GenerateUnary(context, operation, context.Delegates.GlslSin, null);
+        }
+
+        // nxnative: Ampere MUFU.TANH
+        private static OperationResult GenerateHyperbolicTangent(CodeGenContext context, AstOperation operation)
+        {
+            return GenerateUnary(context, operation, context.Delegates.GlslTanh, null);
         }
 
         private static OperationResult GenerateSquareRoot(CodeGenContext context, AstOperation operation)
