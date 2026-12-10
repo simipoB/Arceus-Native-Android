@@ -1584,7 +1584,9 @@ static void *log_mirror(void *p) {
         char th[64];
         if (!n) { char t0[64]; thermal_text(t0, sizeof t0); }   // looks the thermal functions up
         graphics_auto(); pin_update();
-        if (n % 12 == 6) mem_by();
+        // (reading smaps holds the address-space lock the game's own page faults and mappings need: a stall of tens of ms. Once at a minute, then only with
+        //   DM_MEM_BY=1 or while the phone is low on memory, where the report is worth it)
+        if (n % 12 == 6 && (n == 6 || getenv("DM_MEM_BY") || kb_of("/proc/meminfo", "MemAvailable:") < 600L * 1024)) mem_by();
         // DM_TEST_CRASH=<seconds> (a test of the crash path only: crash.c's record, Android's tombstone, the debug report offered at the next start): a native crash
         //   that many seconds after the start. A release app cannot be signalled from adb, so this is the way to make one on purpose. Unset: nothing
         { static int at = -2; if (at == -2) { const char *e = getenv("DM_TEST_CRASH"); at = e && atoi(e) > 0 ? atoi(e) : -1; }
