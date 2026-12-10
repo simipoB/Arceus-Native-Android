@@ -372,10 +372,18 @@ uint64_t nr_present(const tex_t *t, double period_s, const int crop[4]) {
         int wall = nvn_hint_wall && nvn_hint_wall(); front_frame_work(!wall && gw ? gw : busy > gw ? busy : gw, (uint64_t)(period_s * 1e9)); }
     uint64_t r = present_body(t, period_s, crop); exit_ns = mono(); return r;
 }
+// No window (Android: the game in the background, which it keeps playing by default): nothing is shown, so no swapchain paces the game. Without this it ran
+//   unpaced, and Android killed it for excessive background CPU (S25+ 12-10: "excessive cpu 136360 during 300056", the save run lost). Paced to the
+//   frame interval the game asks for (30 fps when it asks none)
+static void headless_pace(void) {
+    static uint64_t next; uint64_t per = g_want_ns ? g_want_ns : 33333333ull, t = mono();
+    if (next > t && next - t < 1000000000ull) { struct timespec s = { 0, (long)(next - t) }; nanosleep(&s, NULL); t = next; }
+    next = (next > t && next - t < 1000000000ull ? next : t) + per;
+}
 static uint64_t present_body(const tex_t *t, double period_s, const int crop[4]) {
     g_presents++; g_want_ns = period_s > 0 ? (uint64_t)(period_s * 1e9 + 0.5) : 0;
     if (!N.dev || !front_metal_layer) return nr_last_fence();
-    void *win = front_metal_layer(); if (!win) return nr_last_fence();
+    void *win = front_metal_layer(); if (!win) { headless_pace(); return nr_last_fence(); }
     nr_img *x = nr_img_for(t); if (!x || !x->img || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) { nr_exec_frame_end(); return nr_last_fence(); }
     nr_img_read(x); nr_exec_frame_end();   // (shown: its pass keeps its store; the next frame's passes are numbered from 0)
     nr_mw_frame(x, crop);   // (nr_mali.c: the white-screen check, Q_MALI_WHITE_CHECK; off unless asked)

@@ -277,8 +277,9 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         return !mi.lowMemory && mi.availMem - mi.threshold > (700L << 20);   // (room for a translator above Android's own low-memory line)
     }
     @Override protected void onStart() { super.onStart(); GameHold.hold(this, "game", true); }   // (the fast cores while on screen: GameHold)
-    @Override protected void onStop() { GameHold.hold(this, "game", false); super.onStop(); }
-    @Override protected void onDestroy() { liveOn = false; alive = false; if (im != null) im.unregisterInputDeviceListener(this); super.onDestroy(); }
+    // (held until the game ends, not only while on screen: the game keeps playing in the background by default (android_main.c bg_play), and without the
+    //   service Android counts it a cached app and kills it for its CPU use: S25+ 12-10, "EXCESSIVE CPU USAGE" a few minutes after another app came up)
+    @Override protected void onDestroy() { GameHold.hold(this, "game", false); liveOn = false; alive = false; if (im != null) im.unregisterInputDeviceListener(this); super.onDestroy(); }
     @Override public void onInputDeviceAdded(int id) { check(); }
     @Override public void onInputDeviceRemoved(int id) { check(); }
     @Override public void onInputDeviceChanged(int id) { check(); }
