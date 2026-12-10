@@ -567,7 +567,30 @@ static int pcache_path(char *out, size_t n) {
     snprintf(out, n, "%s", v); char *sl = strrchr(out, '/'); size_t at = sl ? (size_t)(sl + 1 - out) : 0;
     snprintf(out + at, n - at, "nr_pipeline_cache.bin"); return 1;
 }
+// ---------- Pipelines that crashed the driver (Paldea #23 / #5, Lumiose #1: Qualcomm's shader compiler, libllvm-qgl CreateQGLCShader, at every start): the thread
+//   making a pipeline keeps its shaders' names; the crash handler (crash.c dm_crash_extra) adds them to nr_bad_pipelines.txt beside the pipeline cache, and later
+//   starts leave that pipeline out (its draws are skipped) instead of crashing in the same place again. Deleting the file, or DM_NR_BADPIPE=0, tries them again
+static __thread const char *t_bv, *t_bf; static char g_bad_path[1100]; static char g_bad[32][36]; static int g_nbad;
+static void bad_load(void) {
+    const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL; if (!sl) return;
+    snprintf(g_bad_path, sizeof g_bad_path, "%.*s/nr_bad_pipelines.txt", (int)(sl - pc), pc);
+    const char *e = getenv("DM_NR_BADPIPE"); if (e && !strcmp(e, "0")) return;
+    FILE *f = fopen(g_bad_path, "r"); char ln[80]; if (!f) return;
+    while (g_nbad < 32 && fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\r\n")] = 0; if (*ln) { snprintf(g_bad[g_nbad++], sizeof g_bad[0], "%s", ln); NLOG("[RED] pipeline %s crashed the driver at an earlier start: left out (its draws skipped; DM_NR_BADPIPE=0 tries it)", ln); } }
+    fclose(f);
+}
+static int bad_pipe(const char *v, const char *f) {
+    char k[36]; snprintf(k, sizeof k, "%s %s", v ? v : "-", f ? f : "-");
+    for (int i = 0; i < g_nbad; i++) if (!strcmp(g_bad[i], k)) return 1;
+    return 0;
+}
+void nr_crash_pipeline_note(void) {   // (from the crash handler: open / write only)
+    if (!t_bv || !g_bad_path[0]) return;
+    int fd = open(g_bad_path, O_WRONLY | O_APPEND | O_CREAT, 0644); if (fd < 0) return;
+    const char *f = t_bf ? t_bf : "-"; (void)!write(fd, t_bv, strlen(t_bv)); (void)!write(fd, " ", 1); (void)!write(fd, f, strlen(f)); (void)!write(fd, "\n", 1); close(fd);
+}
 static void pcache_open(void) {
+    bad_load();
     char path[1100]; void *d = NULL; size_t n = 0;
     if (pcache_path(path, sizeof path)) { FILE *f = fopen(path, "rb");
         if (f) { fseek(f, 0, SEEK_END); long l = ftell(f); rewind(f); if (l > 32) { d = malloc((size_t)l); if (d) n = fread(d, 1, (size_t)l, f); } fclose(f); }
@@ -773,7 +796,10 @@ static VkPipeline pso_make(const nr_pkey *k) {
         gi.pNext = NULL; gi.subpass = 0; gi.renderPass = nr_rp_compat(kc, ncb, (uint32_t)dsf, (uint32_t)ms.rasterizationSamples);
         if (!gi.renderPass) return VK_NULL_HANDLE; }
     pthread_once(&g_pc_once, pcache_open);
+    if (g_nbad && bad_pipe(vs->hex, pr->sh[1] ? pr->sh[1]->hex : NULL)) return VK_NULL_HANDLE;
+    t_bv = vs->hex; t_bf = pr->sh[1] ? pr->sh[1]->hex : NULL;
     VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, g_pcache, 1, &gi, NULL, &p);
+    t_bv = t_bf = NULL;
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
     return p;
 }
@@ -1054,7 +1080,10 @@ VkPipeline nr_cpso_get(nr_prog *pr) {
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = pr->sh[5]->mod, .pName = "main" } };
     pthread_once(&g_pc_once, pcache_open);
     uint64_t t0 = pso_clock();
+    if (g_nbad && bad_pipe(pr->sh[5]->hex, NULL)) { pso_count(t0); return VK_NULL_HANDLE; }
+    t_bv = pr->sh[5]->hex; t_bf = NULL;
     if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &pr->cpipe)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); pr->cpipe = VK_NULL_HANDLE; }
+    t_bv = NULL;
     pso_count(t0);
     return pr->cpipe;
 }

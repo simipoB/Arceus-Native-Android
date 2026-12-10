@@ -235,6 +235,8 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             fprintf(stderr, " [%d]", k); off("", v[0]); }
         if (said) fputc('\n', stderr);
     }
+    { extern void dm_fs_crash_files(void) __attribute__((weak)); if (dm_fs_crash_files) dm_fs_crash_files(); }
+    { extern void nr_crash_pipeline_note(void) __attribute__((weak)); if (nr_crash_pipeline_note) nr_crash_pipeline_note(); }   // (nr_shader.c: a pipeline the driver crashed making is left out next time)   // (hle_fs.c: which file this thread had last)
     dm_backtrace(DM_UC_SS(uc).__fp);
     // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
     {   uint64_t sp = DM_UC_SS(uc).__sp, w[32];   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)

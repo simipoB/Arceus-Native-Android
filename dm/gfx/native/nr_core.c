@@ -555,6 +555,7 @@ static void *ft_main(void *arg) {
         pthread_mutex_lock(&FT.mu); while (!FT.n) pthread_cond_wait(&FT.cv, &FT.mu);
         int k = FT.tail; VkFence f = FT.f[k]; uint64_t fr = FT.frame[k], sub = FT.sub_ns[k]; pthread_mutex_unlock(&FT.mu);
         VkResult r = nrv.vkWaitForFences(N.dev, 1, &f, VK_TRUE, 5000000000ull); uint64_t done = ft_now();
+        if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("timing a submission", r);
         if (r == VK_SUCCESS) { uint64_t from = prev > sub ? prev : sub; double ms = done > from ? (done - from) / 1e6 : 0; prev = done;
             if (ms > 0 && ms < 10000) { nr_frame_gpu_add(fr, ms); g_gpu_last = ms; } }
         else prev = done;
@@ -580,7 +581,21 @@ static void fence_time_push(uint64_t frame) {
 // ---------- DM_NR_PASSGPU=1: each pass's GPU time, summed by its place in the submission; every 300 submissions the costliest passes ----------
 static int passgpu_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PASSGPU"); v = e && strcmp(e, "0") && N.props.limits.timestampPeriod > 0; } return v; }
 static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static int g_pt_subs;
+// ---------- A lost device (VK_ERROR_DEVICE_LOST, the GPU hung or faulted): the run ends here, as the older engine's does (nvn_vk.c VDIE), with the last passes
+//   recorded in the log and "crashed" for the next start (android_main.c boot_state: the safe-start offers, the crash report). Carrying on with a lost device left
+//   a frozen or black game and nothing in the report (26 open reports, 11-24 .. 12-09). The last 32 passes begun are kept (a few stores each pass) ----------
+static struct { uint64_t frame; uint32_t w, h, cf, df; } g_crumb[32]; static _Atomic uint32_t g_crumb_n;
+__attribute__((weak)) void dm_crash_note(int in_game);
+__attribute__((noreturn)) void nr_device_lost(const char *where, int r) {
+    static _Atomic int once; if (atomic_exchange(&once, 1)) { for (;;) pause(); }   // (one thread reports; the others stop here)
+    NLOG("[RED] FATAL the GPU device is lost (%s, %d): the run ends here. The last passes recorded, oldest first:", where, r);
+    uint32_t n = atomic_load(&g_crumb_n);
+    for (uint32_t i = n > 32 ? n - 32 : 0; i < n; i++) { int k = (int)(i % 32);
+        NLOG("[RED]    frame %llu pass %ux%u colour %u depth %u", (unsigned long long)g_crumb[k].frame, g_crumb[k].w, g_crumb[k].h, g_crumb[k].cf, g_crumb[k].df); }
+    fflush(stderr); if (dm_crash_note) dm_crash_note(0); abort();
+}
 void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df) {
+    { uint32_t i = atomic_fetch_add(&g_crumb_n, 1) % 32; g_crumb[i].frame = g_nr_sub ? g_nr_sub->frame : 0; g_crumb[i].w = w; g_crumb[i].h = h; g_crumb[i].cf = cf; g_crumb[i].df = df; }
     nr_sub *s = g_nr_sub; if (!s || !passgpu_on()) return;
     if (!s->pq) { VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 512 }; if (nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->pq)) return; }
     if (s->npq == 0) nrv.vkCmdResetQueryPool(cb, s->pq, 0, 512);
@@ -722,7 +737,10 @@ static void *reset_main(void *a) {
     for (;;) {
         while (g_rhead == g_rtail) pthread_cond_wait(&g_rcv, &g_rmu);
         int i = g_rring[g_rhead % NSUB]; pthread_mutex_unlock(&g_rmu);
-        VkResult r = nrv.vkWaitForFences(N.dev, 1, &g_subs[i].fence, VK_TRUE, UINT64_MAX);   // (fences complete in submission order: the queue's head is the next to finish)
+        VkResult r; int late = 0;   // (fences complete in submission order: the queue's head is the next to finish)
+        while ((r = nrv.vkWaitForFences(N.dev, 1, &g_subs[i].fence, VK_TRUE, 10000000000ull)) == VK_TIMEOUT)
+            if (!late++) NLOG("[RED] a submission is 10 s late: the GPU may hang (frame %llu)", (unsigned long long)g_subs[i].frame);
+        if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("waiting for a submission", r);
         if (r == VK_SUCCESS) pools_reset(&g_subs[i]);
         pthread_mutex_lock(&g_rmu); g_rst[i] = r == VK_SUCCESS ? 2 : 0; g_rhead++; pthread_cond_broadcast(&g_rcv);
     }
@@ -779,7 +797,7 @@ void nr_sub_split(void) {
     cbs[n++] = s->cb;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu);
-    if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
+    if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("a part's submission", r);
     s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi); g_nr_cbgen++;
@@ -798,7 +816,7 @@ uint64_t nr_sub_commit(void) {
     nrv.vkResetFences(N.dev, 1, &s->fence);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
-    if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : "");
+    if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("the frame's submission", r);
     else if (gputime_mode() == 2) fence_time_push(s->frame);
     s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
     if (!r && areset_on()) reset_queue(s);   // (a failed submit never signals its fence: reset at the next use instead)

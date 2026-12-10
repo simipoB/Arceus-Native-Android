@@ -476,7 +476,17 @@ HLE_FORCE("_ZN2nn2fs14CommitSaveDataEPKc", "fsp-srv; same as Commit (SDK 11's ol
 HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; the mount table is permanent, unmounting is a no-op", void, h_fs_Unmount, const char *name) { (void)name; }
 
 // ---------- Files ----------
+// The calling thread's last 4 files opened and its last read, for the crash dump (crash.c dm_fs_crash_files): the Galar FileManager thread crashed at the first
+//   load reading a resource header (sdk+0x3986b0 null+0x14, #388 #391 #413 #417 #418) and the report never said which file. Plain stores, no locks
+static __thread struct { char path[4][120]; int n; int64_t roff; uint64_t rsz, rgot; int rfd; } t_fsc;
+void dm_fs_crash_files(void) {
+    if (!t_fsc.n) return;
+    fprintf(stderr, "[dm] this thread's last files opened (oldest first):");
+    for (int i = t_fsc.n > 4 ? t_fsc.n - 4 : 0; i < t_fsc.n; i++) fprintf(stderr, " %s;", t_fsc.path[i % 4]);
+    fprintf(stderr, "\n[dm] its last read: fd %d at %lld, %llu bytes asked, %llu read\n", t_fsc.rfd, (long long)t_fsc.roff, (unsigned long long)t_fsc.rsz, (unsigned long long)t_fsc.rgot);
+}
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) {
+    { int k = t_fsc.n++ % 4; snprintf(t_fsc.path[k], sizeof t_fsc.path[k], "%s", path ? path : "?"); }
     HP(path);
     if (mode & (MODE_WRITE | MODE_APPEND)) RW();
     int fd = open(hp, (mode & (MODE_WRITE | MODE_APPEND)) ? ((mode & MODE_READ) ? O_RDWR : O_WRONLY) : O_RDONLY);
@@ -496,6 +506,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
 _Atomic uint64_t dm_fs_read_bytes;   // bytes the game has read from its files (android_main.c: a burst of reads is a load)
 _Atomic uint64_t dm_fs_read_ns;   // time spent inside those reads, all threads together (android_main.c: a load's report)
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) {
+    t_fsc.rfd = (int)h; t_fsc.roff = off; t_fsc.rsz = sz; t_fsc.rgot = 0;
     if (!out) return RES_FAIL;
     *out = 0;
     if (!h) return RES_FAIL;   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
@@ -520,7 +531,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         got += r;
     }
     { struct timespec rt1; clock_gettime(CLOCK_MONOTONIC, &rt1); atomic_fetch_add(&dm_fs_read_ns, (uint64_t)((rt1.tv_sec - rt0.tv_sec) * 1000000000LL + (rt1.tv_nsec - rt0.tv_nsec))); }
-    *out = got;
+    *out = got; t_fsc.rgot = got;
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
