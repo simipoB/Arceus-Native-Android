@@ -114,7 +114,8 @@ static void img_raw(nr_img *x) {
     int bw = 1, bh = 1, bpb = dep ? (x->fmt == VK_FORMAT_D16_UNORM ? 2 : 4) : nvn_fmt_bpb(x->d.format, &bw, &bh); if (!bpb) return;
     VkDeviceSize n = (VkDeviceSize)((x->w + bw - 1) / bw) * ((x->h + bh - 1) / bh) * bpb; void *map; VkDeviceMemory mem; VkBuffer rb = nr_buf_make(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &map, &mem);
     VkCommandBuffer cb = nr_once_begin();
-    VkBufferImageCopy rg = { .imageSubresource = { dep ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { x->w, x->h, 1 } };
+    uint32_t lay = 0; { const char *e = getenv("DM_NR_RAWLAYER"); if (e && (uint32_t)atoi(e) < x->layers) lay = (uint32_t)atoi(e); }   // (diagnosis: that layer of layered images)
+    VkBufferImageCopy rg = { .imageSubresource = { dep ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, lay, 1 }, .imageExtent = { x->w, x->h, 1 } };
     nrv.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, rb, 1, &rg); nr_once_end(cb);
     uint64_t sum = 0, h = 1469598103934665603ull; const uint8_t *p = map; for (VkDeviceSize i = 0; i < n; i++) { sum += p[i]; h = (h ^ p[i]) * 1099511628211ull; }
     NLOG("raw %p %ux%u nvn %#x layers %u levels %u: sum %llu hash %016llx", (const void *)x->mem, x->w, x->h, x->d.format, x->layers, x->levels, (unsigned long long)sum, (unsigned long long)h);

@@ -774,7 +774,9 @@ static VkPipeline pso_make(const nr_pkey *k) {
             cb[i].srcColorBlendFactor = bfac_dev(bl.src_rgb); cb[i].dstColorBlendFactor = bfac_dev(bl.dst_rgb); cb[i].srcAlphaBlendFactor = bfac_dev(bl.src_a); cb[i].dstAlphaBlendFactor = bfac_dev(bl.dst_a);
             cb[i].colorBlendOp = bop(bl.eq_rgb); cb[i].alphaBlendOp = bop(bl.eq_a); }
     }
-    if (!N.ind_blend && ncb > 1) for (uint32_t i = 1; i < ncb; i++) cb[i] = cb[0];
+    // (no independent blending: every attachment takes one state. The first slot WITH a target gives it (12-10): before, slot 0's, whose write mask is 0 when it
+    //   has no target, so Legends: Arceus's G-buffer passes (slot 0 unset, the targets in slots 1..3) would have written no colour at all on such a device)
+    if (!N.ind_blend && ncb > 1) { uint32_t f0 = 0; while (f0 < ncb && !cf[f0]) f0++; if (f0 == ncb) f0 = 0; for (uint32_t i = 0; i < ncb; i++) if (i != f0) cb[i] = cb[f0]; }
     VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .logicOpEnable = k->logic_en && N.logic_op, .logicOp = (VkLogicOp)k->logic_op, .attachmentCount = ncb, .pAttachments = cb };
     VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
                              VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
