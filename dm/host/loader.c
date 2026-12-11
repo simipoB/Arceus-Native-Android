@@ -455,6 +455,32 @@ static void mod_pages_open(const module_t *m, uint64_t rx) {
         else n++; }
     if (n) LOG("%s: %d page(s) a mod patched stay writable and executable, for mods that keep their variables or code there (DM_MODS_RWX=0 seals them)", m->name, n);
 }
+#include <stdatomic.h>
+#include <signal.h>
+// A game code page that lost its execute permission (Arceus #172, 1.1 on a Mali-G720: the Wwise thread called an import stub at main+0x32a5600 and its page,
+//   the last of main's code, was read-only, r--p between r-xp; who changed it is not known yet). The game's code is always executable here, so a fetch from
+//   one of its code pages that faults on permission gets the page's execute back (read + execute; a page a mod patched: read + write + execute, as
+//   mod_pages_open) and the instruction runs again; the page is logged so a later report names it. The same page healed 4 times in a row is left to crash
+//   (something keeps taking it away). DM_CODE_HEAL=0 leaves the crash as it was
+static int code_heal(void *addr, int is_write, void *uc) {
+    (void)is_write;   // (an instruction fetch is never a write; without an ESR record the crash handler guesses "write" for any readable page)
+    uintptr_t a = (uintptr_t)addr; ucontext_t *u = uc;
+    if (!u || (uintptr_t)DM_UC_SS(u).__pc != a) return 0;   // (an instruction fetch: the faulting address is the pc)
+    for (int i = 0; i < g_nmod; i++) {
+        const module_t *m = &g_mod[i]; uintptr_t b = (uintptr_t)m->base;
+        if (!b || a < b || a >= b + m->text_end) continue;
+        static _Atomic uintptr_t last; static _Atomic int again, total;
+        uintptr_t ps = (uintptr_t)getpagesize(), pg = a & ~(ps - 1);
+        if (atomic_exchange(&last, pg) == pg) { if (atomic_fetch_add(&again, 1) >= 4) return 0; } else atomic_store(&again, 0);
+        int rwx = 0; uint64_t pg16 = (uint64_t)(pg - b) & ~0x3FFFull; for (int k = 0; k < g_nmod_pg; k++) if (g_mod_pg[k].m == m && g_mod_pg[k].pg == pg16) rwx = 1;
+        if (mprotect((void *)pg, ps, PROT_READ | PROT_EXEC | (rwx ? PROT_WRITE : 0))) return 0;
+        if (atomic_fetch_add(&total, 1) < 16) { char msg[200]; int n = snprintf(msg, sizeof msg, "[dm] [RED] code page %s+%#llx had lost its execute permission (a fetch at +%#llx faulted): made executable again, the game goes on\n",
+                                                                               m->name, (unsigned long long)(pg - b), (unsigned long long)(a - b));
+            if (n > 0) { ssize_t w = write(2, msg, (size_t)n); (void)w; } }
+        return 1;
+    }
+    return 0;
+}
 static int pchtxt_apply(module_t *m, uint64_t lim, int64_t p0, int64_t p1, const char *path) {
     if (!m->build_id[0]) return 0;
     FILE *f = fopen(path, "r"); if (!f) return 0;
@@ -1398,6 +1424,7 @@ static void map_image(module_t *m, const char *dir) {
 #endif
 
 void load_modules(const char *dir, const char **names, int n) {
+    { const char *ch = getenv("DM_CODE_HEAL"); static int reg; if (!reg && !(ch && !strcmp(ch, "0"))) { reg = 1; dm_fault_hook_register(code_heal); } }   // (code_heal: a game code page that lost execute)
     // Map everything and parse the symbol tables first, then relocate all at once (cross-module symbols must all be in place first)
     // DM_BOOTPROF: breakdown of ① host loading (milliseconds), to set the upper bound for ③ pre-relocation / mmap
     uint64_t t0 = now_ns(), tm = 0, tp = 0, tg = 0, tr = 0, t;
@@ -1426,6 +1453,10 @@ void load_modules(const char *dir, const char **names, int n) {
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);
     if (g_flag.bootprof) LOG("① breakdown: mapping (read + copy + seal pages) %.1f ms, dynamic section parsing %.1f ms, gate registration %.1f ms, relocation + forced takeover %.1f ms, total %.1f ms",
                              tm / 1e6, tp / 1e6, tg / 1e6, tr / 1e6, (now_ns() - t0) / 1e6);
+    // test switch DM_TEST_CODE_RO=<hex offset>: that page of main made read-only (not executable) once loaded, as Arceus #172 found it: code_heal should give it back
+    { const char *tro = getenv("DM_TEST_CODE_RO"); for (int i = 0; tro && i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main") && g_mod[i].base) {
+        uintptr_t ps = (uintptr_t)getpagesize(), b = (uintptr_t)g_mod[i].base, pg = (b + strtoull(tro, NULL, 16)) & ~(ps - 1);
+        LOG("DM_TEST_CODE_RO: main+%#llx made read-only (test)", (unsigned long long)(pg - b)); mprotect((void *)pg, ps, PROT_READ); } }
 }
 
 // Plays the role of rtld's InitModules (rtld+0x830): call each module's DT_INIT in forward order of the load list.
