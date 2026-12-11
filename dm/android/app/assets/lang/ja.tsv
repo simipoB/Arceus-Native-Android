@@ -572,3 +572,6 @@ Restore the previous save?	前のセーブに戻しますか？
 The backup becomes the save again, and the save you have now becomes the backup, so you can switch back.	バックアップが現在のセーブになり、今のセーブがバックアップになります。いつでも元に戻せます。
 Restore	戻す
 The previous save is back.	前のセーブに戻しました。
+Support the project	プロジェクトを支援
+%s is free and will stay free. If you enjoy it and want to say thanks, you can buy the developer a coffee. It's never required.	%sは無料で、これからも無料です。気に入って感謝を伝えたいときは、開発者にコーヒーをおごることができます。必須ではありません。
+Buy me a coffee	コーヒーをおごる

@@ -719,6 +719,12 @@ public final class GameMenu {
         link.setOnClickListener(v -> { try { a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(dl))); } catch (Exception e) { } });
         c.addView(link);
         updates(a, official);
+        // Support: the project's Buy Me a Coffee page, opened in the browser (never required; nothing in the app depends on it)
+        heading(a, t(a, "Support the project"));
+        LinearLayout sp = card(a);
+        sp.addView(text(a, t(a, "%s is free and will stay free. If you enjoy it and want to say thanks, you can buy the developer a coffee. It's never required.", app[0]), 13, SUB, false));
+        LinearLayout sr = new LinearLayout(a); sp.addView(sr);
+        button(a, sr, t(a, "Buy me a coffee"), true, () -> { try { a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://buymeacoffee.com/simipob"))); } catch (Exception e) { } });
         // the credits: the copyright lines of the app's licence, then the licence itself
         String own = asset(a, "licenses/LICENSE.txt"); StringBuilder who = new StringBuilder();
         for (String l : own.split("\n")) { String s_ = l.trim();   // (not the GPL text's own copyright line, and each holder once: NOTICE and LICENSE-MIT both name them)
