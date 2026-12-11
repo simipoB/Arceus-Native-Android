@@ -544,7 +544,8 @@ void nr_xv_window_tex(uint64_t serial) { (void)serial; }
 
    // (the GPU time is only logged: DM_NR_GPUTIME, nr_core.c gpu_time; the game layer would steer the render scale by it)
 void nr_early_init(void) { nr_init(); }
-const char *nr_gpu_name(void) { return N.dev ? N.props.deviceName : "?"; }
+// the GPU's name once the device is made, else NULL (android_main.c boot_guard_main: "device" in boot_state and gpu.txt only then, as nvn_vk_gpu_name; safe_start.h)
+const char *nr_gpu_name(void) { return N.dev ? N.props.deviceName : NULL; }
 // a texture's texels read by the CPU (nvnTextureReadTexels): copied out once the GPU has finished what it was doing
 void nr_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh); if (!bpb || !N.dev) return;

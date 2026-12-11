@@ -288,15 +288,19 @@ static inline int mw_route_unchecked(const mw_state *s, const mw_plan *p) {
 }
 // at a start: the state read from the file (have = 0: none) is this driver's and these fixes' (MW_ROUTE_CODE), else started over (plan.reset); the app's
 //   versionCode noted (an app update keeps the state); the ladder exhausted and no offer made yet: the offer is made now (shown by the app at its next start)
-static inline mw_plan mw_ladder_start(mw_state *s, const mw_rules *r, int have, int driver, uint32_t driver_version, long app) {
-    int reset = !have || s->driver != driver || s->driver_version != driver_version || s->code != MW_ROUTE_CODE;
-    if (reset) mw_state_reset(s, driver, driver_version, app);
+//   code: the fixes' code the state must be of (MW_ROUTE_CODE; the native renderer's own fixes, dm/gfx/native/nr_mali.c, keep theirs: a state from the other
+//   renderer is started over, never mixed)
+static inline mw_plan mw_ladder_start_code(mw_state *s, const mw_rules *r, int have, int driver, uint32_t driver_version, long app, int code) {
+    int reset = !have || s->driver != driver || s->driver_version != driver_version || s->code != code;
+    if (reset) { mw_state_reset(s, driver, driver_version, app); s->code = code; }
     s->app = app;
     mw_plan p = mw_plan_of(s, r);
     if (p.exhausted && s->panvk == MW_PANVK_NONE) { s->panvk = MW_PANVK_OFFER; p.offer = 1; }
     p.reset = reset;
     return p;
 }
+static inline mw_plan mw_ladder_start(mw_state *s, const mw_rules *r, int have, int driver, uint32_t driver_version, long app) {
+    return mw_ladder_start_code(s, r, have, driver, driver_version, app, MW_ROUTE_CODE); }
 // a verdict for the route that ran: MW_WHITE / MW_BROKEN for MW_ROUTE_A or MW_ROUTE_B (both at once: both), MW_CRASHED / MW_ENDED (it closed the game: the crash
 //   flag / two early ends; kept as MW_CRASHED) for A or B, MW_FINE (fine at this start) for A or B. Its result kept; returns what follows (MW_EV_*): FINE_ONCE (fine at
 //   fewer than fine_starts starts: checked again), FINE (kept), TRY_B / USE_B / USE_A / RETRY (the next start's route), OFFER_PANVK (the ladder exhausted: the app

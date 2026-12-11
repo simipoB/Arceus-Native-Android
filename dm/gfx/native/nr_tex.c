@@ -146,10 +146,20 @@ static int tex_lod_drop(const tex_t *t, const nr_img *x, VkImageUsageFlags use) 
     // Arm's own driver before r49 (vk_quirks.h Q_TEX_HALF_UNSAFE) closed the game three frames in with half textures (Mali-G615 MC2 on r44p1: #63 #65 #71 #82), the
     //   same phones ran with full ones (#77, #21) and r49p1 runs half (#53): there the lighter textures are used only when the player chose them, not when the
     //   phone's tiers did (android_main.c marks those: DM_NR_TEX_LOD_AUTO from the quality tier, DM_NR_TEX_BUDGET_AUTO from the memory tier), as the older engine
-    //   keeps full textures there unless DM_VK_TEX_QUALITY=half is the player's own
+    //   keeps full textures there unless DM_VK_TEX_QUALITY=half is the player's own.
+    // The menu's Textures setting (DM_VK_TEX_QUALITY, the older engine's tex_quality_half) is honoured here too: half = these lighter textures from 512 on the long side
+    //   (the older engine's 512x512; DM_NR_TEX_LOD_MIN still wins), the player's own unless DM_VK_TEX_QUALITY_AUTO marks it as the phone profile's or the memory tier's;
+    //   full, set by the player or by safe_start.h (level 1, after starts that crashed in the driver), keeps every texture whole: the quality tier's DM_NR_TEX_LOD and
+    //   the memory tier's budget (both marked _AUTO) are not used then. A DM_NR_TEX_LOD=1 / DM_NR_TEX_BUDGET of the player's own (env.txt) still is
     static int keep_full = -1, budget_ok = 1;
-    static long on = -1, minw; if (on < 0) { const char *e = getenv("DM_NR_TEX_LOD"), *m = getenv("DM_NR_TEX_LOD_MIN"); on = e && atoi(e) > 0; minw = m ? atol(m) : 1024;
-        int unsafe = nr_q(Q_TEX_HALF_UNSAFE), mine = on && !getenv("DM_NR_TEX_LOD_AUTO");
+    static long on = -1, minw; if (on < 0) { const char *e = getenv("DM_NR_TEX_LOD"), *m = getenv("DM_NR_TEX_LOD_MIN"), *tq = getenv("DM_VK_TEX_QUALITY"); on = e && atoi(e) > 0;
+        int tq_auto = getenv("DM_VK_TEX_QUALITY_AUTO") != NULL, half = tq && !strcmp(tq, "half"), full = tq && !strcmp(tq, "full") && !tq_auto;
+        int mine = on && !getenv("DM_NR_TEX_LOD_AUTO");
+        if (full && on && !mine) { on = 0; NLOG("textures: whole (DM_VK_TEX_QUALITY=full%s): the quality tier's lighter ones (DM_NR_TEX_LOD) not used", getenv("DM_SAFE_START_LEVEL") ? ", a safe start" : ""); }
+        if (full && getenv("DM_NR_TEX_BUDGET_AUTO")) { budget_ok = 0; NLOG("textures: whole (DM_VK_TEX_QUALITY=full): the memory tier's budget does not load textures from their second level (DM_NR_TEX_BUDGET in env.txt does)"); }
+        if (half) { if (!on) NLOG("textures: half (DM_VK_TEX_QUALITY=half, %s)", tq_auto ? "the phone's profile or memory" : "the player's"); on = 1; mine |= !tq_auto; }
+        minw = m ? atol(m) : half ? 512 : 1024;
+        int unsafe = nr_q(Q_TEX_HALF_UNSAFE);
         nr_qnote(Q_TEX_HALF_UNSAFE, unsafe && !mine, unsafe && mine); keep_full = unsafe && !mine;
         if (keep_full && on) { on = 0; NLOG("textures: whole, not the phone profile's lighter ones (DM_NR_TEX_LOD): Arm's driver r%dp%d closed the game with half textures (Mali-G615 MC2, #82); DM_NR_TEX_LOD=1 in env.txt uses them anyway", nr_arm_rel(), nr_arm_p()); }
         if (keep_full && getenv("DM_NR_TEX_BUDGET_AUTO")) { budget_ok = 0; NLOG("textures: the memory tier's budget does not load textures from their second level here (Arm's driver r%dp%d, #82); DM_NR_TEX_BUDGET in env.txt does", nr_arm_rel(), nr_arm_p()); }

@@ -65,6 +65,7 @@ int nr_q(int q);                     // vk_quirks.h quirk_default for this GPU (
 int nr_qnote(int q, int value, int from_env);   // vk_quirks.h quirk_note: the "[quirk]" line, once per rule
 int nr_q_envsrc(const char *name);   // vk_quirks.h vkq_env_src: 0 unset, 1 the player, 2 the driver check
 int nr_arm_rel(void), nr_arm_p(void), nr_arm_driver(void);   // Arm's own driver's release (0: another driver)
+int nr_driver_id(void);              // the driver's VkDriverId where it reports one, else -1 (the Mali ladder's key, as the older engine's g_drv_id)
 int nr_ubo_snap_on(void);            // DM_VK_UBO_SNAPSHOT (Q_G615_SAFE's): every uniform buffer bound as a copy taken when its draw is recorded (nr_exec.c, gr_vk.c)
 void nr_ubo_snap_wrote(uint64_t addr, uint64_t n, const void *data);   // a uniform update recorded: also written into the game's memory now (later snapshots read it)
 // the uniform snapshot of [addr, addr + m) for this submission (nr_exec.c: one copy, bound again until its range is written); NULL: no scratch memory

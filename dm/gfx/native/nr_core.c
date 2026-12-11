@@ -57,12 +57,17 @@ void nr_log(const char *fmt, ...) {
 }
 
 // ---------- Loading ----------
+// A driver package (DM_VK_DRIVER: Turnip, PanVK) opened as the older engine opens it (dm/gfx/nvn/vk_driver_open.h, shared with nvn_vk.c and the driver check),
+//   else the system's loader (DM_NR_VULKAN names another, PC tests)
+#include "vk_driver_open.h"
+static int g_vk_custom;   // the library loaded is a driver package
 static int vk_load(void) {
+    void *lib = vkdrv_open_custom(nr_log, NULL); g_vk_custom = lib != NULL;
     const char *names[] = { getenv("DM_NR_VULKAN"), "libvulkan.so.1", "libvulkan.so" };
-    void *lib = NULL; for (unsigned i = 0; i < 3 && !lib; i++) if (names[i]) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    for (unsigned i = 0; i < 3 && !lib; i++) if (names[i]) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { NLOG("[RED] no Vulkan loader (%s)", dlerror()); return 0; }
-    nrv.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
-    if (!nrv.vkGetInstanceProcAddr) return 0;
+    nrv.vkGetInstanceProcAddr = vkdrv_gipa(lib);
+    if (!nrv.vkGetInstanceProcAddr) { NLOG("[RED] the Vulkan library has no vkGetInstanceProcAddr"); return 0; }
 #define G(n) nrv.n = (PFN_##n)nrv.vkGetInstanceProcAddr(NULL, #n);
     NR_VK_GLOBAL(G)
 #undef G
@@ -94,8 +99,25 @@ static const VkBufferUsageFlags BUF_ALL = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_
 // once, from whichever entry point the game reaches first (the app never calls it itself: pools, registrations and submissions start it)
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static void init_once(void);
+static void init_dev(void);
 void nr_init(void) { pthread_once(&g_init_once, init_once); }
 static void init_once(void) {
+    { extern void dm_boot_mark(const char *what) __attribute__((weak)); if (dm_boot_mark) dm_boot_mark("graphics set-up begins (nr_init)"); }
+    init_dev();
+    // (android_main.c boot_state: a crash from here on counts as the driver's, as after the older engine's device; safe_start.h moves on from it)
+    if (N.dev) { extern void dm_boot_device_up(void) __attribute__((weak)); if (dm_boot_device_up) dm_boot_device_up(); }
+}
+// A driver package that finds no GPU here (Turnip, Adreno only, chosen on a Mali phone: #71) or makes no instance: this start goes on with the phone's own driver,
+//   as the older engine does (DM_VK_DRIVER unset for the rest of the run, so the quirk table and the crash markers see the stock driver)
+static int vk_fallback(const char *why, VkResult r) {
+    if (!g_vk_custom) return 0;
+    NLOG("[RED] the chosen Vulkan driver %s %s (%d): the phone's own driver is used (Settings: graphics driver)", getenv("DM_VK_DRIVER"), why, (int)r);
+    if (N.inst) { PFN_vkDestroyInstance di = (PFN_vkDestroyInstance)nrv.vkGetInstanceProcAddr(N.inst, "vkDestroyInstance"); if (di) di(N.inst, NULL); }
+    N.inst = VK_NULL_HANDLE; memset(&nrv, 0, sizeof nrv); unsetenv("DM_VK_DRIVER"); g_vk_custom = 0;   // (the package stays loaded: closing a driver is not safe)
+    init_dev();
+    return 1;
+}
+static void init_dev(void) {
     if (!vk_load()) { NLOG("[RED] Vulkan not loaded: nothing will be drawn"); return; }
     uint32_t api = VK_API_VERSION_1_1; if (nrv.vkEnumerateInstanceVersion) nrv.vkEnumerateInstanceVersion(&api);
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "nxnative", .pEngineName = "native renderer", .apiVersion = api >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : api };
@@ -111,13 +133,14 @@ static void init_once(void) {
           else if (!strcmp(ie[i].extensionName, "VK_KHR_external_memory_capabilities")) iext[nie++] = "VK_KHR_external_memory_capabilities"; }
       free(ie); }
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = nie, .ppEnabledExtensionNames = iext };
-    if (nrv.vkCreateInstance(&ici, NULL, &N.inst)) { NLOG("[RED] vkCreateInstance failed"); return; }
+    { VkResult ir = nrv.vkCreateInstance(&ici, NULL, &N.inst);
+      if (ir) { N.inst = VK_NULL_HANDLE; if (vk_fallback("made no Vulkan instance", ir)) return; NLOG("[RED] vkCreateInstance failed"); return; } }
 #define I(n) nrv.n = (PFN_##n)nrv.vkGetInstanceProcAddr(N.inst, #n);
     NR_VK_INSTANCE(I)
 #undef I
     uint32_t npd = 0; nrv.vkEnumeratePhysicalDevices(N.inst, &npd, NULL);
     VkPhysicalDevice pds[16]; if (npd > 16) npd = 16; nrv.vkEnumeratePhysicalDevices(N.inst, &npd, pds);
-    if (!npd) { NLOG("[RED] no Vulkan device"); return; }
+    if (!npd) { if (vk_fallback("found no GPU on this phone", VK_SUCCESS)) return; NLOG("[RED] no Vulkan device"); return; }
     const char *want = getenv("DM_VK_DEVICE"); N.pd = pds[0];
     for (uint32_t i = 0; i < npd; i++) { VkPhysicalDeviceProperties p; nrv.vkGetPhysicalDeviceProperties(pds[i], &p);
         if (want && *want && (strstr(p.deviceName, want) || (want[0] >= '0' && want[0] <= '9' && (uint32_t)atoi(want) == i))) { N.pd = pds[i]; break; } }
@@ -263,11 +286,12 @@ static int g_bcgpu;
 int nr_bc_gpu_on(void) { return g_bcgpu; }
 static void bc_log(const char *fmt, ...) { char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a); NLOG("BC layer: %s", b); }
 static void bc_layer_setup(void) {
-    const char *e = getenv("DM_NR_BC_GPU");
+    const char *e = getenv("DM_NR_BC_GPU"), *ve = getenv("DM_VK_BC_GPU");
     if (N.has_bc || (e && !strcmp(e, "0"))) return;
+    if (ve && *ve && !atoi(ve)) { NLOG("BC layer: off (DM_VK_BC_GPU=0%s): BC textures converted on the CPU", getenv("DM_SAFE_START_LEVEL") ? ", a safe start" : ""); return; }   // (the older engine's switch: safe_start.h level 3)
     if (N.props.apiVersion < VK_API_VERSION_1_1) { NLOG("BC layer: not on Vulkan 1.0: BC textures converted on the CPU"); return; }
     char mk[1200] = ""; const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL;
-    if (sl) snprintf(mk, sizeof mk, "%.*s/nr_bc_gpu_setup.mark", (int)(sl - pc), pc);
+    { char b[64]; if (sl) snprintf(mk, sizeof mk, "%.*s/%s.mark", (int)(sl - pc), pc, vkdrv_mark(b, sizeof b, "nr_bc_gpu_setup")); }   // (one per driver kind: vk_driver_open.h)
     if (*mk && !(e && !strcmp(e, "1"))) { FILE *f = fopen(mk, "r"); if (f) { fclose(f); NLOG("[RED] BC layer: the driver crashed setting it up at an earlier start: BC textures converted on the CPU (DM_NR_BC_GPU=1 tries again)"); return; } }
     FILE *f = *mk ? fopen(mk, "w") : NULL; if (f) { fputs("setting up the BC layer; if this file is still here the driver crashed doing so, and later starts convert on the CPU\n", f); fclose(f); }
     bc_gpu_info bi = { N.dev, N.q, N.qf, nrv.vkGetDeviceProcAddr, &N.memp, bc_log };
