@@ -74,7 +74,7 @@ static int qt_res_settings(int tier, struct qt_set *out) {
     int n = 0;
     out[n++] = (struct qt_set){ "DM_NR_RES_SCALE", "auto" };
     out[n++] = (struct qt_set){ "DM_NR_RES_MIN", floor_[tier] };
-    if (tier != QT_LOW) out[n++] = (struct qt_set){ "DM_NR_SGSR", "1" };
+    // (12-10: no SGSR by default: on the S25+ it turned Shield's whole scene white once the scale went under 100 %; DM_NR_SGSR=1 in env.txt still tries it)
     return n;
 }
 // The engine's own work-savers, every tier (12-07, the user: on by default): loads left out (gr_vk.c DM_GR_LOADSKIP), eco CPU placement (android_main.c
