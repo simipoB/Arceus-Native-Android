@@ -1144,8 +1144,11 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) GRET0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
     nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); GRET0; }
-    { static int al = -1; if (al < 0) al = getenv("DM_GR_ALPHALOG") != NULL;   // (diagnosis: the draws under an NVN alpha test, by function and pixel shader)
-      if (al && S->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) NLOG("[gr] alpha test: draw %ld func %u ref %g fs %s blend %#x a2c %d depth %d/%d", g_dn, (unsigned)S->color.alpha_func, (double)S->alpha_ref, pr->sh[1] ? pr->sh[1]->hex : "-", (unsigned)S->color.blend_en, S->ms.a2c, S->ds.dt, S->ds.dw); }
+    { static int al = -1; if (al < 0) al = getenv("DM_GR_ALPHALOG") != NULL;   // (diagnosis: the kinds of draw under an NVN alpha test, each (function, reference, pixel shader) once, 256 at most)
+      if (al && S->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { static struct { const void *fs; uint32_t f, r; } seen[256]; static int ns; uint32_t rb; memcpy(&rb, &S->alpha_ref, 4); int k = 0;
+        while (k < ns && !(seen[k].fs == (const void *)pr->sh[1] && seen[k].f == S->color.alpha_func && seen[k].r == rb)) k++;
+        if (k == ns && ns < 256) { seen[ns].fs = pr->sh[1]; seen[ns].f = S->color.alpha_func; seen[ns++].r = rb;
+            NLOG("[gr] alpha test: function %u reference %g, fs %s, blend %#x, alpha to coverage %d, depth test %d write %d, targets %u %u %u %u (kind %d)", (unsigned)S->color.alpha_func, (double)S->alpha_ref, pr->sh[1] ? pr->sh[1]->hex : "-", (unsigned)S->color.blend_en, S->ms.a2c, S->ds.dt, S->ds.dw, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], ns); } } }
     if (gprog_stw(pr)) { P.anystw = 1; if (gnarrow_on()) P.stw = 1; }
     if (P.defer) hoist_note_draw(pr, B, dw, di);
     if (half_on()) half_check(pr, S);   // (its shaders write storage: a full barrier after this pass; no barrier kept inside it, gr_vk_barrier_keeps)
