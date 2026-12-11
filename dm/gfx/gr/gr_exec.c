@@ -535,7 +535,7 @@ static int nvn_op_cacheable(uint32_t op) {   // (an NVN record a cached secondar
     switch (op) {
     case OP_BEGIN: case OP_END: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
     case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET: case OP_DRAW: case OP_DRAW_IDX:
-    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_RAST_DISCARD: case OP_COPY_STRIDE: return 1;
+    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_RAST_DISCARD: case OP_COPY_STRIDE: case OP_ALPHA_REF: return 1;
     default: return 0;
     }
 }
@@ -600,6 +600,7 @@ static void nvn_op(const op_hdr *h, const void *a, int depth, gr_vk_cb *into, in
     case OP_POLY_OFFSET: S.po = *(const p_poly_offset *)a; break;
     case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_DEPTH_CLAMP: S.depth_clamp = ((const p_depth_clamp *)a)->on; break;
+    case OP_ALPHA_REF: S.alpha_ref = ((const p_alpha_ref *)a)->ref; break;
     case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)a)->on; break;
     case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) S.tf[b->index] = *b; break; }
     case OP_TF_STATE: { const p_tf_state *b = a;   // begin writes from each buffer's start; pause / resume keep the positions (as nr_exec.c: the game's control buffer is not used)

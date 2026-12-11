@@ -85,6 +85,7 @@ static int spv_get_(const uint8_t key[8], const char *hex, uint32_t **spv, size_
 //   written as separate compares, by shader (Legends: Arceus). DM_SPV_MOBILE=<folder>: <folder>/<key>.spv in place of the translated SPIR-V, for trying one out
 #include "nr_spv_light.h"
 #include "nr_spv_pcf.h"
+#include "nr_spv_alpha.h"
 static int light_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_LIGHT_SHADERS"); v = e && *e == '1'; } return v; }
 static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
     if (!spv_get_(key, hex, spv, ns, vkr, nr)) return 0;
@@ -650,20 +651,32 @@ static VkBlendOp bop(int e) { switch (e) { case 2: return VK_BLEND_OP_SUBTRACT; 
 // the fragment module a pipeline gets: inputs the vertex stage never writes become (0, 0, 0, 1) (the Switch reads that; Vulkan refuses the pipeline), and float
 // outputs into integer colour targets hand over their bits as integers (the translated shaders write an integer target's bits through a float output: the outline
 // IDs and packed normals). A variant per shader, dropped inputs and integer targets, kept
-typedef struct fvar { nr_shader *fs; uint64_t drop; uint32_t um, sm; VkShaderModule m; struct fvar *next; } fvar;
+typedef struct fvar { nr_shader *fs; uint64_t drop; uint32_t um, sm; int af; VkShaderModule m; struct fvar *next; } fvar;
 static fvar *g_fvars;
-static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8]) {
+// NVN's alpha test (nr_spv_alpha.h): on by default, DM_NR_ALPHA_TEST=0 leaves it out (every fragment drawn, as before 12-10)
+int nr_alpha_test_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ALPHA_TEST"); v = !(e && *e == '0'); NLOG("alpha test: %s", v ? "drawn (the game's function and reference written into its pixel shaders; DM_NR_ALPHA_TEST=0 off)" : "left out (DM_NR_ALPHA_TEST=0)"); } return v; }
+static _Atomic unsigned g_alpha_n;
+static VkShaderModule frag_module_(nr_shader *fs, uint64_t written, const uint32_t cfmt[8], int af);
+static VkShaderModule frag_module(nr_shader *fs, uint64_t written, const uint32_t cfmt[8], int af) {   // (under a lock: pipelines are made on several threads, and the list of variants is shared)
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu); VkShaderModule m = frag_module_(fs, written, cfmt, af); pthread_mutex_unlock(&mu); return m;
+}
+// af: the alpha test's NVN function (1-7; 0 none), its reference the pipeline's specialization constant NR_ALPHA_SPEC
+static VkShaderModule frag_module_(nr_shader *fs, uint64_t written, const uint32_t cfmt[8], int af) {
     uint64_t drop = fs->in_mask & ~written; uint32_t um = 0, sm = 0;
     for (int i = 0; i < 8; i++) { int c = cfmt[i] ? nr_fmt_is_int((VkFormat)cfmt[i]) : 0; if (c && fs->out_cls[i] == 0) { if (c == 1) um |= 1u << i; else sm |= 1u << i; } }
-    if ((!drop && !um && !sm) || !fs->code) return fs->mod;
-    for (fvar *v = g_fvars; v; v = v->next) if (v->fs == fs && v->drop == drop && v->um == um && v->sm == sm) return v->m;
+    if ((um | sm) & 1) af = 0;   // (an integer target at 0: no alpha to test)
+    if ((!drop && !um && !sm && !af) || !fs->code) return fs->mod;
+    for (fvar *v = g_fvars; v; v = v->next) if (v->fs == fs && v->drop == drop && v->um == um && v->sm == sm && v->af == af) return v->m;
     uint32_t *code = fs->code; size_t nw = fs->nw; uint32_t *own = NULL;
     if (drop) { size_t n2; uint32_t *c2 = spv_drop_inputs(code, nw, drop, &n2); if (c2) { own = c2; code = c2; nw = n2; } }
     if (um | sm) { size_t n2; uint32_t *c2 = spv_int_outputs(code, nw, um, sm, &n2); if (c2) { free(own); own = c2; code = c2; nw = n2; } else NRED_ONCE(45, "shader %s: float outputs into integer targets could not be rewritten", fs->hex); }
+    if (af) { size_t n2; uint32_t *c2 = spv_alpha_test(code, nw, af, &n2);
+        if (c2) { free(own); own = c2; code = c2; nw = n2; unsigned n = ++g_alpha_n; if (n == 1 || n == 16 || n == 128) NLOG("alpha test: %u pixel shader variants made so far (the last: %s, function %d)", n, fs->hex, af); }
+        else NRED_ONCE(262, "shader %s: under an alpha test with no float colour output 0 to read: the test left out", fs->hex); }
     VkShaderModule m = fs->mod;
-    if (own) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = own }; if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = fs->mod; free(own); }
+    if (own) { spv_dump(own, nw * 4); VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = own }; if (nrv.vkCreateShaderModule(N.dev, &ci, NULL, &m)) m = fs->mod; free(own); }
     if (getenv("DM_NR_LOGVAR")) NLOG("fragment %s variant: inputs dropped %#llx, uint outputs %#x, sint outputs %#x", fs->hex, (unsigned long long)drop, um, sm);
-    fvar *v = calloc(1, sizeof *v); v->fs = fs; v->drop = drop; v->um = um; v->sm = sm; v->m = m; v->next = g_fvars; g_fvars = v;
+    fvar *v = calloc(1, sizeof *v); v->fs = fs; v->drop = drop; v->um = um; v->sm = sm; v->af = af; v->m = m; v->next = g_fvars; g_fvars = v;
     return m;
 }
 // a vertex format of the same size and components in the numeric type an input wants (0 float, 1 unsigned, 2 signed); as it is when there is none
@@ -767,6 +780,7 @@ static VkPipeline pso_make(const nr_pkey *k) {
                              VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
     VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 7, .pDynamicStates = dyn };
     VkPipelineShaderStageCreateInfo st[5]; uint32_t nst = 0; uint64_t written = vs->out_mask;
+    int af = nr_alpha_test_on() && k->pad_[2] >= 1 && k->pad_[2] <= 7 ? k->pad_[2] : 0; uint32_t aref = k->aref; VkSpecializationMapEntry ame = { NR_ALPHA_SPEC, 0, 4 }; VkSpecializationInfo asi = { 1, &ame, 4, &aref };   // (the alpha test's reference)
     uint32_t lval = k->pad_[1] ? (uint32_t)k->pad_[1] - 1 : 0; VkSpecializationMapEntry lme = { NR_LAYER_SPEC, 0, 4 }; VkSpecializationInfo lsi = { 1, &lme, 4, &lval };   // (DM_GR_LAYERED)
     for (int i = 2; i <= 4; i++) if (pr->sh[i]) written = pr->sh[i]->out_mask;   // (the last stage before the fragment one)
     if (k->tfcap == 2) {   // a capture as points (nr_tfp.c): the point variant, and the fragment shader copying its outputs into the targets
@@ -780,14 +794,14 @@ static VkPipeline pso_make(const nr_pkey *k) {
     } else
     for (int i = 0; i < 5; i++) { nr_shader *s = pr->sh[i]; if (!s || (i == 1 && k->discard)) continue;
         if ((i == 2 && !N.geom) || ((i == 3 || i == 4) && !N.tess)) { NRED_ONCE(44, "a program with a geometry / tessellation stage this device lacks: not drawn"); return VK_NULL_HANDLE; }
-        VkShaderModule m = i == 1 ? frag_module(s, written, k->cfmt) : s->mod;
+        VkShaderModule m = i == 1 ? frag_module(s, written, k->cfmt, af) : s->mod;
         if (i == 0 && glv) m = s->glmod;   // (GL depth on a GPU without clip control: the vertex stage's variant)
         int lay = i == 0 && k->pad_[1] && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];   // (DM_GR_LAYERED: the draw's layer from the specialization constant)
         if (i == 0) { uint64_t vdrop = 0;   // (outputs the fragment stage never reads; a program with tessellation / geometry stages keeps them all)
             if (vdrop_on() && pr->sh[1] && !k->discard && !pr->sh[2] && !pr->sh[3] && !pr->sh[4]) vdrop = s->out_mask & ~pr->sh[1]->in_mask;
             if (raw_u | raw_s | vdrop | lay) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s, vdrop, lay); if (rm) m = rm; else if (lay) return VK_NULL_HANDLE; } }   // (its integer-read / fewer-outputs / layer variant)
         if (i == 0 && k->pad_[1] && !lay) { NRED_ONCE(219, "DM_GR_LAYERED: a layered draw with geometry / tessellation stages: not drawn"); return VK_NULL_HANDLE; }
-        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main", .pSpecializationInfo = lay ? &lsi : NULL }; }
+        st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main", .pSpecializationInfo = lay ? &lsi : i == 1 && af ? &asi : NULL }; }
     VkPipelineTessellationStateCreateInfo ts = { .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, .patchControlPoints = 3 };
     VkFormat dsf = (VkFormat)k->dfmt;
     VkPipelineRenderingCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ncb, .pColorAttachmentFormats = cf,

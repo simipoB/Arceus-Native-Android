@@ -310,11 +310,13 @@ typedef struct {
     uint8_t sop[2][4];   // fail, pass, depth fail, compare: Vulkan values
     uint8_t tfcap, pad_[3];   // a transform feedback capture: 1 the vertex stage's capture variant alone, rasterizer discard, no attachments; 2 as points (nr_tfp.c:
                               //   the point variant + the copy-out fragment shader for pad_[0] RGBA32UI targets)
-    uint32_t chmask; uint64_t blend[8];
+    uint32_t chmask; uint32_t aref;   // (aref: the alpha test's reference as bits, with pad_[2] its NVN function 1-7; 0: no test. It takes what was padding before blend)
+    uint64_t blend[8];
     struct { uint8_t used, bind, inst, pad; uint32_t off, fmt, div; } attr[32];
     uint32_t stride[16];
 } nr_pkey;
 VkPipeline nr_pso_get(const nr_pkey *k);
+int nr_alpha_test_on(void);   // NVN's alpha test drawn (nr_spv_alpha.h; DM_NR_ALPHA_TEST=0: left out, as before 12-10)
 VkPipeline nr_cpso_get(nr_prog *p);
 // Captures as points (nr_tfp.c): on drivers without working vertex shader stores (Arm's own Mali driver). tf_draw / gr_vk_tf_draw: nr_tfp_fit → nr_tfp_key →
 //   the pipeline → nr_tfp_begin (targets, pass, viewport) → bind, push { first, rows }, draw → nr_tfp_end (pass end, compute copy into the capture buffers)

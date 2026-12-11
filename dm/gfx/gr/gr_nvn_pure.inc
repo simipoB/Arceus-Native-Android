@@ -885,7 +885,7 @@ GRN(nvnCommandBufferSetRenderEnableConditional, void, NVNcommandBuffer *c, NVNco
     else ONCE_LOG("[RED] SetRenderEnableConditional: the host draws anyway for now");
 }
 GRN(nvnCommandBufferSetDepthClamp, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_DEPTH_CLAMP, p_depth_clamp)->on = (en & 0xff) != 0; }
-GRN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { (void)c; ONCE_LOG("SetAlphaRef %.3f: the host has no alpha test (ColorStateSetAlphaTest is only recorded)", r); }
+GRN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { p_alpha_ref *p = REC(c, OP_ALPHA_REF, p_alpha_ref); p->ref = r; p->pad = 0; }   // (the test itself: gr_vk.c / nr_shader.c, DM_NR_ALPHA_TEST)
 GRN(nvnCommandBufferSetLineWidth, void, NVNcommandBuffer *c, float w) { (void)c; if (w != 1.0f) ONCE_LOG("SetLineWidth %.2f: Metal has only 1-pixel lines", w); }
 GRN(nvnCommandBufferSetPointSize, void, NVNcommandBuffer *c, float s) { (void)c; (void)s; ONCE_LOG("SetPointSize: the point size comes from the shader"); }
 GRN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en, int idx) { (void)c; if ((en & 0xff) && idx != -1 && idx != 0xffff) ONCE_LOG("[RED] SetPrimitiveRestart index %#x: Metal only accepts all ones", idx); }

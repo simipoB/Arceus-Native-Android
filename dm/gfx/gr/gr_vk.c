@@ -430,7 +430,7 @@ static uint8_t ld_cover(void) {
     const gr_draw_state *S = NX.S; const p_draw *dw = NX.dw; const p_draw_idx *di = NX.di; if (!S || (!dw && !di)) return 0;
     int prim = dw ? dw->prim : di->prim, cnt = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances; if (!inst) inst = 1;
     if ((dw ? dw->ind || dw->mdi_cnt : di->ind || di->mdi_cnt) || cnt < 3 || cnt > 6 || inst != 1 || P.samples > 1 || !tri_prim(prim)) return 0;
-    if (S->poly.mode != NVN_POLYGON_MODE_FILL || S->poly.cull != NVN_FACE_NONE || S->rast_discard || S->ms.a2c || S->color.logic_op != NVN_LOGIC_OP_COPY) return 0;
+    if (S->poly.mode != NVN_POLYGON_MODE_FILL || S->poly.cull != NVN_FACE_NONE || S->rast_discard || S->ms.a2c || S->color.logic_op != NVN_LOGIC_OP_COPY || S->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) return 0;   // (an alpha test may drop fragments, as a discard)
     if ((P.hd && S->ds.dt) || (P.hs && S->ds.st)) return 0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); if (!pr || vertex_side_extra(pr) || fs_kills(pr->sh[1])) return 0;
     if (S->nvp < 1) return 0;
@@ -1144,6 +1144,8 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (S->poly.cull == NVN_FACE_FRONT_AND_BACK) GRET0;
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;   // (a compute program left bound does not join a draw: nr_exec.c cur_prog)
     nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0]) { NRED_ONCE(203, "DM_GR=2: a draw without a vertex shader"); GRET0; }
+    { static int al = -1; if (al < 0) al = getenv("DM_GR_ALPHALOG") != NULL;   // (diagnosis: the draws under an NVN alpha test, by function and pixel shader)
+      if (al && S->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) NLOG("[gr] alpha test: draw %ld func %u ref %g fs %s blend %#x a2c %d depth %d/%d", g_dn, (unsigned)S->color.alpha_func, (double)S->alpha_ref, pr->sh[1] ? pr->sh[1]->hex : "-", (unsigned)S->color.blend_en, S->ms.a2c, S->ds.dt, S->ds.dw); }
     if (gprog_stw(pr)) { P.anystw = 1; if (gnarrow_on()) P.stw = 1; }
     if (P.defer) hoist_note_draw(pr, B, dw, di);
     if (half_on()) half_check(pr, S);   // (its shaders write storage: a full barrier after this pass; no barrier kept inside it, gr_vk_barrier_keeps)
@@ -1158,6 +1160,10 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     k.front = (uint8_t)(ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     k.clamp = (uint8_t)!!S->depth_clamp; k.depth_zero = (uint8_t)N.depth_zero; k.a2c = S->ms.a2c;
     k.logic_en = S->color.logic_op != NVN_LOGIC_OP_COPY; k.logic_op = (uint8_t)S->color.logic_op; k.chmask = S->chmask.mask;
+    if (S->color.alpha_func >= NVN_ALPHA_FUNC_NEVER && S->color.alpha_func < NVN_ALPHA_FUNC_ALWAYS && pr->sh[1] && nr_alpha_test_on()) {   // (NVN's alpha test: the function into the pipeline's pixel shader variant, the reference its specialization constant; nr_spv_alpha.h)
+        k.pad_[2] = (uint8_t)S->color.alpha_func; if (S->color.alpha_func != NVN_ALPHA_FUNC_NEVER) { float r = S->alpha_ref; if (r == 0) r = 0; memcpy(&k.aref, &r, 4); } }
+    { static int ff = -1; static float fr; if (ff < 0) { const char *e = getenv("DM_NR_ALPHA_FORCE"); ff = 0; if (e) sscanf(e, "%d,%f", &ff, &fr); }   // (a test: DM_NR_ALPHA_FORCE=<function 1-7>,<reference> puts every draw under that alpha test)
+      if (ff >= 1 && ff <= 7 && pr->sh[1]) { k.pad_[2] = (uint8_t)ff; memcpy(&k.aref, &fr, 4); } }
     if (P.lay_on) k.pad_[1] = (uint8_t)(layered_on() == 2 ? 1 : P.lay + 1);   // (DM_GR_LAYERED: the layer this draw writes, its vertex shader's specialization; =2, a test: all on the first layer)
     for (int i = 0; i < 8; i++) if (k.cfmt[i] && (S->color.blend_en >> i & 1)) { k.blend_en |= (uint8_t)(1u << i); memcpy(&k.blend[i], &S->blend[i], sizeof S->blend[i]); }   // (only what the pipeline uses, nr_exec.c's rule: old blend values in targets that do not blend made one pipeline many keys)
     k.dt = (uint8_t)(P.hd && S->ds.dt); k.dw = (uint8_t)(k.dt && S->ds.dw); k.dcmp = (uint8_t)(k.dt ? cmp_of(S->ds.df) : VK_COMPARE_OP_ALWAYS);

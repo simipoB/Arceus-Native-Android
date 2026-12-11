@@ -1184,6 +1184,7 @@ static void op(uint32_t o, const void *a) {
     case OP_BLEND_COLOR: memcpy(S.blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
     case OP_RAST_DISCARD: S.rast_discard = ((const p_rast_discard *)a)->on; break;
+    case OP_ALPHA_REF: break;   // (the alpha test is drawn by the game renderer's path, gr_vk.c; these lists come from the host's NVN, which does not record it)
     case OP_DRAW: draw((const p_draw *)a, NULL); break;
     case OP_DRAW_IDX: draw(NULL, (const p_draw_idx *)a); break;
     case OP_DISPATCH: dispatch((const p_dispatch *)a); break;

@@ -14,6 +14,7 @@ typedef struct {
     float blend_color[4]; p_poly_offset po; int32_t depth_clamp, rast_discard;
     float vp[16][4], dr[16][2]; int32_t nvp; int32_t sc[16][4]; int32_t nsc;
     float line_width;
+    float alpha_ref;                                      // the alpha test's reference (OP_ALPHA_REF; its function is color.alpha_func)
     p_tf_bind tf[4]; uint64_t tf_off[4]; int32_t tf_on;   // transform feedback: the capture buffers, how far each is written, capturing (OP_TF_BIND / OP_TF_STATE)
 } gr_draw_state;
 
