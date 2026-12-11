@@ -1,5 +1,5 @@
 name: Bug report
-description: Something doesn't work in Galar Native (Pokémon Sword / Shield)
+description: Something doesn't work in Arceus Native (Pokémon Legends: Arceus)
 labels: ["bug"]
 body:
   - type: markdown
@@ -32,9 +32,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: Galar Native version
+      label: Arceus Native version
       description: The first line of the log says "app version code ...".
-      placeholder: e.g. 0.81
+      placeholder: e.g. 1.1
     validations:
       required: true
   - type: dropdown
@@ -42,8 +42,7 @@ body:
     attributes:
       label: Game
       options:
-        - Pokémon Shield
-        - Pokémon Sword
+        - Pokémon Legends: Arceus
     validations:
       required: true
   - type: dropdown
@@ -63,9 +62,9 @@ body:
       label: Logs
       description: |
         **The file is not added for you: attach it yourself** (tap "Paste, drop, or click to add files" under this box). An issue without it usually can't be fixed.
-        Easiest: ☰ → Bug reports → **Make a debug report** (also offered after a crash), and attach the `...-debug-report.zip` from Download. It holds both logs, Android's crash record and your phone's GPU and driver details.
-        Otherwise attach `PokemonShield-log-previous.txt` (or the Sword one) **from the run where the problem happened**, and `PokemonShield-log.txt` too: from v0.96 they are in `Documents/Galar Native/Logs` (older versions: Download).
-        For a picture problem, ☰ → Bug reports → **Capture a frame** where it shows, and attach the `...-frame-capture.zip` from Download.
+        Easiest: ☰ → System → **Make a debug report** (also offered after a crash), and attach the `...-debug-report.zip` from Download. It holds both logs, Android's crash record and your phone's GPU and driver details.
+        Otherwise attach the `...-log-previous.txt` file **from the run where the problem happened**, and the `...-log.txt` file too. They are in `Documents/NXNative/Logs` (or Download if Documents can't be written).
+        For a picture problem, ☰ → System → Bug reports → **Capture a frame** where it shows, and attach the `...-frame-capture.zip` from Download.
       placeholder: Drag the files here
     validations:
       required: true
