@@ -56,6 +56,11 @@ public final class SaveImportTest {
             count = SaveImport.install(new ByteArrayInputStream("raw save".getBytes(StandardCharsets.UTF_8)), target, "main");
             if (count != 1 || !"raw save".equals(new String(Files.readAllBytes(new File(target, "main").toPath()), StandardCharsets.UTF_8)))
                 throw new AssertionError("a bare save file was not imported");
+            // PKHeX's export under another name (a browser's "main (1)"): one lone file is the save and becomes main
+            count = SaveImport.install(new ByteArrayInputStream("pkhex save".getBytes(StandardCharsets.UTF_8)), target, "main (1)");
+            if (count != 1 || !"pkhex save".equals(new String(Files.readAllBytes(new File(target, "main").toPath()), StandardCharsets.UTF_8)) || target.list().length != 1)
+                throw new AssertionError("a renamed save file did not become main: " + String.join(",", target.list()));
+            if (!SaveImport.lastFiles.equals("main (was main (1))")) throw new AssertionError("wrong file list: " + SaveImport.lastFiles);
             try { SaveImport.install(new ByteArrayInputStream("x".getBytes(StandardCharsets.UTF_8)), target, "broken.zip"); throw new AssertionError("a broken .zip was taken as a save file"); }
             catch (IOException expected) { }
         } finally {

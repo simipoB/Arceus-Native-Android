@@ -94,7 +94,17 @@ final class SaveImport {
             if (!lifted.renameTo(staging)) { deleteTree(lifted); throw new IOException("could not arrange the imported save"); }
             files = count(staging);
         }
-        { String[] names = staging.list(); java.util.Arrays.sort(names); lastFiles = String.join(", ", names); }
+        // One file and no main (PKHeX's export saved as "main (1)", "main.bin", "PokemonShield.sav", a browser's renamed download): the games open
+        //   save:/main only, so that file kept its name and the game started anew (Paldea #31). One lone file is the save: it becomes main.
+        String renamedFrom = null;
+        if (!new File(staging, "main").exists()) {
+            File[] ch = staging.listFiles();
+            if (ch != null && ch.length == 1 && ch[0].isFile() && !Files.isSymbolicLink(ch[0].toPath())) {
+                if (!ch[0].renameTo(new File(staging, "main"))) { deleteTree(staging); throw new IOException("could not arrange the imported save"); }
+                renamedFrom = ch[0].getName();
+            }
+        }
+        { String[] names = staging.list(); java.util.Arrays.sort(names); lastFiles = String.join(", ", names) + (renamedFrom != null ? " (was " + renamedFrom + ")" : ""); }
 
         deleteTree(backup);
         boolean hadPrevious = target.exists();
