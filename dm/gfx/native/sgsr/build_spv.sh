@@ -18,6 +18,12 @@ rep = [('#version 300 es', '#version 450'),
        ('\tcolor.w = 1.0;  //assume alpha channel is not used', '\tcolor.w = textureLod(ps0,in_TEXCOORD0.xy,0.0).w;  // (nr: the image\'s own alpha)')]
 if sys.argv[3] == 'hdr':
     rep += [('color.%s = clamp((color.%s+deltaY),0.0,1.0);' % (c, c), 'color.%s = max((color.%s+deltaY),0.0);' % (c, c)) for c in 'xyz']
+    # (12-10) float targets hold values far over 1: at mediump (16-bit floats on Adreno and Mali) the 12-tap sums and weight * value products pass 65504, give
+    #   inf, then inf - inf = NaN, and one NaN texel in a bloom / exposure source turns the whole scene white or black for good (the exposure carries over frames).
+    #   So the HDR form computes at highp and writes the plain bilinear colour when its result is not a finite number
+    rep += [('precision mediump float;', 'precision highp float;'),
+            ('binding = 0) uniform mediump sampler2D ps0;', 'binding = 0) uniform highp sampler2D ps0;'),
+            ('deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);', 'deltaY = (isnan(deltaY) || isinf(deltaY)) ? 0.0 : clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);')]
 for old, new in rep:
     assert s.count(old) == 1, old
     s = s.replace(old, new)

@@ -87,15 +87,35 @@ static void sg_barrier(VkCommandBuffer cb) {   // (all images stay in GENERAL: o
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
+// Which scaled images are upscaled (12-10). Before: every one a full-size pass sampled, float targets too. Those are never the picture: they are the bloom and
+//   exposure sources (Sword / Shield: 320x180 B10G11R11 images read by the unscaled 160x90 level; Legends: Arceus: a 320x180 RGBA16F one). The shader ran at
+//   mediump there, and with values over ~1000 its weight * value products pass a 16-bit float's range: inf, then NaN, and the exposure the games carry from
+//   frame to frame stayed NaN: the whole 3D scene white (Shield, S25+ 12-10) or black (Arceus, 12-05) from the first step under 100 %, while lavapipe (32-bit
+//   mediump) drew it right. Now only the 8 / 10-bit colour picture formats; DM_NR_SGSR_HDR=1: float targets too, with the highp, finite-checked HDR form.
+//   One-channel masks (R8) were upscaled as well, to no gain (the shader reads green as luma) and a pass split each: left out
+static int sg_fmt_ok(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return 1;
+    default: break; }
+    static int hdr = -1; if (hdr < 0) { const char *e = getenv("DM_NR_SGSR_HDR"); hdr = e && atoi(e) > 0; if (hdr) NLOG("SGSR: float targets upscaled too (DM_NR_SGSR_HDR=1)"); }
+    static int all = -1; if (all < 0) { const char *e = getenv("DM_NR_SGSR_ALL"); all = e && atoi(e) > 0; }   // (=1: any filterable colour format, as before 12-10)
+    return all || (hdr && fmt_hdr(f));
+}
+int nr_sgsr_takes(const nr_img *x) {   // (the callers' check before they end a pass for an upscale: gr_vk.c gr_vk_sgsr, nr_exec.c sgsr_prepare)
+    return x && x->img && x->scaled && !x->drop && x->levels == 1 && x->layers <= 1 && !x->is3d && x->samples <= 1 && (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && sg_fmt_ok(x->fmt);
+}
 nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *x) {
     if (!cb || !x || !x->img || !x->scaled || x->drop || x->levels != 1 || x->layers > 1 || x->is3d || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return NULL;
-    if (nr_fmt_is_int(x->fmt) || !(x->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return NULL;
+    if (nr_fmt_is_int(x->fmt) || !(x->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !sg_fmt_ok(x->fmt)) return NULL;
     VkFormatProperties fp; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, x->fmt, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return NULL;
     int rp = nr_rp_on(); if (!rp && !N.dynren) return NULL;
     if (!sg_base()) return NULL;
     nr_img *t = nr_img_twin(x); if (!t || t == x || !t->img || !(t->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || t->fmt != x->fmt) { G.fails++; return NULL; }
     VkPipeline p = sg_pipe(t->fmt, rp); if (!p) return NULL;
+    { static int rd = -1; if (rd < 0) { const char *e = getenv("DM_NR_SGSR_READ"); rd = !(e && *e == '0'); }   // (the upscale samples x: the pass that drew it must keep its store. Before 12-10 only the twin was
+      if (rd) nr_img_read(x); }                                                                                    //   marked (nr_tex_view), so x's store was left out once nothing else read it: on a tiler the upscale read undefined memory)
     VkImageView sv = nr_view_get(x, VK_IMAGE_VIEW_TYPE_2D, x->fmt, 0, 1, 0, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView dv = nr_view_get(t, VK_IMAGE_VIEW_TYPE_2D, t->fmt, 0, 1, 0, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkDescriptorSet ds = sv && dv ? nr_desc_alloc(G.dsl) : VK_NULL_HANDLE; if (!ds) { G.fails++; return NULL; }

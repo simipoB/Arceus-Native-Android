@@ -220,6 +220,7 @@ void nr_res_host(float s);                    // the settings' 3D render scale (
 // filled by nr_sgsr_up outside any pass (it returns the twin, or NULL: the scaled image is bound as before). g_nr_sgsr_bind: set by nr_exec.c around such a draw's bindings
 int nr_sgsr_on(void) __attribute__((weak));
 nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *scaled) __attribute__((weak));
+int nr_sgsr_takes(const nr_img *scaled) __attribute__((weak));   // 1: nr_sgsr_up would upscale it (its format and shape); asked before a pass is ended for it
 extern int g_nr_sgsr_bind;                          // a scale other than 1 is possible this run
 void nr_res_frame(void);                      // each frame's end (nr_exec_frame_end): the automatic scale, and objects freed once no frame in flight uses them
 static inline float nr_img_sx(const nr_img *x) { return x && x->scaled ? (float)x->w / (float)x->lw : 1.0f; }
