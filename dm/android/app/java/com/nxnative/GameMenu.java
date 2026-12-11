@@ -169,7 +169,8 @@ public final class GameMenu {
     private static LinearLayout titleRow(Activity a, LinearLayout c, String title, String tag) {
         LinearLayout r = new LinearLayout(a); r.setGravity(Gravity.CENTER_VERTICAL);
         r.addView(text(a, title, 16, TEXT, true), new LinearLayout.LayoutParams(0, -2, 1));
-        if (tag != null) { TextView tg = text(a, tag, 11, accent(a), true); tg.setBackground(round(0, dp(a, 10), dp(a, 1), accent(a))); tg.setPadding(dp(a, 8), dp(a, 2), dp(a, 8), dp(a, 2)); r.addView(tg); }
+        if (tag != null && !tag.isEmpty()) { TextView tg = text(a, tag, 11, accent(a), true);   // (no tag: no empty pill, the den card outside a lobby)
+            tg.setBackground(round(0, dp(a, 10), dp(a, 1), accent(a))); tg.setPadding(dp(a, 8), dp(a, 2), dp(a, 8), dp(a, 2)); r.addView(tg); }
         c.addView(r); return r;
     }
     private static TextView pill(Activity a, String label, boolean on) {
