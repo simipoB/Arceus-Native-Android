@@ -194,7 +194,7 @@ typedef struct nr_img {
     uint64_t stamp, seen; const void *span;   // (CPU-filled: the dirty-page generation of the uploaded content, the last check, its tracked range: nr_img_ready)
     VkImageUsageFlags usage; VkImageCreateFlags cflags; uint8_t fixed; VkFormat twin;   // (cflags: as made, for imageless framebuffers, nr_rp.c)
       // fixed: 1 not mutable, 2 views only in fmt / twin (a format list: keeps Adreno's UBWC, Mali's AFBC)
-    uint64_t st_fr; int st_lastp; uint8_t st_n, st_kcur, wr_k;   // (stores left out, nr_exec.c: this frame's count of passes drawing into it, the current one's k, the last writer's k)
+    uint64_t st_fr; int st_lastp; uint8_t st_n, st_kcur, wr_k; uint32_t st_id;   // (stores left out, nr_exec.c: this frame's count of passes drawing into it, the current one's k, the last writer's k)
     int wr_p; uint8_t wr_s, wr_skipped;   // the pass that last drew into it (its place in the frame + 1, 0 none), the attachment slot, whether its store was left out (nr_exec.c)
     nr_view *views; int nviews;
     struct nr_img *next;

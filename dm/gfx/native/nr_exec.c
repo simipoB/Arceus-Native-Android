@@ -84,14 +84,23 @@ enum { ST_P = 1024, ST_S = 9 };   // (slots 0-7 colour, 8 depth / stencil)
 // A place is (the image's memory, the slot, k): the k-th pass this frame drawing into that image. Before 12-09 it was the pass's number in the frame, and passes
 //   that come and go (shadow maps every other frame, empty passes, merges) moved every later pass onto another's place: a store needed by one pass was left out
 //   for another drawing the same image (S25+ Arceus pint2: black frames with garbage strips now and then). k counts only that image's own writers
-typedef struct { const uint8_t *mem; uint32_t fmt; uint16_t seen; uint8_t need, slot, k, used; } st_ent;
+// Each place also keeps which image it learnt (id: a number each image takes at its first pass, DM_NR_ST_BYIMG=0 off): an image made new at an old one's memory
+//   (the game's pools freed and made again at the same address, a scene or battle change) starts learning from nothing. Before 12-11 it took over the old image's
+//   "3 frames, never read" at once, so its first pass was not stored: an image drawn once (a reflection or capture made as an area loads) kept whatever the
+//   driver's memory held for good: on Scarlet's lake, a tile mosaic of old frames (the battle menu and the touch controls in the water, S25+ pint22)
+typedef struct { const uint8_t *mem; uint32_t fmt, id; uint16_t seen; uint8_t need, slot, k, used; } st_ent;
 #define STH 16384
-static st_ent g_sth[STH]; static uint64_t g_st_fr = 1, g_st_full;
-static st_ent *st_find(const uint8_t *mem, int slot, int k, int make) {
+static st_ent g_sth[STH]; static uint64_t g_st_fr = 1, g_st_full, g_st_newimg; static uint32_t g_st_ids;
+static int st_byimg(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ST_BYIMG"); v = !(e && !strcmp(e, "0")); } return v; }
+static uint32_t st_id(nr_img *x) { if (!st_byimg()) return 0; if (!x->st_id) x->st_id = __atomic_add_fetch(&g_st_ids, 1, __ATOMIC_RELAXED); return x->st_id; }
+static st_ent *st_find(nr_img *x, int slot, int k, int make) {
+    const uint8_t *mem = x->mem; uint32_t id = st_id(x);
     uint32_t h = (uint32_t)(((uintptr_t)mem >> 6) * 0x9e3779b1u) ^ (uint32_t)(slot * 0x85ebca6bu) ^ (uint32_t)(k * 0xc2b2ae35u);
     for (int i = 0; i < 64; i++) { st_ent *e = &g_sth[(h + i) & (STH - 1)];
-        if (e->used && e->mem == mem && e->slot == slot && e->k == k) return e;
-        if (!e->used) { if (!make) return NULL; *e = (st_ent){ .mem = mem, .slot = (uint8_t)slot, .k = (uint8_t)k, .used = 1 }; return e; } }
+        if (e->used && e->mem == mem && e->slot == slot && e->k == k) {
+            if (e->id == id) return e; if (!make) return NULL;   // (another image at this memory: unknown until it is learnt again)
+            *e = (st_ent){ .mem = mem, .id = id, .slot = (uint8_t)slot, .k = (uint8_t)k, .used = 1 }; g_st_newimg++; return e; }
+        if (!e->used) { if (!make) return NULL; *e = (st_ent){ .mem = mem, .id = id, .slot = (uint8_t)slot, .k = (uint8_t)k, .used = 1 }; return e; } }
     g_st_full++; return NULL;   // (crowded: not learnt, never left out)
 }
 static int st_k(nr_img *x, int pidx) {   // this pass's k for x (asked again in the same pass, or for a restart at its place: the same k)
@@ -101,7 +110,7 @@ static int st_k(nr_img *x, int pidx) {   // this pass's k for x (asked again in 
 }
 static int st_warm(void);
 static void st_count(nr_img *x, int slot, int k, uint32_t fmt) {   // (at a pass's end: it drew x in slot)
-    st_ent *t = st_find(x->mem, slot, k, 1); if (!t) return;
+    st_ent *t = st_find(x, slot, k, 1); if (!t) return;
     if (t->fmt != fmt || !t->seen) { t->fmt = fmt; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++;
 }
 static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt);
@@ -194,7 +203,7 @@ static int clear_whole(void) {   // the scissor (if any) covers the whole target
 // (sampled, copied, loaded by a later pass, shown) marks it needed for good. A place seen 3 frames with the same image and never needed is left out. DM_NR_NOSTORESKIP=1: never
 static int storeskip_on(void) { static int v = -1; if (v < 0) { const char *x = getenv("DM_NR_NOSTORESKIP"); v = !(x && strcmp(x, "0")); } return v; }
 void nr_img_read(nr_img *x) {
-    if (!x || !x->wr_p) return; int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x->mem, s, x->wr_k, 0) : NULL;
+    if (!x || !x->wr_p) return; int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x, s, x->wr_k, 0) : NULL;
     if (t && !t->need) { t->need = 1; if (x->wr_skipped) { g_st_late++; NRED_ONCE(132, "a store left out was needed after all (pass %d slot %d, the image's pass %d this frame): kept from now on", p, s, x->wr_k); } }
     x->wr_skipped = 0;
 }
@@ -207,7 +216,7 @@ void nr_exec_frame_end(void) {
     g_st_fr++;   // (stores left out: each image's passes counted from 0 again)
     { static uint64_t fr; if (narrow_on() && ++fr % 1800 == 0) NLOG("barriers: %llu narrow, %llu passes begun again for a vertex-side read", (unsigned long long)g_nnarrow, (unsigned long long)g_nbreak); }
     { uint64_t a = nr_pso_absent(); if (a != g_st_abs0) { g_st_calm = 0; g_st_held++; } else if (g_st_calm < 1000) g_st_calm++; g_st_abs0 = a; }
-    static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame; %llu frames held for pipelines being made)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx, (unsigned long long)g_st_held);
+    static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame; %llu frames held for pipelines being made; %llu places learnt again for a new image)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx, (unsigned long long)g_st_held, (unsigned long long)g_st_newimg);
     { static int every = -1; if (every < 0) { const char *x = getenv("DM_NR_STLOG"); every = x ? 1 : 0; }   // (DM_NR_STLOG=1: the counts every frame)
       if (every) NLOG("stores left out so far: %llu, needed after all: %llu (%d passes this frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx); }
     g_pidx = 0;
@@ -227,7 +236,7 @@ void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   /
     st_count(x, slot, x->wr_k, fmt);
 }
 static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt) {
-    int k = st_k(x, pidx); const st_ent *t = st_find(x->mem, slot, k, 0);
+    int k = st_k(x, pidx); const st_ent *t = st_find(x, slot, k, 0);
     return t && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm();
 }
 static int st_skip(int slot, const nr_img *x, uint32_t fmt) {
