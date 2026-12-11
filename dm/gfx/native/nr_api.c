@@ -504,7 +504,8 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
 }
 
 // ---------- The rest of the backend API the game layer (hle_nvn.c) calls ----------
-void nr_pool_add_ex(const void *mem, uint64_t size, int flags) { (void)flags; nr_pool_add(mem, size); }   // (every pool is GPU-visible here)
+int nr_pool_bare(const void *mem, uint64_t size, int flags);
+void nr_pool_add_ex(const void *mem, uint64_t size, int flags) { if (nr_pool_bare(mem, size, flags)) return; nr_pool_add(mem, size); }   // (every pool is GPU-visible here, but a render-target one: nr_core.c)
 void nr_pool_flags(const void *mem, int flags) { (void)mem; (void)flags; }
 void nr_alias_drop_pool(const void *pool) { (void)pool; }
 int nr_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) { (void)len; VkBuffer b; VkDeviceSize o; if (!nr_pool_buf(addr, &b, &o, NULL)) return 0; if (buf) *buf = NULL; if (off) *off = o; return 1; }
