@@ -15,6 +15,7 @@ static int rts_on(void);
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/bc_gpu.h"
 static void bc_layer_setup(void);
+static void guard_install(void);
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -254,6 +255,7 @@ static void init_dev(void) {
     if (N.maxpush) { VkPhysicalDevicePushDescriptorPropertiesKHR pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
         nrv.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdPushDescriptorSetKHR"); N.maxpush = nrv.vkCmdPushDescriptorSetKHR ? pp.maxPushDescriptors : 0; NLOG("push descriptors: programs with up to %u descriptors", N.maxpush); }
+    guard_install();   // (the lost-device and hang guard, below nr_mt's and nr_mm's wrappers: they call it)
     nr_mt_install();   // (DM_NR_MT: the submission's commands recorded on worker threads, nr_mt.c; after every vkCmd* is loaded, before anything records)
     { void nr_mm_install(void); nr_mm_install(); }   // (DM_NR_MM=<folder>, a PC test: the frame written out for the Mali cost model, nr_mm.c)
     if (N.host_import && !nrv.vkGetPhysicalDeviceProperties2) N.host_import = 0;
@@ -502,6 +504,7 @@ int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *lef
 enum { NSUB = 4, CHUNK = 32u << 20 };
 static nr_sub g_subs[NSUB]; static int g_subi;
 static uint64_t g_fence_next = 1, g_fence_done;
+static uint64_t g_pre_up;   // (texture bytes in the current set-up command buffer: nr_pre_uploaded)
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_nr_qmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_nr_pqmu = PTHREAD_MUTEX_INITIALIZER;   // N.qpres when it is a queue of its own
@@ -610,13 +613,119 @@ static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static
 //   a frozen or black game and nothing in the report (26 open reports, 11-24 .. 12-09). The last 32 passes begun are kept (a few stores each pass) ----------
 static struct { uint64_t frame; uint32_t w, h, cf, df; } g_crumb[32]; static _Atomic uint32_t g_crumb_n;
 __attribute__((weak)) void dm_crash_note(int in_game);
+uint64_t nr_sub_splits(void); uint64_t nr_upload_bytes(void); uint64_t nr_last_fence(void);
+static uint64_t nr_done_fence(void) { return g_fence_done; }
 __attribute__((noreturn)) void nr_device_lost(const char *where, int r) {
     static _Atomic int once; if (atomic_exchange(&once, 1)) { for (;;) pause(); }   // (one thread reports; the others stop here)
-    NLOG("[RED] FATAL the GPU device is lost (%s, %d): the run ends here. The last passes recorded, oldest first:", where, r);
+    NLOG("[RED] FATAL %s (%s, %d): the run ends here. The last passes recorded, oldest first:", r == VK_TIMEOUT ? "the GPU stopped answering" : "the GPU device is lost", where, r);
+    NLOG("[RED]    GPU %s, driver %#x, frame %llu, submission %llu (%llu done), %llu parts sent early, %.1f MB of textures uploaded so far", N.props.deviceName, N.props.driverVersion,
+         (unsigned long long)nr_cur_frame(), (unsigned long long)nr_last_fence(), (unsigned long long)nr_done_fence(), (unsigned long long)nr_sub_splits(), nr_upload_bytes() / 1048576.0);
     uint32_t n = atomic_load(&g_crumb_n);
     for (uint32_t i = n > 32 ? n - 32 : 0; i < n; i++) { int k = (int)(i % 32);
         NLOG("[RED]    frame %llu pass %ux%u colour %u depth %u", (unsigned long long)g_crumb[k].frame, g_crumb[k].w, g_crumb[k].h, g_crumb[k].cf, g_crumb[k].df); }
     fflush(stderr); if (dm_crash_note) dm_crash_note(0); abort();
+}
+// ---------- Indirect and index reads kept inside the pool (DM_NR_IND_BOUND=0: unchecked, as before). An indirect draw's records, a multi-draw's count and an indexed
+//   draw's indices are read by the GPU from the game's pool at the address the game gave; nothing held the read inside the pool's buffer. A record or an index
+//   past its end (a multi-draw's maximum of 65535 records near a pool's end, a count left from a freed pool) is a read outside the buffer: undefined, and on Adreno
+//   and Mali a GPU page fault = a lost device. Vulkan caps a multi-draw's count at the maximum given, so bounding the maximum bounds the GPU's reads ----------
+static int ind_bound_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_IND_BOUND"); v = !(e && !strcmp(e, "0")); } return v; }
+static _Atomic uint64_t g_ind_cut;
+uint32_t nr_ind_fit(VkDeviceSize left, uint32_t max, uint32_t stride, uint32_t rec) {
+    if (!ind_bound_on()) return max;
+    uint64_t n = left < rec ? 0 : stride ? 1 + (left - rec) / stride : 1;
+    if (n >= max) return max;
+    uint64_t k = atomic_fetch_add(&g_ind_cut, 1) + 1; if (!(k & (k - 1))) NLOG("[RED] an indirect draw's records run past their pool's end (%u of %u bytes, %llu bytes left): %llu of %u kept (%llu such so far)", rec, stride, (unsigned long long)left, (unsigned long long)n, max, (unsigned long long)k);
+    return (uint32_t)n;
+}
+uint32_t nr_idx_fit(VkDeviceSize left, uint32_t count, uint32_t bpi) {
+    if ((uint64_t)count * bpi <= left || !ind_bound_on()) return count;
+    uint64_t k = atomic_fetch_add(&g_ind_cut, 1) + 1; if (!(k & (k - 1))) NLOG("[RED] a draw's %u indices of %u bytes run past their pool's end (%llu bytes left): cut short (%llu such so far)", count, bpi, (unsigned long long)left, (unsigned long long)k);
+    return (uint32_t)(left / bpi);
+}
+// ---------- The guard (DM_NR_GUARD=0: off, the driver's own calls as before). Every call that can report a lost device or wait on the GPU goes through here, whoever
+//   makes it (nr, gr, the upload-ahead worker, the present thread, the Mali check, DM_NR_MT's and DM_NR_MM's own wrappers, which are installed after it):
+//   - VK_ERROR_DEVICE_LOST from any of them ends the run with the report above. Before, only the frame's own submissions and two waits did; a lost device seen first by
+//     the upload-ahead worker, a present, an acquire or a fence poll was logged at most and the game carried on frozen or black.
+//   - vkWaitForFences waits a second at a time. A wait that the caller made endless (the next use of a submission's slot, a one-off's end, the worker's batch, the
+//     present's frame) is logged at 3 s and, after DM_NR_HANG_S seconds (20; 0: endless as before), taken as a hung GPU: the run ends with the report. Stock Adreno and
+//     Mali drivers report a hang as a lost device themselves after 2-10 s; Turnip, PanVK and Xclipse can leave the wait pending for good (a frozen picture, then
+//     Android's "not responding", and nothing in the report).
+//   - vkQueueSubmit, vkQueueWaitIdle and vkDeviceWaitIdle are watched by a thread (a tick a second): one that has not returned after DM_NR_HANG_S of its ticks is a
+//     hung driver, reported the same way. Ticks, not clock time: a process Android froze in the background and thawed an hour later has not hung.
+//   Presents and acquires are not timed (a present can wait in the window system for as long as the screen is off).
+//   DM_NR_TEST_LOST=<n>: the n-th submission answers "device lost" (a test of the exit and of the report offer at the next start) ----------
+static struct { PFN_vkQueueSubmit submit; PFN_vkWaitForFences wait; PFN_vkGetFenceStatus status; PFN_vkQueueWaitIdle qidle; PFN_vkDeviceWaitIdle didle;
+                PFN_vkQueuePresentKHR present; PFN_vkAcquireNextImageKHR acquire; } GD;
+enum { GW_N = 16 };
+static struct { _Atomic uint64_t seq; const char *_Atomic what; } g_gw[GW_N]; static _Atomic uint64_t g_gw_seq;   // the watched calls in progress
+static int g_hang_s = 20; static long g_test_lost; static _Atomic long g_nsubmit;
+static int gw_enter(const char *what) {
+    uint64_t q = atomic_fetch_add(&g_gw_seq, 1) + 1;
+    for (int i = 0; i < GW_N; i++) { uint64_t z = 0; if (atomic_compare_exchange_strong(&g_gw[i].seq, &z, q)) { atomic_store(&g_gw[i].what, what); return i; } }
+    return -1;   // (more calls at once than places: this one not watched)
+}
+static void gw_leave(int i) { if (i >= 0) atomic_store(&g_gw[i].seq, 0); }
+static void *gw_main(void *a) {
+    (void)a; uint64_t last[GW_N] = { 0 }; int ticks[GW_N] = { 0 }; uint64_t sv[NSUB] = { 0 }; int st[NSUB] = { 0 };
+    for (;;) {
+        struct timespec ts = { 1, 0 }; nanosleep(&ts, NULL);
+        // the frames' submissions themselves: one the GPU has not finished DM_NR_HANG_S ticks on is a hang even when nothing waits for it without end (the game's
+        //   own waits are short and repeated: with the GPU hung and the game waiting that way, no endless wait is ever reached). Under the submissions' lock, so
+        //   no fence is reset under the query; a tick where the drawing thread holds it (a frame being translated) is skipped, and counts for nothing
+        if (!pthread_mutex_trylock(&g_smu)) {
+            for (int i = 0; i < NSUB; i++) { nr_sub *b = &g_subs[i];
+                if (b->busy != 1 || !b->fence || b->value != sv[i]) { sv[i] = b->busy == 1 ? b->value : 0; st[i] = 0; continue; }
+                VkResult r = GD.status(N.dev, b->fence);
+                if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkGetFenceStatus (the watching thread)", r);
+                if (r != VK_NOT_READY) { st[i] = 0; continue; }
+                if (++st[i] == 3) NLOG("[RED] submission %llu (frame %llu) is not finished after 3 s: the GPU may hang", (unsigned long long)b->value, (unsigned long long)b->frame);
+                if (st[i] >= g_hang_s) nr_device_lost("a submission the GPU never finished (found by the watching thread)", VK_TIMEOUT); }
+            pthread_mutex_unlock(&g_smu); }
+        for (int i = 0; i < GW_N; i++) { uint64_t q = atomic_load(&g_gw[i].seq);
+            if (!q || q != last[i]) { last[i] = q; ticks[i] = 0; continue; }
+            const char *w = atomic_load(&g_gw[i].what); ticks[i]++;
+            if (ticks[i] == 3) NLOG("[RED] %s has not returned for 3 s: the GPU or its driver may hang", w ? w : "a driver call");
+            if (ticks[i] >= g_hang_s) nr_device_lost(w ? w : "a driver call that did not return", VK_TIMEOUT); }
+    }
+    return NULL;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gd_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    if (g_test_lost > 0 && atomic_fetch_add(&g_nsubmit, 1) + 1 == g_test_lost) nr_device_lost("DM_NR_TEST_LOST: a test, no real loss", VK_ERROR_DEVICE_LOST);
+    int w = gw_enter("vkQueueSubmit"); VkResult r = GD.submit(q, n, si, f); gw_leave(w);
+    if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkQueueSubmit", r);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gd_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t timeout) {
+    const uint64_t step = 1000000000ull; uint64_t left = timeout; int s = 0;
+    for (;;) {
+        uint64_t t = left < step ? left : step;
+        VkResult r = GD.wait(d, n, f, all, t);
+        if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkWaitForFences", r);
+        if (r != VK_TIMEOUT) return r;
+        if (left != UINT64_MAX) { left -= t; if (!left) return VK_TIMEOUT; }
+        if (++s == 3) NLOG("[RED] the GPU has not finished a submission for 3 s (frame %llu, submission %llu, %llu done): it may hang", (unsigned long long)nr_cur_frame(),
+                           (unsigned long long)nr_last_fence(), (unsigned long long)nr_done_fence());
+        if (g_hang_s > 0 && s >= g_hang_s && timeout == UINT64_MAX) nr_device_lost("a submission the GPU never finished", VK_TIMEOUT);
+    }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL gd_status(VkDevice d, VkFence f) { VkResult r = GD.status(d, f); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkGetFenceStatus", r); return r; }
+static VKAPI_ATTR VkResult VKAPI_CALL gd_qidle(VkQueue q) { int w = gw_enter("vkQueueWaitIdle"); VkResult r = GD.qidle(q); gw_leave(w); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkQueueWaitIdle", r); return r; }
+static VKAPI_ATTR VkResult VKAPI_CALL gd_didle(VkDevice d) { int w = gw_enter("vkDeviceWaitIdle"); VkResult r = GD.didle(d); gw_leave(w); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkDeviceWaitIdle", r); return r; }
+static VKAPI_ATTR VkResult VKAPI_CALL gd_present(VkQueue q, const VkPresentInfoKHR *pi) { VkResult r = GD.present(q, pi); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkQueuePresentKHR", r); return r; }
+static VKAPI_ATTR VkResult VKAPI_CALL gd_acquire(VkDevice d, VkSwapchainKHR sc, uint64_t t, VkSemaphore s, VkFence f, uint32_t *i) {
+    VkResult r = GD.acquire(d, sc, t, s, f, i); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("vkAcquireNextImageKHR", r); return r; }
+static void guard_install(void) {
+    const char *e = getenv("DM_NR_GUARD"); if (e && !strcmp(e, "0")) { NLOG("guard: off (DM_NR_GUARD=0): lost devices and hung waits as the driver leaves them"); return; }
+    if ((e = getenv("DM_NR_HANG_S"))) g_hang_s = atoi(e); if (g_hang_s < 0) g_hang_s = 0; if (g_hang_s > 0 && g_hang_s < 4) g_hang_s = 4;
+    if ((e = getenv("DM_NR_TEST_LOST"))) g_test_lost = atol(e);
+    GD.submit = nrv.vkQueueSubmit; GD.wait = nrv.vkWaitForFences; GD.status = nrv.vkGetFenceStatus; GD.qidle = nrv.vkQueueWaitIdle; GD.didle = nrv.vkDeviceWaitIdle;
+    GD.present = nrv.vkQueuePresentKHR; GD.acquire = nrv.vkAcquireNextImageKHR;
+    if (GD.submit) nrv.vkQueueSubmit = gd_submit; if (GD.wait) nrv.vkWaitForFences = gd_wait; if (GD.status) nrv.vkGetFenceStatus = gd_status;
+    if (GD.qidle) nrv.vkQueueWaitIdle = gd_qidle; if (GD.didle) nrv.vkDeviceWaitIdle = gd_didle;
+    if (GD.present) nrv.vkQueuePresentKHR = gd_present; if (GD.acquire) nrv.vkAcquireNextImageKHR = gd_acquire;
+    int th = 0; if (g_hang_s > 0) { pthread_t t; th = !pthread_create(&t, NULL, gw_main, NULL); if (th) pthread_detach(t); }
+    NLOG("guard: a lost device ends the run with a report from every call; %s", g_hang_s > 0 ? th ? "a GPU wait or a submit that hangs does too (DM_NR_HANG_S, 20 s)" : "[RED] the watching thread did not start" : "hangs are waited out (DM_NR_HANG_S=0)");
 }
 void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df) {
     { uint32_t i = atomic_fetch_add(&g_crumb_n, 1) % 32; g_crumb[i].frame = g_nr_sub ? g_nr_sub->frame : 0; g_crumb[i].w = w; g_crumb[i].h = h; g_crumb[i].cf = cf; g_crumb[i].df = df; }
@@ -706,6 +815,7 @@ static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its eve
 }
 static int sub_poll(nr_sub *s, uint64_t timeout) {
     if (!s->busy) return 1;
+    if (s->busy == 2) { sub_done(s); return 1; }   // (not submitted: nr_sub_commit)
     if (nrv.vkWaitForFences(N.dev, 1, &s->fence, VK_TRUE, timeout) != VK_SUCCESS) return 0;
     sub_done(s); return 1;
 }
@@ -792,7 +902,7 @@ void nr_sub_begin(void) {
     if (!s->pool) sub_make(s);
     sub_poll(s, UINT64_MAX);
     reset_take(s);
-    s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0;
+    s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0; g_pre_up = 0;
     if (g_nr_mt) { nr_mt_slot_begin((int)(s - g_subs)); s->cb = nr_mt_vcb(); }   // (DM_NR_MT: a stand-in, its commands recorded by the workers, nr_mt.c)
     for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -822,12 +932,35 @@ void nr_sub_split(void) {
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("a part's submission", r);
-    s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++;
+    s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++; g_pre_up = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi); g_nr_cbgen++;
     if (ts) nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2);
 }
 uint64_t nr_sub_splits(void) { return g_splits; }
+// ---------- Texture uploads in parts (DM_NR_UPLOAD_SPLIT_MB=<MB>, 16; 0: all in one, as before). The textures a frame draws for the first time are uploaded in its
+//   set-up command buffer, which went to the GPU whole with the frame: the first frame after a load carried a whole area's (S25+ nr37: Scarlet 426 textures / 67 MB,
+//   Shield 508 / 55 MB, more where the upload-ahead worker is off or over its budget) as one command buffer of hundreds of copies. Now, once that many MB are in it,
+//   the set-up buffer is sent on its own and a new one begun: the GPU starts on the copies while the rest is translated, and no single command buffer holds the
+//   driver's attention for that long (the reports' hangs come with or right after a load's uploads: Paldea #10 #13 #18 #19, Galar #425 #426). The order is unchanged:
+//   every set-up buffer of a submission runs before its drawing, as the one did. The upload-ahead worker's batches take the same limit (24 MB before) ----------
+static uint64_t g_pre_splits;
+uint64_t nr_upload_split_bytes(void) {
+    static uint64_t v = UINT64_MAX; if (v == UINT64_MAX) { const char *e = getenv("DM_NR_UPLOAD_SPLIT_MB"); long mb = e ? atol(e) : 16; v = mb > 0 ? (uint64_t)mb << 20 : 0;
+        if (v) NLOG("texture uploads: sent to the GPU every %ld MB", mb); else NLOG("texture uploads: all of a frame's in one command buffer (DM_NR_UPLOAD_SPLIT_MB=0)"); }
+    return v;
+}
+void nr_pre_uploaded(uint64_t bytes) {   // nr_tex.c nr_img_ready, after each upload recorded into nr_pre_cb()
+    nr_sub *s = g_nr_sub; uint64_t lim = nr_upload_split_bytes(); if (!s || !lim) return;
+    g_pre_up += bytes; if (g_pre_up < lim || !s->pre_used) return;
+    VkCommandBuffer npre = sub_spare(s); if (!npre) return;   // (no command buffer left in this submission: it goes with the frame)
+    nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->pre };
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu);
+    if (r) NLOG("[RED] vkQueueSubmit (texture uploads) failed (%d)", r);
+    s->pre = npre; s->pre_used = 0; g_pre_up = 0;
+    if (!(++g_pre_splits & (g_pre_splits - 1))) NLOG("texture uploads: %llu parts sent ahead of their frames so far", (unsigned long long)g_pre_splits);
+}
 uint64_t nr_sub_commit(void) {
     nr_sub *s = g_nr_sub; if (!s) return g_fence_next - 1;
     nr_exec_flush();
@@ -842,7 +975,8 @@ uint64_t nr_sub_commit(void) {
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("the frame's submission", r);
     else if (gputime_mode() == 2) fence_time_push(s->frame);
-    s->value = g_fence_next++; s->busy = 1; g_nr_sub = NULL;
+    s->value = g_fence_next++; s->busy = r ? 2 : 1; g_nr_sub = NULL;   // (2: the driver refused it (out of memory), so its fence never signals: the slot's next use waited
+                                                                        //   for it without end. Its CPU-side events still happen, sub_poll)
     if (!r && areset_on()) reset_queue(s);   // (a failed submit never signals its fence: reset at the next use instead)
     pthread_mutex_unlock(&g_smu);
     return s->value;

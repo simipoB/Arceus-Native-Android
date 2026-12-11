@@ -403,7 +403,9 @@ void nr_img_ready(nr_img *x, const tex_t *t) {
     if (!mine) return;
     if (reup_on() && t->L.size) { nvn_dirty_protect(t->mem, t->L.size); x->stamp = x->seen = nvn_dirty_now(); x->span = nvn_dirty_span(t->mem, t->L.size); }   // (before the read: a write during it is caught next time)
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    uint64_t up0 = __atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED);
     img_upload(x, t, linear, nr_pre_cb(), NULL, NULL);
+    { uint64_t up1 = __atomic_load_n(&g_up_bytes, __ATOMIC_RELAXED); nr_pre_uploaded(up1 > up0 && up1 - up0 < (uint64_t)t->L.size * 8 ? up1 - up0 : t->L.size); }   // (the worker counts into g_up_bytes too: a difference out of proportion is taken as the texture's own size)
     clock_gettime(CLOCK_MONOTONIC, &b);
     __atomic_add_fetch(&g_up_ns, (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)), __ATOMIC_RELAXED);
     __atomic_add_fetch(x->nup++ ? &g_up_re : &g_up_n, 1, __ATOMIC_RELAXED);
@@ -530,10 +532,10 @@ static void *pre_main(void *a) {
     nrv.vkAllocateCommandBuffers(N.dev, &cai, &cb);
     static tex_t got[PRE_BATCH]; nr_img *xs[PRE_BATCH]; uint64_t xs_n[PRE_BATCH];
     for (;;) {
-        int ng = 0; size_t bytes = 0;
+        int ng = 0; size_t bytes = 0; uint64_t pre_lim = nr_upload_split_bytes(); if (!pre_lim || pre_lim > (24u << 20)) pre_lim = 24u << 20;   // (DM_NR_UPLOAD_SPLIT_MB, nr_core.c)
         pthread_mutex_lock(&g_pre_mu);
         while (g_pre_tail == g_pre_head) pthread_cond_wait(&g_pre_qcv, &g_pre_mu);
-        while (g_pre_tail != g_pre_head && ng < PRE_BATCH && (ng == 0 || bytes + g_preq[g_pre_tail % PRE_N].L.size <= (24u << 20))) { got[ng] = g_preq[g_pre_tail++ % PRE_N]; bytes += got[ng].L.size; ng++; }
+        while (g_pre_tail != g_pre_head && ng < PRE_BATCH && (ng == 0 || bytes + g_preq[g_pre_tail % PRE_N].L.size <= pre_lim)) { got[ng] = g_preq[g_pre_tail++ % PRE_N]; bytes += got[ng].L.size; ng++; }
         pthread_mutex_unlock(&g_pre_mu);
         struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };

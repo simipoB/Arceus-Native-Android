@@ -854,7 +854,9 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         nrv.vkCmdBindVertexBuffers(cb, b, 1, &vb, &vo); D.vb[b] = vb; D.vo[b] = vo; D.vbok |= 1u << b; }
     uint32_t inst = (uint32_t)(dw ? dw->instances : di->instances); if (!inst) inst = 1;
     if (dw) {
-        if (dw->ind) { VkBuffer ib; VkDeviceSize io; if (!nr_pool_buf(dw->ind, &ib, &io, NULL)) return; if (quads) { NRED_ONCE(75, "an indirect quad draw: not drawn"); return; } if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }
+        if (dw->ind) { VkBuffer ib; VkDeviceSize io, il; if (!nr_pool_buf(dw->ind, &ib, &io, &il)) return; if (quads) { NRED_ONCE(75, "an indirect quad draw: not drawn"); return; }
+            if (mgroup) { VkBuffer cbf; VkDeviceSize co, cl; uint32_t mx = nr_ind_fit(il, mmax, mstride, 16); if (!mx || !nr_pool_buf(mdi, &cbf, &co, &cl) || !nr_ind_fit(cl, 1, 4, 4)) return; nrv.vkCmdDrawIndirectCount(cb, ib, io, cbf, co, mx, mstride); }
+            else if (nr_ind_fit(il, 1, 16, 16)) nrv.vkCmdDrawIndirect(cb, ib, io, 1, 16); }   // (nr_ind_fit, nr_core.c: the records the GPU may read lie inside the pool, DM_NR_IND_BOUND)
         else if (quads) {   // quads as triangles: an index list made here
             uint32_t nq = (uint32_t)dw->count / 4; if (!nq) return;
             VkBuffer ib; VkDeviceSize io; uint32_t *ix = nr_arena((VkDeviceSize)nq * 24, 4, &ib, &io); if (!ix) return;
@@ -864,8 +866,8 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         } else nrv.vkCmdDraw(cb, (uint32_t)dw->count, inst, (uint32_t)dw->first, (uint32_t)dw->base_instance);
     } else {
         VkBuffer ib; VkDeviceSize io; VkIndexType it = di->itype == NVN_INDEX_TYPE_UNSIGNED_INT ? VK_INDEX_TYPE_UINT32 : di->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT8_EXT;
-        if (!nr_pool_buf(di->ibuf, &ib, &io, NULL)) { NRED_ONCE(76, "an index buffer in no memory pool"); return; }
-        uint32_t count = (uint32_t)di->count;
+        VkDeviceSize ibl; if (!nr_pool_buf(di->ibuf, &ib, &io, &ibl)) { NRED_ONCE(76, "an index buffer in no memory pool"); return; }
+        uint32_t count = nr_idx_fit(ibl, (uint32_t)di->count, it == VK_INDEX_TYPE_UINT32 ? 4 : it == VK_INDEX_TYPE_UINT16 ? 2 : 1);   // (no index read past the pool's end, by the GPU or below)
         if (quads || (it == VK_INDEX_TYPE_UINT8_EXT && !N.u8_index)) {   // indices read now and rewritten (quads as triangles, 8-bit indices widened)
             if (di->ind) { NRED_ONCE(77, "an indirect draw of quads or 8-bit indices: not drawn"); return; }
             int bpi = it == VK_INDEX_TYPE_UINT32 ? 4 : it == VK_INDEX_TYPE_UINT16 ? 2 : 1; const uint8_t *src = (const uint8_t *)(uintptr_t)di->ibuf;
@@ -877,7 +879,9 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
             it = VK_INDEX_TYPE_UINT32; count = n;
         }
         if ((D.ok & D_IB) && D.ib == ib && D.io == io && D.it == it) g_dynskip++; else { nrv.vkCmdBindIndexBuffer(cb, ib, io, it); D.ib = ib; D.io = io; D.it = it; D.ok |= D_IB; }
-        if (di->ind) { VkBuffer ab; VkDeviceSize ao; if (!nr_pool_buf(di->ind, &ab, &ao, NULL)) return; if (mgroup) { VkBuffer cbf; VkDeviceSize co; if (!nr_pool_buf(mdi, &cbf, &co, NULL)) return; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mmax, mstride); } else nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
+        if (di->ind) { VkBuffer ab; VkDeviceSize ao, al; if (!nr_pool_buf(di->ind, &ab, &ao, &al)) return;
+            if (mgroup) { VkBuffer cbf; VkDeviceSize co, cl; uint32_t mx = nr_ind_fit(al, mmax, mstride, 20); if (!mx || !nr_pool_buf(mdi, &cbf, &co, &cl) || !nr_ind_fit(cl, 1, 4, 4)) return; nrv.vkCmdDrawIndexedIndirectCount(cb, ab, ao, cbf, co, mx, mstride); }
+            else if (nr_ind_fit(al, 1, 20, 20)) nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
     gfx_bounce_finish();
@@ -897,7 +901,7 @@ static void dispatch(const p_dispatch *d) {
     g_sup_b = VK_NULL_HANDLE;
     if (g_nbounce) bar_full(cb);   // (the copies in before the dispatch reads them)
     if (!desc_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr)) return;
-    if (d->ind) { VkBuffer b; VkDeviceSize o; if (nr_pool_buf(d->ind, &b, &o, NULL)) nrv.vkCmdDispatchIndirect(cb, b, o); }
+    if (d->ind) { VkBuffer b; VkDeviceSize o, l; if (nr_pool_buf(d->ind, &b, &o, &l) && nr_ind_fit(l, 1, 12, 12)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     bar_full(cb);
     for (int i = 0; i < g_nbounce; i++) if (g_bounce[i].back) { VkBufferCopy c = { g_bounce[i].ao, g_bounce[i].po, g_bounce[i].n }; nrv.vkCmdCopyBuffer(cb, g_bounce[i].ab, g_bounce[i].pb, 1, &c); g_nbounced++; }
@@ -966,14 +970,45 @@ static void update_ub(uint64_t dst, uint64_t n, const uint8_t *data) {   // writ
     else { VkBuffer sb; VkDeviceSize so; uint8_t *m = nr_arena(n, 16, &sb, &so); if (!m) return; memcpy(m, data, n); VkBufferCopy c = { so, dO, n }; nrv.vkCmdCopyBuffer(cb, sb, db, 1, &c); }
     bar_full(cb);
 }
-static void copy_b2t(const p_copy_b2t *c, int to_buffer) {
+// ---------- Copies kept inside their images and pools (DM_NR_COPY_BOUND=0: as the game gave them, as before). A copy's rectangle, level and layers went to the
+//   driver unchecked. Outside the image they are undefined there: validation errors on the PC, and on phones anything from nothing to a GPU fault (= a lost device).
+//   Two ways to get one: the game's own (a block-compressed copy rounded up to whole blocks over a 1x1 or 2x2 level; a copy into a texture made again smaller), and
+//   ours: with the 3D drawn under 100 % a rectangle is scaled into the image's own pixels edge by edge (rs_region), and on a level below the first the scaled edge
+//   can land one texel past the level (540 rows at 75 %: level 3 is 67 rows, the scaled edge 68). A rectangle is cut to its level; a copy whose level or layers
+//   do not exist, or whose buffer range runs past its pool, is left out ----------
+static int copy_bound_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_COPY_BOUND"); v = !(e && !strcmp(e, "0")); } return v; }
+static uint64_t g_copy_cut;
+static void copy_cut_note(const char *what, const nr_img *x, uint32_t lvl, const NVNcopyRegion *r) {
+    uint64_t k = ++g_copy_cut; if (k & (k - 1)) return;
+    NLOG("[RED] a copy %s: image %ux%u, %u levels, %u layers, format %d; level %u, rectangle %d,%d,%d %dx%dx%d (%llu such so far)", what, x->w, x->h, x->levels, x->is3d ? x->depth : x->layers, x->fmt,
+         lvl, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, (unsigned long long)k);
+}
+// r cut to level lvl of x: 1 when something of it is left (cut says whether it changed), 0 when the level or the layers are not there or nothing is left
+static int copy_fit(const nr_img *x, uint32_t lvl, uint32_t layer0, NVNcopyRegion *r, int *cut) {
+    if (lvl >= x->levels) return 0;
+    int32_t w = (int32_t)(x->w >> lvl ? x->w >> lvl : 1), h = (int32_t)(x->h >> lvl ? x->h >> lvl : 1), nz = r->depth ? r->depth : 1;
+    int32_t zs = x->is3d ? (int32_t)(x->depth >> lvl ? x->depth >> lvl : 1) : (int32_t)x->layers, z0 = (x->is3d ? 0 : (int32_t)layer0) + r->zoffset;
+    if (r->zoffset < 0 || nz < 0 || z0 + nz > zs) return 0;
+    if (r->xoffset < 0) { r->width += r->xoffset; r->xoffset = 0; *cut = 1; } if (r->yoffset < 0) { r->height += r->yoffset; r->yoffset = 0; *cut = 1; }
+    if (r->width > w - r->xoffset) { r->width = w - r->xoffset; *cut = 1; } if (r->height > h - r->yoffset) { r->height = h - r->yoffset; *cut = 1; }
+    return r->width > 0 && r->height > 0;
+}
+static void copy_b2t(const p_copy_b2t *c0, int to_buffer) {
+    p_copy_b2t cb2_ = *c0; const p_copy_b2t *c = &cb2_;
     nr_img *x = nr_img_for(c->tex); if (x && x->drop) nr_img_undrop(x); if (!x || !x->img) return;   // (DM_NR_TEX_LOD: a copy makes it whole first)
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh); if (!bpb) return;
     uint32_t level = c->has_view && c->view.set_levels ? c->view.base_level : 0, layer0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
     size_t row = S.copy_stride ? (size_t)S.copy_stride : (size_t)((c->r.width + bw - 1) / bw) * bpb, rows = (size_t)(c->r.height + bh - 1) / bh, img = S.copy_img_stride ? (size_t)S.copy_img_stride : row * rows;
     int nz = c->r.depth ? c->r.depth : 1;
-    VkBuffer b; VkDeviceSize o; if (!nr_pool_buf(c->src, &b, &o, NULL)) { NRED_ONCE(92, "a texture copy whose buffer is in no pool"); return; }
+    VkBuffer b; VkDeviceSize o, bl; if (!nr_pool_buf(c->src, &b, &o, &bl)) { NRED_ONCE(92, "a texture copy whose buffer is in no pool"); return; }
     if (row % bpb || img % row) { NRED_ONCE(93, "a texture copy pitch not a whole number of blocks"); return; }
+    if (copy_bound_on()) {   // (the game's rectangle against the game's size: a scaled target is copied through its twin of that size)
+        nr_img g = *x; if (x->scaled) { g.w = x->lw; g.h = x->lh; } int cut = 0; NVNcopyRegion r0 = c->r;
+        if (!copy_fit(&g, level, layer0, &cb2_.r, &cut)) { copy_cut_note("outside its image: left out", &g, level, &r0); return; }
+        if (cut) copy_cut_note("past its image's edge: cut to it", &g, level, &r0);
+        size_t rb = (size_t)((c->r.width + bw - 1) / bw) * bpb, nr_ = (size_t)(c->r.height + bh - 1) / bh, nzz = (size_t)(c->r.depth ? c->r.depth : 1);
+        if (rb > row || (nzz - 1) * img + (nr_ - 1) * row + rb > bl) { copy_cut_note(rb > row ? "whose rows are wider than its pitch: left out" : "whose buffer range runs past its pool: left out", &g, level, &r0); return; }
+    }
     if (!to_buffer) { nr_img_ready(x, c->tex); nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);
     outside(); VkCommandBuffer cb = CB(); bar_full(cb);
     nr_img *sx_ = x; if (x->scaled) { nr_img *t = nr_img_twin(x); if (!t) return; nr_img_twin_sync(cb, x, level, 1); x = t; }   // (resolution scale: at the game's size; an upload may cover part of it, so the twin gets the content first)
@@ -1084,6 +1119,17 @@ static void copy_t2t(const p_copy_t2t *c0) {
     uint32_t dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0, dy = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
     VkImageAspectFlags sa = s->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : s->aspect, da = d->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : d->aspect;
     int snz = c->sr.depth ? c->sr.depth : 1, dnz = c->dr.depth ? c->dr.depth : 1;
+    if (copy_bound_on()) {   // (in the images' own pixels, after rs_region)
+        int same = c->sr.width == c->dr.width && c->sr.height == c->dr.height, cut = 0; NVNcopyRegion s0 = c->sr, d0 = c->dr;
+        if (!copy_fit(s, sl, sy, &cc_.sr, &cut)) { copy_cut_note("from outside its source: left out", s, sl, &s0); return; }
+        if (!copy_fit(d, dl, dy, &cc_.dr, &cut)) { copy_cut_note("to outside its destination: left out", d, dl, &d0); return; }
+        if (cut) { if (same) {   // (a 1:1 copy stays 1:1: both rectangles moved and cut alike)
+                int dx = (cc_.sr.xoffset - s0.xoffset) > (cc_.dr.xoffset - d0.xoffset) ? cc_.sr.xoffset - s0.xoffset : cc_.dr.xoffset - d0.xoffset, dy_ = (cc_.sr.yoffset - s0.yoffset) > (cc_.dr.yoffset - d0.yoffset) ? cc_.sr.yoffset - s0.yoffset : cc_.dr.yoffset - d0.yoffset;
+                cc_.sr.xoffset = s0.xoffset + dx; cc_.dr.xoffset = d0.xoffset + dx; cc_.sr.yoffset = s0.yoffset + dy_; cc_.dr.yoffset = d0.yoffset + dy_; cc_.sr.width = cc_.dr.width = s0.width - dx; cc_.sr.height = cc_.dr.height = s0.height - dy_;
+                int c2 = 0; if (!copy_fit(s, sl, sy, &cc_.sr, &c2) || !copy_fit(d, dl, dy, &cc_.dr, &c2)) { copy_cut_note("with nothing left inside its images: left out", d, dl, &d0); return; }
+                if (cc_.dr.width < cc_.sr.width) cc_.sr.width = cc_.dr.width; else cc_.dr.width = cc_.sr.width; if (cc_.dr.height < cc_.sr.height) cc_.sr.height = cc_.dr.height; else cc_.dr.height = cc_.sr.height; }
+            copy_cut_note("past an image's edge: cut to it", d, dl, &d0); }
+    }
     if (getenv("DM_NR_LOGCOPY")) NLOG("copy %ux%u fmt %d lvl %u -> %ux%u fmt %d lvl %u: region %d,%d %dx%d -> %d,%d %dx%d flags %#x", s->w, s->h, s->fmt, sl, d->w, d->h, d->fmt, dl,
         c->sr.xoffset, c->sr.yoffset, c->sr.width, c->sr.height, c->dr.xoffset, c->dr.yoffset, c->dr.width, c->dr.height, c->flags);
     outside(); VkCommandBuffer cb = CB(); bar_full(cb);

@@ -114,6 +114,9 @@ VkBuffer nr_buf_make(VkDeviceSize n, VkBufferUsageFlags use, VkMemoryPropertyFla
 void nr_pool_add(const void *mem, uint64_t size);
 void nr_pool_del(const void *mem);
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left);
+// what the GPU reads through a draw's addresses stays inside the pool (DM_NR_IND_BOUND=0: unchecked, as before): of max records of rec bytes, stride apart, in the
+// left bytes from the first, how many fit (0: none, the draw is left out); of count indices of bpi bytes, how many fit
+uint32_t nr_ind_fit(VkDeviceSize left, uint32_t max, uint32_t stride, uint32_t rec); uint32_t nr_idx_fit(VkDeviceSize left, uint32_t count, uint32_t bpi);
 // Pools whose storage our code allocates (DM_NR_POOL_OWN=1, nr_core.c): plain host-visible Vulkan memory, mapped once, handed to the game in place of the block its
 // own allocator would have given (gr's copies of the game functions that make a pool's storage: gr_pool_own_alloc). No import, no export, no dma-heap, no mmap over
 // the game's pages. NULL: not used (switch off, no device, no coherent host-visible memory): the caller allocates as the game does
@@ -158,6 +161,7 @@ void nr_once_end(VkCommandBuffer cb);
 void nr_once_end_nowait(VkCommandBuffer cb);   // submitted, not waited for (same queue: ordered before every later submission); freed once done
 void nr_sub_begin(void);
 void nr_sub_split(void);
+void nr_pre_uploaded(uint64_t bytes); uint64_t nr_upload_split_bytes(void);   // nr_core.c: texture uploads sent to the GPU in parts (DM_NR_UPLOAD_SPLIT_MB)
 uint64_t nr_cur_frame(void); void nr_frame_gpu_pending(uint64_t f, int d);
 void nr_device_lost(const char *where, int r) __attribute__((noreturn));   // nr_core.c: a lost device ends the run (crumbs, crash note)
 void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df);   // DM_NR_PASSGPU: around each pass (nr_exec.c)
