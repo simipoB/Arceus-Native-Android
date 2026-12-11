@@ -323,14 +323,27 @@ JNIEXPORT jboolean JNICALL Java_com_nxnative_GameMenu_nativeSetting(JNIEnv *env,
             // Scarlet / Violet: never handheld → TV mode while playing (a player's Scarlet 4.0.0 crashed 5 s after that switch: a null read at main+0xc281d0,
             //   paldea-renderer 83a7fa1); TV mode is then taken from the next start
             if (DM_PORT_PALDEA && tv) { now = 0; fprintf(stderr, "mode: %s: TV mode (docked) from the next start (Scarlet / Violet are not switched to TV mode while playing)\n", m == 1 ? "quality" : "auto"); }
+#if DM_PORT_ARCEUS
+            // Legends: Arceus (12-10): never a dock / undock while playing. The game takes it as a live resize of its targets, the step that came before every
+            //   VFXB / BNTX crash on thread "s+350180" (main+0x2b94314, main+0x2a763c8: heat_guard's scale drop, and the ladder's switch to handheld on a REDMAGIC
+            //   10 Pro, 15 s before it), and this menu entry was the last way there with the guard and the ladder off. The mode is taken from the next start;
+            //   on the native renderer Performance lowers the renderer's own scale to the 720p step at once (no game resize). DM_ARC_LIVE_MODE=1: live, as before
+            else if (!(getenv("DM_ARC_LIVE_MODE") && !strcmp(getenv("DM_ARC_LIVE_MODE"), "1"))) {
+                extern int rsel_native(void) __attribute__((weak)); extern void nr_res_host(float) __attribute__((weak)); extern void dm_res_cap_set(float) __attribute__((weak));
+                float u = 1.0f; { const char *c = getenv("DM_RES_CAP"); if (c) { u = (float)atof(c); if (!(u >= 0.35f && u <= 1.0f)) u = 1.0f; } }
+                if (rsel_native && nr_res_host && rsel_native()) { float c = m == 2 && u > 0.667f ? 0.667f : u; if (dm_res_cap_set) dm_res_cap_set(c); nr_res_host(c);   // (the cap too: hle_resscale.c's tick hands its own value to the renderer every frame)
+                   
+                    fprintf(stderr, "mode: %s: 3D render scale %.0f %% now (native renderer); %s from the next start (not switched while playing)\n", m == 2 ? "performance" : m == 1 ? "quality" : "auto", c * 100, tv ? "TV mode (docked)" : "handheld mode"); }
+                else { now = 0; fprintf(stderr, "mode: %s: %s from the next start (Legends: Arceus is not switched while playing)\n", m == 2 ? "performance" : m == 1 ? "quality" : "auto", tv ? "TV mode (docked)" : "handheld mode"); } }
+#endif
             else { dm_set_opmode(tv); fprintf(stderr, "mode: %s: %s, set while playing\n", m == 2 ? "performance" : m == 1 ? "quality" : "auto", tv ? "TV mode (docked)" : "handheld mode"); }
         } }
 #if DM_PORT_ARCEUS
     else if (!strcmp(k, "DM_RES_CAP")) {   // Legends: Arceus's 3D render scale (loader.c arc_scale): live; Auto = the game's own (1.0)
-        extern void dm_arc_scale_set(float) __attribute__((weak)); extern int rsel_native(void) __attribute__((weak)); extern void nr_res_host(float) __attribute__((weak));
+        extern void dm_arc_scale_set(float) __attribute__((weak)); extern int rsel_native(void) __attribute__((weak)); extern void nr_res_host(float) __attribute__((weak)); extern void dm_res_cap_set(float) __attribute__((weak));
         float c = v ? (float)atof(v) : 1.0f;
         if (v) setenv("DM_RES_CAP", v, 1); else unsetenv("DM_RES_CAP");
-        if (rsel_native && nr_res_host && rsel_native()) { if (!(c >= 0.35f && c <= 1.0f)) c = 1.0f; nr_res_host(c); fprintf(stderr, "3D render scale: %.0f %% (native renderer), set while playing\n", c * 100); }   // (the renderer's scale: no game resize, so no live-resize crash)
+        if (rsel_native && nr_res_host && rsel_native()) { if (!(c >= 0.35f && c <= 1.0f)) c = 1.0f; if (dm_res_cap_set) dm_res_cap_set(c); nr_res_host(c); fprintf(stderr, "3D render scale: %.0f %% (native renderer), set while playing\n", c * 100); }   // (12-10 the cap too: hle_resscale.c's tick gave the renderer the start's cap again a frame later, so the slider did nothing while playing)   // (the renderer's scale: no game resize, so no live-resize crash)
         else { if (!(c >= 0.5f && c <= 1.0f)) c = 1.0f; if (dm_arc_scale_set) dm_arc_scale_set(c); else now = 0; } }
 #else
     else if (!strcmp(k, "DM_RES_CAP")) { extern void dm_res_cap_set(float) __attribute__((weak)); extern int dm_res_scale_ready(void);
@@ -1289,7 +1302,12 @@ static void graphics_auto(void) {
         int dm = display_mode(), lo = NL - 1;
         if (dm == 1) lo = 1;   // (Quality: TV mode kept, only its scale steps)
         float cap = 1.0f; { const char *c = getenv("DM_RES_CAP"); if (c) { cap = (float)atof(c); if (!(cap >= 0.5f && cap <= 1.0f)) cap = 1.0f; } }
-        #define L30_APPLY() do { float sc = cap * LS[lv]; if (sc < 0.5f) sc = 0.5f; if (dm_arc_scale_set) dm_arc_scale_set(sc); \
+        // (12-10, native renderer: a step is the renderer's own scale (hle_resscale.c's factor, handed to nr_res_host each frame under the cap: its targets made again, the game not told) and never a dock / undock: neither
+        //   reaches the game's live resize, the VFXB / BNTX crash's way in. Its five steps there: 100 / 85 / 70 / 60 / 50 %. The old engine: as before)
+        extern int rsel_native(void) __attribute__((weak)); extern void nr_res_host(float) __attribute__((weak));
+        #define L30_APPLY() do { float sc = cap * LS[lv]; if (sc < 0.5f) sc = 0.5f; \
+                                 if (rsel_native && nr_res_host && rsel_native()) { static const float NS[] = { 1.0f, 0.85f, 0.70f, 0.60f, 0.50f }; dm_res_factor_set(NS[lv]); break; } \
+                                 if (dm_arc_scale_set) dm_arc_scale_set(sc); \
                                  int m = dm == 2 ? 0 : dm == 1 ? 1 : LM[lv]; if (m != mode) { mode = m; dm_set_opmode(m); } } while (0)
         { static int started; if (!started) { started = 1; if (dm == 2) mode = 0; } }   // (Performance: handheld already, set at start)
         since++;

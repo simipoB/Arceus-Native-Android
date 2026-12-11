@@ -900,6 +900,10 @@ static int arc_scale(module_t *m, uint64_t lim, int64_t p0, int64_t p1) {
     for (unsigned i = 0; ok && i < 32; i++) { uint32_t w; memcpy(&w, m->base + cave + 4 * i, 4); ok = !w; }
     if (!ok) { LOG("[RED] %s: 3D render scale not applied: the property reads or the gap differ, or were rewritten", m->name); return 0; }
     const char *e = getenv("DM_RES_CAP"); float c = e ? (float)atof(e) : 1.0f; if (!(c >= 0.5f && c <= 1.0f)) c = 1.0f;
+    // (12-10) native renderer: the scale is the renderer's (hle_resscale.c's tick hands DM_RES_CAP to nr_res_host every frame), so the game's own stays 1: with
+    //   both, a 67 % setting drew at 45 % (0.67 x 0.67). DM_ARC_GAME_SCALE=1: the game's too, as before
+    { extern int rsel_native(void) __attribute__((weak)); const char *g = getenv("DM_ARC_GAME_SCALE");
+      if (c < 1.0f && rsel_native && rsel_native() && !(g && !strcmp(g, "1"))) { LOG("%s: 3D render scale %.2f left to the native renderer (the game's own stays 1.00)", m->name, (double)c); c = 1.0f; } }
     memcpy(m->base + cave, code, sizeof code); memcpy(m->base + lit, &c, 4); mod_page_note(m, cave, sizeof code + 4);
     for (unsigned i = 0; i < 8; i++) { memcpy(m->base + S[i].off, &S[i].call, 4); mod_page_note(m, S[i].off, 4); }
     g_arc_scale_lit = (volatile uint32_t *)(void *)(m->base + lit);
