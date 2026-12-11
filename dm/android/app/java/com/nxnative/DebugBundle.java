@@ -466,6 +466,15 @@ final class DebugBundle {
     }
     // The newest run that ended badly and was not offered yet (its time in <files>/debug_offered): offered once with a dialog. Returns true when the dialog shows;
     //   then: play (the game as usual) runs after either button that does not report
+    // A lost GPU ends the run with abort() (nr_core.c nr_device_lost, nvn_vk.c VDIE), which Android records as a native crash: the dialog names the GPU instead
+    //   when the crashed run's log (log.txt until the next start rotates it) ends so. Its last 64 KB only
+    private static boolean gpuLost(Context c) {
+        File f = new File(GameSettings.dir(c), "log.txt"); if (!f.isFile()) return false;
+        try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(f, "r")) { long n = r.length(), at = Math.max(0, n - 65536); byte[] b = new byte[(int) (n - at)]; r.seek(at); r.readFully(b);
+            String s = new String(b, StandardCharsets.UTF_8);
+            return s.contains("FATAL the GPU device is lost") || s.contains("FATAL the GPU stopped answering") || s.contains("(device lost?)");
+        } catch (IOException e) { return false; }
+    }
     static boolean offerAfterCrash(Activity a, Runnable play) {
         List<ApplicationExitInfo> l = exitList(a, 1); if (l.isEmpty() || !crashed(l.get(0))) return false;
         long t = l.get(0).getTimestamp(); File mark = new File(GameSettings.root(a), "debug_offered");
@@ -473,7 +482,7 @@ final class DebugBundle {
         if (t <= seen) return false;
         try (java.io.FileWriter w = new java.io.FileWriter(mark)) { w.write(t + "\n"); } catch (IOException e) { }
         new android.app.AlertDialog.Builder(a).setTitle(T.t(a, "The game closed unexpectedly"))
-            .setMessage(T.t(a, "Last time, the game stopped (%s). A debug report collects the logs and Android's crash record into one file for a GitHub issue. No game files or saves are included.", T.t(a, reason(l.get(0).getReason()))))
+            .setMessage(T.t(a, "Last time, the game stopped (%s). A debug report collects the logs and Android's crash record into one file for a GitHub issue. No game files or saves are included.", gpuLost(a) ? T.t(a, "the GPU stopped working") : T.t(a, reason(l.get(0).getReason()))))
             .setPositiveButton(T.t(a, "Make a debug report"), (d, w) -> run(a))
             .setNeutralButton(T.t(a, "Play"), (d, w) -> { if (play != null) play.run(); })
             .setNegativeButton(T.t(a, "Close"), null).show();
