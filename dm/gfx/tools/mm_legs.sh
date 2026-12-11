@@ -1,5 +1,5 @@
-# mm_legs.sh <worktree folder name in C:/Users/daniel> "name:ENV ..." ... : every game, each leg with DM_GOLDEN_REPEAT=4, the Mali model of the last frame (G615 + G57), pictures vs the first leg
-W=/mnt/c/Users/daniel/$1; shift; T=$(cd "$(dirname "$0")" && pwd); G=/mnt/c/Users/daniel/galar-re/new-renderer; R=/tmp/mm/legs; mkdir -p $R
+# mm_legs.sh <worktree folder name in $PORTS_ROOT> "name:ENV ..." ... : every game, each leg with DM_GOLDEN_REPEAT=4, the Mali model of the last frame (G615 + G57), pictures vs the first leg
+W=${PORTS_ROOT:?set PORTS_ROOT to the folder holding the worktrees}/$1; shift; T=$(cd "$(dirname "$0")" && pwd); G=$PORTS_ROOT/galar-re/new-renderer; R=/tmp/mm/legs; mkdir -p $R
 games="pal:01008F6008C5E000:paldea-golden2:0100A3D008C5C000-field3-p4500.nxgold:1 arc:01001F5010DFA000:arceus-golden1:01001F5010DFA000-field-p5401.nxgold:1 gal:01008DB008C2C000:golden3:01008DB008C2C000-route4-p3391.nxgold:"
 for gm in $games; do IFS=: read g id d f pk <<< "$gm"; [ -n "$ONLY" ] && [ "$ONLY" != "$g" ] && continue
   [ -n "$NOBUILD" ] || ( cd $W/dm/pc && bash build.sh GAME=$id gr > $R/build-$g.log 2>&1 ) || { echo "BUILD FAIL $g"; continue; }
