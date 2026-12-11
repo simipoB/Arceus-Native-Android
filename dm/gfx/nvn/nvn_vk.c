@@ -161,29 +161,13 @@ static int mark_file(const char *name, const char *what, int op);
 static int heap_import_mark(int op);   // the same for the dma-buf heap route (its own file: a crash of one route does not close the other)
 static void pcache_open(void); static void *prewarm_main(void *arg); static void prewarm_start(void);   // pipeline list and cache (below)
 static atomic_int g_pw_hold; static int prewarm_all(void); static void prewarm_wait(void);   // the game waiting for the prewarm (below)
-// The Vulkan driver: DM_VK_DRIVER=<folder>/<library> (a driver package chosen on the setup screen: Mesa Turnip for Adreno, Mesa PanVK for Mali) is opened through
-// libadrenotools (BSD-2-Clause, shipped in the app with its hook libraries); when that is missing or fails, the library itself (PanVK talks to the Mali kernel driver,
-// kbase, on its own and needs none of the Adreno hooks); when that fails too, the system's libvulkan
+// The Vulkan driver: a driver package (DM_VK_DRIVER, the setup screen's choice) opened as every renderer opens it (vk_driver_open.h: libadrenotools, else the library
+// itself); without one, or when it cannot be opened, the system's libvulkan
+#include "vk_driver_open.h"
+static void vk_logf(const char *f, ...);
 static void *vk_open(void) {
 #ifdef __ANDROID__
-    const char *drv = getenv("DM_VK_DRIVER");
-    if (drv && *drv) {
-        char libdir[1024] = "", dir[1024]; Dl_info di;
-        if (dladdr((void *)vk_open, &di) && di.dli_fname) { snprintf(libdir, sizeof libdir, "%s", di.dli_fname); char *e = strrchr(libdir, '/'); if (e) e[1] = 0; }   // the app's native library folder
-        snprintf(dir, sizeof dir, "%s", drv); char *name = strrchr(dir, '/');
-        void *at = dlopen("libadrenotools.so", RTLD_NOW);
-        typedef void *(*open_fn)(int, int, const char *, const char *, const char *, const char *, const char *, void **);
-        open_fn op = at ? (open_fn)dlsym(at, "adrenotools_open_libvulkan") : NULL;
-        if (op && name) {
-            char *lib = name + 1; *name = 0;   // folder / library name
-            char ddir[1030]; snprintf(ddir, sizeof ddir, "%s/", dir);
-            void *h = op(RTLD_NOW, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, libdir, ddir, lib, NULL, NULL);
-            if (h) { VLOG("Vulkan driver %s (opened through libadrenotools)", drv); return h; }
-        }
-        void *h = dlopen(drv, RTLD_NOW | RTLD_LOCAL);
-        if (h) { VLOG("Vulkan driver %s (opened directly; libadrenotools %s)", drv, op ? "failed" : "missing"); return h; }
-        VLOG("[RED] Vulkan driver %s could not be opened (libadrenotools %s, directly: %s): the system driver is used", drv, op ? "failed" : "missing", dlerror());
-    }
+    void *h = vkdrv_open_custom(vk_logf, NULL); if (h) return h;
     return dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
 #else
     void *h = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL); if (!h) h = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL); if (!h) h = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -226,8 +210,7 @@ static uint32_t g_feat_have = ~0u;   // SPV_NEED_* the device has (spv_feature_n
 static int g_tlsem = 1;          // the device has timeline semaphores; 0: each submission signals a fence of its own instead (older Adreno stock drivers, Vulkan 1.1, #99)
 // Markers of a set-up step that crashed the driver (mark_file below), one set per driver kind: a crash on a driver package does not change the phone's own driver
 static const char *drv_mark(const char *base) {
-    static char m[4][64]; static int k; char *o = m[k++ & 3]; const char *d = getenv("DM_VK_DRIVER");
-    snprintf(o, sizeof m[0], "%s%s", base, d && *d ? "_package" : ""); return o;
+    static char m[4][64]; static int k; char *o = m[k++ & 3]; return vkdrv_mark(o, sizeof m[0], base);
 }
 static void vk_logf(const char *f, ...) { va_list a; va_start(a, f); fputs("[dm] [nvn-vk] ", stderr); vfprintf(stderr, f, a); fputc('\n', stderr); va_end(a); }
 static uint32_t g_instance_api = VK_API_VERSION_1_3;   // the instance's apiVersion (mtl_init)
@@ -315,8 +298,7 @@ static void mtl_init_(void) {
     dm_boot_mark("graphics set-up begins (mtl_init)");
     if (!vkGetInstanceProcAddr) {
         void *lib = vk_open(); if (!lib) VDIE("no Vulkan driver could be opened");
-        vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
-        if (!vkGetInstanceProcAddr) vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");   // a Mesa driver opened directly: its loader entry point
+        vkGetInstanceProcAddr = vkdrv_gipa(lib);   // (a Mesa driver opened directly: its loader entry point, vk_driver_open.h)
         if (!vkGetInstanceProcAddr) VDIE("the Vulkan driver has no vkGetInstanceProcAddr");
         VK_GLOBAL(VK_LOAD_G)
     }

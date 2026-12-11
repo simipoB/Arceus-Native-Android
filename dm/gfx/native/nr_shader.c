@@ -3,6 +3,7 @@
 #include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "dmsh_chain.h"
 #include "vk_quirks.h"   // (Q_PIPE_KEEP: nr_pso_evict)
+#include "vk_driver_open.h"   // (vkdrv_mark: the crash markers per driver kind)
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -178,7 +179,7 @@ enum { NORM_FCTL = 1, NORM_NANMM = 2, NORM_CLAMP0 = 4, NORM_NANSEL = 8, NORM_EXA
 static int fctl_proven(void) {
     if (!N.fctl) return 0;
     char mk[1200] = ""; const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL;
-    if (sl) snprintf(mk, sizeof mk, "%.*s/nr_float_controls.mark", (int)(sl - pc), pc);
+    { char b[64]; if (sl) snprintf(mk, sizeof mk, "%.*s/%s.mark", (int)(sl - pc), pc, vkdrv_mark(b, sizeof b, "nr_float_controls")); }   // (one per driver kind: vk_driver_open.h)
     FILE *f = *mk ? fopen(mk, "r") : NULL;
     if (f) { fclose(f); if (!getenv("DM_NR_FCTL_RETRY")) { NLOG("[RED] float controls: the driver crashed on their test shader at an earlier start: not asked for (DM_NR_FCTL_RETRY=1 tries again)"); return 0; } }
     f = *mk ? fopen(mk, "w") : NULL; if (f) { fputs("building the float-controls test shader; if this file is still here the driver crashed doing so\n", f); fclose(f); }
@@ -199,6 +200,8 @@ static int fctl_proven(void) {
 static unsigned norm_mask(void) {
     static int v = -1;
     if (__atomic_load_n(&v, __ATOMIC_ACQUIRE) < 0) { const char *e = getenv("DM_NR_SPV_NORM"); int m = e && *e ? (int)strtol(e, NULL, 0) : NORM_ALL;
+        // DM_VK_FLOAT_CONTROLS=0 (the older engine's switch; safe_start.h level 5 after starts that crashed in the driver, or the player's): none asked for
+        { const char *fe = getenv("DM_VK_FLOAT_CONTROLS"); if (fe && *fe && !atoi(fe) && N.fctl) { N.fctl = 0; NLOG("float controls: not asked for (DM_VK_FLOAT_CONTROLS=0%s)", getenv("DM_SAFE_START_LEVEL") ? ", a safe start" : ""); } }
         if ((m & (NORM_FCTL | NORM_NANSEL)) && !fctl_proven()) { N.fctl = 0; }
         if (!N.fctl) m &= ~(NORM_FCTL | NORM_NANSEL);   // (without float controls a driver may drop the isnan selects: no point adding them)
         NLOG("shaders: the Switch's float rules written in (mask %#x%s)", m, N.fctl ? "" : "; no float controls on this GPU: the NaN selects left out");
@@ -573,7 +576,7 @@ static int pcache_path(char *out, size_t n) {
 static __thread const char *t_bv, *t_bf; static char g_bad_path[1100]; static char g_bad[32][36]; static int g_nbad;
 static void bad_load(void) {
     const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL; if (!sl) return;
-    snprintf(g_bad_path, sizeof g_bad_path, "%.*s/nr_bad_pipelines.txt", (int)(sl - pc), pc);
+    { char b[64]; snprintf(g_bad_path, sizeof g_bad_path, "%.*s/%s.txt", (int)(sl - pc), pc, vkdrv_mark(b, sizeof b, "nr_bad_pipelines")); }   // (a driver package's crashes are its own: vk_driver_open.h)
     const char *e = getenv("DM_NR_BADPIPE"); if (e && !strcmp(e, "0")) return;
     FILE *f = fopen(g_bad_path, "r"); char ln[80]; if (!f) return;
     while (g_nbad < 32 && fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\r\n")] = 0; if (*ln) { snprintf(g_bad[g_nbad++], sizeof g_bad[0], "%s", ln); NLOG("[RED] pipeline %s crashed the driver at an earlier start: left out (its draws skipped; DM_NR_BADPIPE=0 tries it)", ln); } }

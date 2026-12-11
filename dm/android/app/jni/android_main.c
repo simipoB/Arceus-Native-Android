@@ -704,7 +704,7 @@ static void device_profile(void) {
     if (gb > 0 && gb < 5.5) graphics = "low";
     if (graphics) setenv("DM_GRAPHICS", graphics, 0);
     if (aniso) setenv("DM_VK_MAX_ANISO", aniso, 0);
-    if (tex && !getenv("DM_VK_TEX_QUALITY")) { setenv("DM_VK_TEX_QUALITY", tex, 1); if (!strcmp(tex, "half")) setenv("DM_VK_TEX_QUALITY_AUTO", "1", 1); }
+    if (tex && !getenv("DM_VK_TEX_QUALITY")) { setenv("DM_VK_TEX_QUALITY", tex, 1); setenv("DM_VK_TEX_QUALITY_AUTO", "1", 1); }   // (_AUTO: the profile's, full too: nr_tex.c keeps the quality tier's lighter textures under the profile's full, not under the player's)
     const char *g = getenv("DM_GRAPHICS"), *tq = getenv("DM_VK_TEX_QUALITY"), *an = getenv("DM_VK_MAX_ANISO");
     fprintf(stderr, "boot: device profile %s, %s (chip %s %s%s, %.1f GB memory): graphics %s, anisotropic filtering %sx, textures %s\n", p ? p->name : "none", p ? p->what : "chip not in the table",
             *maker ? maker : "?", *model ? model : "unknown", force ? ", DM_PROFILE" : "", gb, g ? g : "default", an ? an : "default", tq ? tq : "full");

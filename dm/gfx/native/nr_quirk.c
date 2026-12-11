@@ -67,6 +67,7 @@ int nr_q_envsrc(const char *name) { return vkq_env_src(name); }
 int nr_arm_rel(void) { return G.arm_rel; }
 int nr_arm_p(void) { return G.arm_p; }
 int nr_arm_driver(void) { return G.arm_rel != 0; }
+int nr_driver_id(void) { return g_ready ? G.driver_id : -1; }
 
 // Mali-G615 on Arm's driver before r49 (vk_quirks.h Q_G615_SAFE, nvn_vk.c mtl_init): the MC2 (r44p1) closed the game three frames in (addr 0x90 in libGLES_mali.so:
 //   #63 #65 #82 #105 #112) unless its uniform buffers were copied at record time (DM_VK_UBO_SNAPSHOT) and its BC textures decoded, not transcoded (DM_VK_BC_TRANSCODE=off).
