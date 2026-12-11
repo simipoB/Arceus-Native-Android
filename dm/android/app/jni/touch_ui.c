@@ -98,9 +98,12 @@ static void sel_to_win(float lx, float ly, float *x, float *y);
 //   edge-run (DM_TOUCH_EDGE_RUN, on by default): the thumb pushed past the stick's ring (1.25 x its radius) presses the left stick once (Dash, the guide table's
 //   DASH prompt), again only after it has come back inside (0.6 x); ride swipe (DM_TOUCH_RIDE_SWIPE, on by default): + acts on release, a sideways swipe on it is
 //   D-pad Left / Right (Change Pokémon while riding: the guide table's CHANGE_RIDE), a tap is + (call a ride Pokémon). Off: as before. -1: not read yet
+//   Both are Arceus's own: on by default there only, and only there can they be on (12-10: in Sword / Shield the left stick is the whistle, so every push past
+//   the ring whistled, and the menu shows the switch for Arceus alone)
+#define ARC_MOVES (!strcmp(DM_GAME_ID, "01001F5010DFA000"))
 static int g_edge_run = -1, g_ride_swipe = -1;
-static int edge_run(void) { if (g_edge_run < 0) { const char *e = getenv("DM_TOUCH_EDGE_RUN"); g_edge_run = GESTURES_ON && !(e && !strcmp(e, "off")); } return g_edge_run; }
-static int ride_swipe(void) { if (g_ride_swipe < 0) { const char *e = getenv("DM_TOUCH_RIDE_SWIPE"); g_ride_swipe = GESTURES_ON && !(e && !strcmp(e, "off")); } return g_ride_swipe; }
+static int edge_run(void) { if (g_edge_run < 0) { const char *e = getenv("DM_TOUCH_EDGE_RUN"); g_edge_run = ARC_MOVES && GESTURES_ON && !(e && !strcmp(e, "off")); } return g_edge_run; }
+static int ride_swipe(void) { if (g_ride_swipe < 0) { const char *e = getenv("DM_TOUCH_RIDE_SWIPE"); g_ride_swipe = ARC_MOVES && GESTURES_ON && !(e && !strcmp(e, "off")); } return g_ride_swipe; }
 static int g_l3r3 = -1;
 static int l3r3_on(void) { if (g_l3r3 < 0) { const char *e = getenv("DM_TOUCH_L3R3"); g_l3r3 = e && !strcmp(e, "on"); } return g_l3r3; }
 // Floating sticks (DM_TOUCH_STICKS=floating, Controls → Touch controls): the movement stick's base comes to wherever the thumb lands on the left half (below the top
@@ -733,8 +736,8 @@ void touch_ui_setting(const char *key, const char *value) {
     if (!strcmp(key, "DM_TOUCH_OPACITY")) g_opacity = value ? clampf((float)atof(value) / 100.0f, 0.2f, 1.0f) : 1.0f;
     else if (!strcmp(key, "DM_TOUCH_FADE")) g_fade = value ? fmaxf(0.0f, (float)atof(value)) : 3.0f;
     else if (!strcmp(key, "DM_TOUCH_GESTURES")) g_field_gest = !(value && !strcmp(value, "off"));
-    else if (!strcmp(key, "DM_TOUCH_EDGE_RUN")) g_edge_run = GESTURES_ON && !(value && !strcmp(value, "off"));
-    else if (!strcmp(key, "DM_TOUCH_RIDE_SWIPE")) g_ride_swipe = GESTURES_ON && !(value && !strcmp(value, "off"));
+    else if (!strcmp(key, "DM_TOUCH_EDGE_RUN")) g_edge_run = ARC_MOVES && GESTURES_ON && !(value && !strcmp(value, "off"));
+    else if (!strcmp(key, "DM_TOUCH_RIDE_SWIPE")) g_ride_swipe = ARC_MOVES && GESTURES_ON && !(value && !strcmp(value, "off"));
     else if (!strcmp(key, "DM_TOUCH_SIZE")) { float v = value ? (float)atof(value) : 100.0f; g_size = (v < 80 || v > 130 ? 100.0f : v) / 100.0f; g_w = g_h = 0; }   // (laid out again at the next frame)
     else if (!strcmp(key, "DM_TOUCH_L3R3")) { g_l3r3 = value && !strcmp(value, "on"); g_w = g_h = 0; }   // (laid out again on the next frame)
     else if (!strcmp(key, "DM_TOUCH_STICKS")) { g_float = value && !strcmp(value, "floating"); g_w = g_h = 0; }
