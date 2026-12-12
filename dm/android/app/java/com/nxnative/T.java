@@ -14,7 +14,7 @@ import java.util.Map;
 
 final class T {
     private T() { }
-    static final String[][] LANGS = { { "", "Auto (the phone's language)" }, { "en", "English" }, { "es", "Español" }, { "pt", "Português" }, { "fr", "Français" }, { "ja", "日本語" } };
+    static final String[][] LANGS = { { "", "Auto (the phone's language)" }, { "en", "English" }, { "es", "Español" }, { "pt", "Português" }, { "fr", "Français" }, { "ja", "日本語" }, { "zh", "简体中文" } };   // (zh: contributed in Galar-Native-Android #401; Simplified, also shown for a Traditional Chinese phone)
     private static String loaded; private static Map<String, String> map = new HashMap<>();
 
     static String lang(Context c) {
