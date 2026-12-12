@@ -1,4 +1,8 @@
 // Native renderer: the game's shaders (its own, compiled ahead of time to SPIR-V: shaders.pak, or <DM_SPV_DIR>/b-<chain>/<key>.spv + .vkr), programs and pipelines
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <stdatomic.h>
 #include "nr.h"
 #include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "dmsh_chain.h"
@@ -588,10 +592,31 @@ static int bad_pipe(const char *v, const char *f) {
     for (int i = 0; i < g_nbad; i++) if (!strcmp(g_bad[i], k)) return 1;
     return 0;
 }
+// Pipelines being made now, on any thread (Arceus #176 / #177: Arm's Mali driver compiles on its own "mali-compiler" thread while ours waits in vkCreate*Pipelines,
+//   so the crashed thread had no names of its own and the same crash came back at every start). Used only when the crashed thread is a driver's compiler thread
+#define NBUSY 8
+static struct { const char *_Atomic v, *_Atomic f; } g_busy[NBUSY];
+static int busy_enter(const char *v, const char *f) {
+    for (int i = 0; i < NBUSY; i++) { const char *z = NULL; if (atomic_compare_exchange_strong(&g_busy[i].v, &z, v)) { atomic_store(&g_busy[i].f, f); return i; } }
+    return -1;
+}
+static void busy_leave(int i) { if (i >= 0) { atomic_store(&g_busy[i].f, NULL); atomic_store(&g_busy[i].v, NULL); } }
+static void bad_write(int fd, const char *v, const char *f) {
+    if (!f) f = "-"; (void)!write(fd, v, strlen(v)); (void)!write(fd, " ", 1); (void)!write(fd, f, strlen(f)); (void)!write(fd, "\n", 1);
+}
 void nr_crash_pipeline_note(void) {   // (from the crash handler: open / write only)
-    if (!t_bv || !g_bad_path[0]) return;
+    if (!g_bad_path[0]) return;
+    int drv = 0;
+    if (!t_bv) { char nm[17] = { 0 };
+#ifdef __linux__
+        prctl(PR_GET_NAME, (unsigned long)nm, 0, 0, 0);   // (a driver's compiler thread: mali-compiler, ...)
+#endif
+        for (int i = 0; nm[i] && i < 12; i++) if (!strncmp(nm + i, "compil", 6)) { drv = 1; break; }
+        if (!drv) return; }
     int fd = open(g_bad_path, O_WRONLY | O_APPEND | O_CREAT, 0644); if (fd < 0) return;
-    const char *f = t_bf ? t_bf : "-"; (void)!write(fd, t_bv, strlen(t_bv)); (void)!write(fd, " ", 1); (void)!write(fd, f, strlen(f)); (void)!write(fd, "\n", 1); close(fd);
+    if (t_bv) bad_write(fd, t_bv, t_bf);
+    else for (int i = 0; i < NBUSY; i++) { const char *v = atomic_load(&g_busy[i].v); if (v) bad_write(fd, v, atomic_load(&g_busy[i].f)); }
+    close(fd);
 }
 static void pcache_open(void) {
     bad_load();
@@ -816,13 +841,13 @@ static VkPipeline pso_make(const nr_pkey *k) {
         if (!gi.renderPass) return VK_NULL_HANDLE; }
     pthread_once(&g_pc_once, pcache_open);
     if (g_nbad && bad_pipe(vs->hex, pr->sh[1] ? pr->sh[1]->hex : NULL)) return VK_NULL_HANDLE;
-    t_bv = vs->hex; t_bf = pr->sh[1] ? pr->sh[1]->hex : NULL;
+    t_bv = vs->hex; t_bf = pr->sh[1] ? pr->sh[1]->hex : NULL; int busy = busy_enter(t_bv, t_bf);
     VkPipelineCache pc = g_pcache;   // (vk_quirks.h Q_PCACHE_GAPS_OFF, PowerVR: a pipeline with a colour gap made without the cache, its driver crashes otherwise; the older engine's rule,
     //   here with dynamic rendering too, which this renderer uses on PowerVR: Galar #431, BXM-8-256, PVRSRVSubAllocDeviceMemMIW from pso_make. DM_VK_PCACHE_GAPS_OFF decides)
     { static int gaps = -1; if (gaps < 0) { const char *e = getenv("DM_VK_PCACHE_GAPS_OFF"); gaps = nr_qnote(Q_PCACHE_GAPS_OFF, e ? atoi(e) != 0 : nr_q(Q_PCACHE_GAPS_OFF), e != NULL); }
       if (gaps && pc) for (uint32_t i = 0; i < ncb; i++) if (!cf[i]) { pc = VK_NULL_HANDLE; break; } }
     VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, pc, 1, &gi, NULL, &p);
-    t_bv = t_bf = NULL;
+    t_bv = t_bf = NULL; busy_leave(busy);
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
     return p;
 }
@@ -1104,9 +1129,9 @@ VkPipeline nr_cpso_get(nr_prog *pr) {
     pthread_once(&g_pc_once, pcache_open);
     uint64_t t0 = pso_clock();
     if (g_nbad && bad_pipe(pr->sh[5]->hex, NULL)) { pso_count(t0); return VK_NULL_HANDLE; }
-    t_bv = pr->sh[5]->hex; t_bf = NULL;
+    t_bv = pr->sh[5]->hex; t_bf = NULL; int busy = busy_enter(t_bv, NULL);
     if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &pr->cpipe)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); pr->cpipe = VK_NULL_HANDLE; }
-    t_bv = NULL;
+    t_bv = NULL; busy_leave(busy);
     pso_count(t0);
     return pr->cpipe;
 }
