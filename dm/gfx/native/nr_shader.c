@@ -817,7 +817,11 @@ static VkPipeline pso_make(const nr_pkey *k) {
     pthread_once(&g_pc_once, pcache_open);
     if (g_nbad && bad_pipe(vs->hex, pr->sh[1] ? pr->sh[1]->hex : NULL)) return VK_NULL_HANDLE;
     t_bv = vs->hex; t_bf = pr->sh[1] ? pr->sh[1]->hex : NULL;
-    VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, g_pcache, 1, &gi, NULL, &p);
+    VkPipelineCache pc = g_pcache;   // (vk_quirks.h Q_PCACHE_GAPS_OFF, PowerVR: a pipeline with a colour gap made without the cache, its driver crashes otherwise; the older engine's rule,
+    //   here with dynamic rendering too, which this renderer uses on PowerVR: Galar #431, BXM-8-256, PVRSRVSubAllocDeviceMemMIW from pso_make. DM_VK_PCACHE_GAPS_OFF decides)
+    { static int gaps = -1; if (gaps < 0) { const char *e = getenv("DM_VK_PCACHE_GAPS_OFF"); gaps = nr_qnote(Q_PCACHE_GAPS_OFF, e ? atoi(e) != 0 : nr_q(Q_PCACHE_GAPS_OFF), e != NULL); }
+      if (gaps && pc) for (uint32_t i = 0; i < ncb; i++) if (!cf[i]) { pc = VK_NULL_HANDLE; break; } }
+    VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, pc, 1, &gi, NULL, &p);
     t_bv = t_bf = NULL;
     if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
     return p;
