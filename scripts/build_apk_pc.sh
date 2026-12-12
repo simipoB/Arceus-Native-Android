@@ -88,6 +88,10 @@ step "6/8 capstone $CAPV and lz4 $LZ4V for Android (the code rewriter's disassem
 "$CC" -O2 -shared -fPIC $P16 "lz4-$LZ4V/lib/lz4.c" -o "$LIBS/liblz4.so"
 [ -d capstone-py ] || { python3 -m venv venv && venv/bin/pip install -q --target capstone-py capstone==$CAPV; }   # the Python binding (pure Python; its own library is not used)
 
+# An official release without libadrenotools leaves every Turnip / PanVK player on the phone's own driver (v1.1 shipped so; Arceus #173-#175):
+#   refused unless NO_TURNIP_OK=1 says it is meant
+if [ "${OFFICIAL:-0}" = 1 ] && [ "${TURNIP:-${CUSTOM_DRIVER:-1}}" != 1 ] && [ "${NO_TURNIP_OK:-0}" != 1 ]; then
+    echo "An official build needs libadrenotools (players pick Turnip / PanVK): leave TURNIP unset or 1 (NO_TURNIP_OK=1 to build one without it anyway)" >&2; exit 1; fi
 step "7/8 libadrenotools (custom Vulkan drivers)"
 if [ "${TURNIP:-${CUSTOM_DRIVER:-1}}" = 1 ]; then   # on by default: every release so far shipped it, and players on Turnip need it
     need cmake ninja
