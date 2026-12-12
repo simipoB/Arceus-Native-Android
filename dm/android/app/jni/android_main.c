@@ -477,6 +477,7 @@ static int g_started;
 //   · crashed with mods on: the mods are switched off (each folder renamed with a leading "-", loose .pchtxt files to .pchtxt.off), and the player is told
 // A run Android ends (swiped away, low memory) writes no "crashed": nothing is changed then
 static char g_boot_path[1100]; static int g_boot_fd = -1;
+#include "nr_fallback.h"   // the older engine after the native renderer lost the GPU on Arm's Mali driver (#146; tests/t_nr_fallback.c)
 static _Atomic int g_dev_noted;   // "device" written to boot_state (nvn_vk.c right after the device is made, else boot_guard_main within a second)
 static int g_safe_advanced;       // this start is one safe_start level up (no driver dialog then: the safer settings are tried first)
 void dm_boot_device_up(void) { if (!atomic_exchange(&g_dev_noted, 1) && g_boot_fd >= 0) { static const char m[] = "device\n"; (void)!write(g_boot_fd, m, sizeof m - 1); } }
@@ -493,6 +494,8 @@ static void notice(const char *kind, const char *text) {
     char p[1200]; snprintf(p, sizeof p, "%s/notice.txt", g_files); FILE *f = fopen(p, "a"); if (f) { fprintf(f, "%s\t%s\n", kind, text); fclose(f); }
     fprintf(stderr, "boot: notice %s: %s\n", kind, text);
 }
+// the native renderer lost the GPU (nr_core.c nr_device_lost, before the run ends): counted for the older-engine fallback; the player told when it switches
+void dm_nr_lost_note(void) { if (nr_fallback_lost(g_files)) notice("renderer", "The new renderer lost the GPU twice on this phone's own Mali driver, so the older engine is used from now on. An update, a driver package or DM_RENDERER=native in env.txt brings the new renderer back."); }
 static int mods_off(const char *mods) {   // every mod switched off; returns how many
     struct dirent **ents = NULL; int n = scandir(mods, &ents, NULL, alphasort), off = 0; if (n < 0) return 0;
     for (int i = 0; i < n; i++) { const char *nm = ents[i]->d_name; char a[1200], b[1200]; struct stat st; size_t l = strlen(nm);
@@ -537,8 +540,12 @@ static void *boot_guard_main(void *p) {
         uint64_t fr = dm_nvn_frame_count ? dm_nvn_frame_count() : 0;
         if (dev && fr >= 300 && time(NULL) - t0 >= 30) {   // played: the run is known good
             if (g_boot_fd >= 0) { static const char m[] = "playing\n"; (void)!write(g_boot_fd, m, sizeof m - 1); }
-            unlink(g_boot_path); fprintf(stderr, "boot: 30 s of play: this start is good\n"); return NULL; }
+            unlink(g_boot_path); fprintf(stderr, "boot: 30 s of play: this start is good\n"); break; }
     }
+    // 10 minutes in without a lost GPU: the older-engine fallback's count starts over (nr_fallback.h; a run that lost it ended before this)
+    while (time(NULL) - t0 < 600) sleep(5);
+    nr_fallback_good(g_files);
+    return NULL;
 }
 // The game's frame rate told to Android (30, or DM_FPS_TARGET with the 60 fps patch), as a fixed source: a 90 / 120 Hz phone then runs the display at a rate the
 // frames divide evenly (60 fps on a 90 Hz screen would otherwise show frames for 1 and 2 refreshes in turn, an uneven judder). Presentation never tears (FIFO /
@@ -1733,6 +1740,7 @@ static void host_start(void) {
     { pthread_t lt; if (!pthread_create(&lt, NULL, log_mirror, NULL)) pthread_detach(lt); }
     { pthread_t it; if (!pthread_create(&it, NULL, inspector_main, NULL)) pthread_detach(it); }   // the memory inspector (scan.req / peek.req)
     snprintf(p, sizeof p, "%s/env.txt", g_files); mali_env_migrate(p); env_file(p, "env", NULL, 0);
+    nr_fallback(g_files);   // (after env.txt: a player's DM_RENDERER wins; before the native renderer becomes the default below)
     // The native renderer is the default (the owner's call, 2026-12-08): the game renderer (dm/gfx/gr, the game's own drawing functions recorded as Vulkan, no NVN)
     //   on the native renderer's device (dm/gfx/native). After env.txt, so a player's DM_RENDERER=old (or any value but native) keeps the NVN->Vulkan engine
     //   and DM_GR=0 keeps the native renderer without the game renderer

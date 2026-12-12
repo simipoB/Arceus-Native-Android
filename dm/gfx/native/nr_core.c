@@ -634,6 +634,7 @@ static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static
 //   a frozen or black game and nothing in the report (26 open reports, 11-24 .. 12-09). The last 32 passes begun are kept (a few stores each pass) ----------
 static struct { uint64_t frame; uint32_t w, h, cf, df; } g_crumb[32]; static _Atomic uint32_t g_crumb_n;
 __attribute__((weak)) void dm_crash_note(int in_game);
+__attribute__((weak)) void dm_nr_lost_note(void);   // (android_main.c: counted for the older-engine fallback, nr_fallback.h)
 uint64_t nr_sub_splits(void); uint64_t nr_upload_bytes(void); uint64_t nr_last_fence(void);
 static uint64_t nr_done_fence(void) { return g_fence_done; }
 __attribute__((noreturn)) void nr_device_lost(const char *where, int r) {
@@ -644,6 +645,7 @@ __attribute__((noreturn)) void nr_device_lost(const char *where, int r) {
     uint32_t n = atomic_load(&g_crumb_n);
     for (uint32_t i = n > 32 ? n - 32 : 0; i < n; i++) { int k = (int)(i % 32);
         NLOG("[RED]    frame %llu pass %ux%u colour %u depth %u", (unsigned long long)g_crumb[k].frame, g_crumb[k].w, g_crumb[k].h, g_crumb[k].cf, g_crumb[k].df); }
+    if (dm_nr_lost_note) dm_nr_lost_note();
     fflush(stderr); if (dm_crash_note) dm_crash_note(0); abort();
 }
 // ---------- Indirect and index reads kept inside the pool (DM_NR_IND_BOUND=0: unchecked, as before). An indirect draw's records, a multi-draw's count and an indexed

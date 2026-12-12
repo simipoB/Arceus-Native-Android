@@ -31,6 +31,7 @@ RSEL ?= 1
 ifeq ($(NATIVE_ONLY),1)
 SRC := $(filter-out $(GFXD)/nvn/nvn_vk.c $(GFXD)/nvn/framecap_zip.c,$(SRC)) $(GFXD)/rsel/rsel_native_only.c $(filter-out %/nr_shim.c,$(wildcard $(GFXD)/native/*.c))
 $(OUT)/obj/gfx/rsel/rsel_native_only.o: CFLAGS += -I$(GFXD)/native
+$(OUT)/objl/android_main.o: CFLAGS += -DDM_NATIVE_ONLY=1   # (nr_fallback.h: no older engine to fall back to)
 $(OUT)/obj/gfx/native/%.o: CFLAGS += -I$(GFXD)/native
 $(patsubst $(GFXD)/native/%.c,$(OUT)/obj/gfx/native/%.o,$(filter-out %/nr_shim.c,$(wildcard $(GFXD)/native/*.c))): $(GFXD)/native/nr.h $(GFXD)/nvn/nvn_obj.h
 else ifeq ($(GFX)$(RSEL),vulkan1)
@@ -81,7 +82,7 @@ GLUE = $(NDK)/sources/android/native_app_glue
 LIBOBJ = $(filter-out $(OUT)/obj/host/main.o $(OUT)/obj/android/host/front_null.o,$(OBJ)) $(OUT)/objl/main.o $(OUT)/objl/android_main.o $(OUT)/objl/touch_ui.o $(OUT)/objl/touch_menu.o $(OUT)/objl/glue.o
 $(OUT)/objl/main.o: $(HOST)/main.c $(GAME_H)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -Dmain=dm_main -c $< -o $@
-$(OUT)/objl/android_main.o: app/jni/android_main.c $(GAME_H)
+$(OUT)/objl/android_main.o: app/jni/android_main.c app/jni/nr_fallback.h $(GAME_H)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -I$(GLUE) -c $< -o $@
 $(OUT)/objl/touch_ui.o: app/jni/touch_ui.c $(GFXD)/nvn/nvn_ovl.h $(GAME_H)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -I$(GFXD)/nvn -c $< -o $@
