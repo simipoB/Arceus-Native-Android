@@ -91,8 +91,13 @@ static VkImageView ovl_view(VkImage img, VkFormat fmt) {   // a view of a swapch
     VkImageView v; if (nrv.vkCreateImageView(N.dev, &vci, NULL, &v)) return VK_NULL_HANDLE;
     int i = O.nv < 16 ? O.nv++ : 0;   // (a new swapchain's images: the oldest slot reused, its framebuffer dropped)
     if (O.views[i].fb) { nrv.vkDestroyFramebuffer(N.dev, O.views[i].fb, NULL); O.views[i].fb = VK_NULL_HANDLE; }
+    if (O.views[i].v) nrv.vkDestroyImageView(N.dev, O.views[i].v, NULL);   // (its swapchain is gone: nr_ovl_sc_drop empties the list with it)
     O.views[i].img = img; O.views[i].v = v;
     return v;
+}
+void nr_ovl_sc_drop(void) {   // the kept swapchain views go with their swapchain (nr_scale.c nr_scale_sc_drop says why)
+    for (int i = 0; i < O.nv; i++) { if (O.views[i].fb) nrv.vkDestroyFramebuffer(N.dev, O.views[i].fb, NULL); if (O.views[i].v) nrv.vkDestroyImageView(N.dev, O.views[i].v, NULL); }
+    memset(O.views, 0, sizeof O.views); O.nv = 0;
 }
 static VkFramebuffer ovl_fb(VkImageView v, VkRenderPass rp, VkExtent2D ext) {   // (render-pass route: the view's framebuffer, kept with it)
     for (int i = 0; i < O.nv; i++) if (O.views[i].v == v) {

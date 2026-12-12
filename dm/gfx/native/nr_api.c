@@ -47,6 +47,7 @@ static void swap_destroy_now(void) {
     if (!N.dev) return;
     nr_queue_idle_all();
     pa_drop();
+    nr_scale_sc_drop(); nr_ovl_sc_drop();   // (their kept views of this swapchain's images: a new one may get the same image handles, Arm's driver does)
     if (W.pool) {   // (a present dropped with its swapchain leaves its semaphore signalled: fresh ones, so the next submit never signals a signalled one)
         VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         for (int i = 0; i < SC_MAX; i++) { nrv.vkDestroySemaphore(N.dev, W.done[i], NULL); nrv.vkCreateSemaphore(N.dev, &sci, NULL, &W.done[i]); } }

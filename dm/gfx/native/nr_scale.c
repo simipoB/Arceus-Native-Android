@@ -113,6 +113,12 @@ static VkImageView sc_view(VkImage img, VkFormat fmt) {   // a view of a swapcha
     memset(&S.views[i], 0, sizeof S.views[i]); S.views[i].img = img; S.views[i].v = v; S.views[i].fmt = fmt;
     return v;
 }
+// The kept views of swapchain images go with their swapchain (nr_api.c swap_destroy_now, the queues idle): Arm's driver gives a new swapchain's images the old
+//   ones' handles, so a view kept by handle drew into freed memory and the GPU was lost (Galar #146 #430 #432 #436: Mali-G610 / G615, r44p1, after quick remakes)
+void nr_scale_sc_drop(void) {
+    for (int i = 0; i < S.nv; i++) { if (S.views[i].fb) nrv.vkDestroyFramebuffer(N.dev, S.views[i].fb, NULL); if (S.views[i].v) nrv.vkDestroyImageView(N.dev, S.views[i].v, NULL); }
+    memset(S.views, 0, sizeof S.views); S.nv = 0;
+}
 static VkFramebuffer sc_fb(VkImageView v, VkRenderPass rp, VkExtent2D ext) {
     for (int i = 0; i < S.nv; i++) if (S.views[i].v == v) {
         if (S.views[i].fb && S.views[i].rp == rp && S.views[i].ext.width == ext.width && S.views[i].ext.height == ext.height) return S.views[i].fb;
