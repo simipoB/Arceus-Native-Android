@@ -146,6 +146,12 @@ static void init_dev(void) {
     for (uint32_t i = 0; i < npd; i++) { VkPhysicalDeviceProperties p; nrv.vkGetPhysicalDeviceProperties(pds[i], &p);
         if (want && *want && (strstr(p.deviceName, want) || (want[0] >= '0' && want[0] <= '9' && (uint32_t)atoi(want) == i))) { N.pd = pds[i]; break; } }
     nrv.vkGetPhysicalDeviceProperties(N.pd, &N.props); nrv.vkGetPhysicalDeviceMemoryProperties(N.pd, &N.memp);
+    // The device's Vulkan is the lower of the driver's and the instance's (the loader's, app.apiVersion): a function of a newer core version is not handed out
+    //   past the instance's (Arceus-Native-Android #179: Turnip through adrenotools says 1.3 on a phone whose loader is older; dynamic rendering was taken as core,
+    //   its extension not asked for, and vkCmdBeginRendering came back NULL: a crash at the first upscaled present). Every version test below reads this one
+    if (N.props.apiVersion > app.apiVersion) { NLOG("Vulkan: the driver has %u.%u, the loader %u.%u: %u.%u used (extensions for the rest)", VK_API_VERSION_MAJOR(N.props.apiVersion),
+        VK_API_VERSION_MINOR(N.props.apiVersion), VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion), VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion));
+        N.props.apiVersion = app.apiVersion; }
     if (N.props.apiVersion < VK_API_VERSION_1_1) {   // (a Vulkan 1.0 GPU: the 1.1 queries by their extension names, or none: core features only below)
         nrv.vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceFeatures2KHR");
         nrv.vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceProperties2KHR");
@@ -248,6 +254,7 @@ static void init_dev(void) {
     NR_VK_DEVICE(D)
 #undef D
     if (!nrv.vkCmdBeginRendering) { nrv.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdBeginRenderingKHR"); nrv.vkCmdEndRendering = (PFN_vkCmdEndRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdEndRenderingKHR"); }
+    if (N.dynren && (!nrv.vkCmdBeginRendering || !nrv.vkCmdEndRendering)) { NLOG("[RED] dynamic rendering on, but the driver gave no vkCmdBeginRendering: render passes for every pass"); N.dynren = 0; }   // (#179: never a call through NULL)
     nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q); N.qpres = N.q;
     if (two_q) nrv.vkGetDeviceQueue(N.dev, N.qf, 1, &N.qpres);
     NLOG("presents: %s", N.qpres != N.q ? "a queue of their own" : qp[N.qf].queueCount < 2 ? "the one queue (the family has one)" : "the one queue (DM_NR_PRESENT_QUEUE=0)");
