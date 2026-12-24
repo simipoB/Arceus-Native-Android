@@ -200,11 +200,11 @@ public final class GameActivity extends NativeActivity implements InputManager.I
                 perfH.postDelayed(this, 1000); } });
         });
     }
-    // A clean screenshot (the menu's Quick page): the touch controls and the performance line left out for a moment, then the window's picture as the game drew it,
+    // A clean screenshot (the menu's Game page): the touch controls and the performance line left out for a moment, then the window's picture as the game drew it,
     //   saved to Pictures/<the app's name> (MediaStore: no permission). Only the game's own picture: what Android draws over it (the status bar) is not in the window
     private static native void nativeShotPrep();   // android_main.c → touch_ui_hide
     private volatile boolean shooting;
-    static volatile android.net.Uri lastShot;   // the last screenshot saved (the menu's Quick page: share it)
+    static volatile android.net.Uri lastShot;   // the last screenshot saved (the menu's Game page: share it)
     void shot() {
         runOnUiThread(() -> {
             shooting = true; try { nativeShotPrep(); if (perfOn) nativePerfText(null, 0, 0, 0, 0); } catch (UnsatisfiedLinkError e) { }
@@ -242,6 +242,15 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         return b;
     }
     private String gpuName;
+    // the menu's own short line (GameMenu's header, once a second while it is open), counted apart from the overlay's
+    private long menuFrames = -1, menuT;
+    String menuLine() {
+        long f = -1, now = android.os.SystemClock.uptimeMillis(); try { f = nativeFrames(); } catch (UnsatisfiedLinkError e) { }
+        String fps = f >= 0 && menuFrames >= 0 && now > menuT && now - menuT < 3000 ? Math.round((f - menuFrames) * 1000.0 / (now - menuT)) + " fps · " : ""; menuFrames = f; menuT = now;
+        Intent bat = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)); if (bat == null) return fps;
+        return fps + String.format(java.util.Locale.ROOT, "%.0f °C · %d%%", bat.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0) / 10f,
+            bat.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) * 100 / Math.max(1, bat.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100))) + power().line();
+    }
     private String perfLine() {
         long f = -1, now = android.os.SystemClock.uptimeMillis(); try { f = nativeFrames(); } catch (UnsatisfiedLinkError e) { }
         String fps = "–"; if (f >= 0 && perfFrames >= 0 && now > perfT) fps = String.valueOf(Math.round((f - perfFrames) * 1000.0 / (now - perfT))); perfFrames = f; perfT = now;

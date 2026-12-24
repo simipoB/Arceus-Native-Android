@@ -35,7 +35,7 @@
    - **From the older Arceus app:** if the earlier Arceus port is installed, tap **Set up from the installed app**. You don't need a dump or keys, and its save comes along.
 3. Tap **Set up the game**. When it finishes, the game starts.
 
-**Updating:** install the new APK over the old one. Your setup and saves are kept. The app can also update itself: ☰ → About → Updates finds new full releases here and installs them after you confirm. To turn the check off, use **Look for updates when the app starts**.
+**Updating:** install the new APK over the old one. Your setup and saves are kept. The app can also update itself: ☰ → System → About → Updates finds new full releases here and installs them after you confirm. To turn the check off, use **Look for updates when the app starts**.
 
 **Official builds** are signed with this key:
 `SHA-256: a5f49b44b6181758d82504f3beb0851c92093f454c792b49688728130673a070`
@@ -43,7 +43,7 @@ Any other build shows "Unofficial build". The in-app updater only installs build
 
 ## What's new in 1.2
 
-- **Choose how the game runs.** At the first start the app asks once: **Graphics** (full picture, 30 fps), **Performance** (60 fps, the 3D a little softer) or **Battery saver** (30 fps, cooler). Performance is offered on fast chips only. **Keep my settings** changes nothing. You can switch at any time in ☰ → Performance.
+- **Choose how the game runs** in ☰ → Performance: **Auto** (the app picks for your phone; the default), **Graphics** (full picture, 30 fps), **Performance** (60 fps, the 3D a little softer) or **Battery saver** (30 fps, cooler). Performance is offered on fast chips only.
 - **Test this phone** (☰ → Performance): runs each mode for a moment where you stand, measures frame rate, late frames, power and heat, and says which one your phone holds. It takes about a minute and a half.
 - **Play for…**: choose 1 to 4 hours, and the game saves power only when the battery would not last that long.
 - **Cooler and steadier:** less work for the processor and the graphics chip, 30 fps while nobody plays, and several causes of late frames fixed.
@@ -81,35 +81,33 @@ Arceus is played by touch the way the game invites, on top of the usual on-scree
 
 ## Settings (☰)
 
-Settings marked "next start" are applied the next time the game starts. ☰ → System → **Restart the game** does that for you.
+Settings marked "next start" are applied the next time the game starts. ☰ → Game → **Restart the game** does that for you. With a controller, move with the D-pad or the stick, press A to choose, L and R to change page and B to go back.
 
 | Page | Setting | Choices |
 | --- | --- | --- |
+| Game | | Back to the game, screenshot, save backups, button remapping, performance overlay, the game clock, photo mode, Hide the HUD, Restart, Quit |
+| Performance | How the game runs | Auto, Graphics, Performance, Battery saver, or Custom (your own mix of the settings below); **Test this phone** measures them |
+| | Frame rate | Auto (60 on the fastest Snapdragon phones, else 30), 30, 60, Dynamic (60 where the phone can, 30 where it can't; the game speed stays right) |
+| | 3D render scale | Auto, or 35–100 %. Text and menus stay sharp |
+| | Resolution | 720p, 1080p, 1440p (next start) |
+| | Shadows | Auto, Normal, Low (softer shadow edges, lighter on the GPU; next start) |
+| | Draw distance | 50–200 % (next start) |
+| | Lower specs | Auto, Off, On (shorter draw distance, lighter shadows), Lowest (no shadows) |
+| | No reflections | On (default): smooth ground lighting, no purple shadows. Off: the ground's full lighting detail |
+| | Style move effects | Off (default; the full-screen animation left grey boxes on many phones), On |
+| Performance → Advanced | Graphics | Auto, High, Low, Adaptive |
+| | Mode | Auto, Quality (docked), Performance (handheld) |
+| | Textures | Auto, Full, Half |
+| |  | Texture format, calibration, frame captures and tests for bug reports |
 | Display | Picture | 16:9, Fill, 20:9, Widescreen (the camera made as wide as your screen; the HUD stays 16:9 in the middle) |
+| | Colour | Natural, Vibrant, Cinematic |
 | | Upscaling | Auto, Sharp, SGSR, FSR 1, Smooth |
 | | Edge smoothing | Off, Light, Strong |
 | | Steady picture | Off, On (spots that flicker every frame are held steady) |
-| | Colour | Natural, Vibrant, Cinematic |
-| | Performance overlay | Off, On (fps, temperature, GPU, memory, battery) |
-| Performance | How the game runs | Graphics, Performance, Battery saver, or Custom (your own mix of the settings below); **Test this phone** measures them |
-| | Graphics | Auto, High, Low, Adaptive |
-| | Mode | Auto, Quality (docked), Performance (handheld) |
-| | Resolution | 720p, 1080p, 1440p (next start) |
-| | 3D render scale | Auto, or 35–100 %. Text and menus stay sharp |
-| | Frame rate | Auto (60 on the fastest Snapdragon phones, else 30), 30, 60, Dynamic (60 where the phone can, 30 where it can't; the game speed stays right) |
-| | No reflections | On (default): smooth ground lighting, no purple shadows. Off: the ground's full lighting detail |
-| | Lower specs | Auto, Off, On (shorter draw distance, lighter shadows), Lowest (no shadows) |
-| | Draw distance | 50–200 % (next start) |
-| | Style move effects | Off (default; the full-screen animation left grey boxes on many phones), On |
-| | Shadows | Auto, Normal, Low (softer shadow edges, lighter on the GPU; next start) |
-| | Textures | Auto, Full, Half |
-| | When nobody plays | 30 fps after 2 minutes without input, No change |
-| | Play for | Off, 1 to 4 hours |
 | Controls | | Button layout, remapping, rumble, stick and camera sensitivity, touch camera (look, drag or stick), invert camera, gyro aiming, aiming sensitivity, vibration strength, touch gestures, menu taps, edge-run, ride button, fixed or floating sticks, L3 / R3, vibrate on press, touch control size, opacity and position |
 | Mods, Cheats, Saves | | See [Mods and cheats](#mods-and-cheats); save export / import |
 | Online | Local play | Off, On, a friend's VPN address and online play in rooms on a room server (see [Local play](#local-play)) |
-| System | | Graphics driver, language, pause or keep playing in the background, Quit, Restart |
-| About | | Version, official / unofficial build, Updates |
+| System | | Language, pause or keep playing in the background, graphics driver, debug report, About (version, official / unofficial build, Updates) |
 
 **Auto** rates your phone's CPU, GPU and memory and picks settings to match. While you play, it keeps the frame rate steady and the phone cool. The menu shows what Auto picked. Your own choices always take priority.
 
@@ -173,7 +171,7 @@ The issue page is closed, so ask for help elsewhere, for example in a community 
 - `Documents/NXNative/Logs/PokemonLegendsArceus-log.txt`
 - After a crash, attach `…-log-previous.txt` (the run before). If the Documents folder can't be written, logs go to `Download/`.
 - **Easiest:** ☰ → System → **Make a debug report** puts the logs and your phone's GPU and driver details into one ZIP in `Download/` (`PokemonLegendsArceus-debug-report.zip`) and shows where it saved it. No game files or saves are included.
-- For a picture problem, ☰ → System → **Capture a frame** saves the next frame as pictures and notes in `Download/` (a ZIP ending in `frame-capture.zip`). For a slow scene, **Record the frame's passes** saves a file ending in `framegraph.txt` there. Share either one with the debug report.
+- For a picture problem, ☰ → Performance → Advanced → **Capture a frame** saves the next frame as pictures and notes in `Download/` (a ZIP ending in `frame-capture.zip`). For a slow scene, **Record the frame's passes** saves a file ending in `framegraph.txt` there. Share either one with the debug report.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
 

@@ -1183,6 +1183,5 @@ public final class SetupActivity extends Activity {
         return to;
     }
     // (the driver check first, once per driver: DriverCheck.java)
-    private void startGame() { Preset.ask(this, this::startGameNow); }   // (the modes, asked once: Preset.java)
-    private void startGameNow() { DriverCheck.thenRun(this, () -> { GameActivity.viaSetup = true; startActivity(new Intent(this, GameActivity.class)); finish(); }); }
+    private void startGame() { DriverCheck.thenRun(this, () -> { GameActivity.viaSetup = true; startActivity(new Intent(this, GameActivity.class)); finish(); }); }
 }
