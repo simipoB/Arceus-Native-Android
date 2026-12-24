@@ -5,10 +5,10 @@
 **Pokémon Legends: Arceus (Switch, update 1.1.1) running natively on Android.** This is not emulation. The game's own ARM64 code runs on the phone, and its graphics are drawn by a native Vulkan renderer. Arceus Native is built on the [Galar Native](https://github.com/simipoB/Galar-Native-Android) engine.
 
 > [!CAUTION]
-> **This project is discontinued.** 1.1.16 (December 18, 2026) is the last release: there will be no more updates or fixes. The app, its releases and the code stay available as they are. Thank you for playing and for every report.
+> **Mali phones are not supported for now.** 1.2.0 is made for Snapdragon (Adreno), and its engine was only played on a Snapdragon phone. If 1.1.16 runs well on your Mali phone, stay on it: Android does not let you go back to an older version without uninstalling the app, which also removes its data. Export your save first if you try 1.2.0 anyway.
 
 > [!NOTE]
-> **Version 1.1** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). It adds a new native Vulkan renderer that holds a locked 30 fps on a Galaxy S25+ (Snapdragon 8 Elite, Adreno 830). Other phones may behave differently: see [Compatibility](#compatibility).
+> **Version 1.2.0** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). 1.1.16 was announced as the last release; 1.2.0 is an extra one on top of it, with a lot of work on speed, heat and crashes. There is no promise of more.
 
 > [!IMPORTANT]
 > **No game files, code, shaders or keys are included.** You need your own copy of the game.
@@ -16,7 +16,7 @@
 > [!WARNING]
 > **AI disclaimer.** Much of Arceus Native's code, including the engine, the graphics fixes and the reverse engineering of the game, was written with the help of AI coding tools. It is tested on real phones before each release, but it is an unofficial fan project and may have bugs that hurt performance, cause graphics glitches or crash the game. Back up your saves, and report problems with a log ([Reporting a problem](#reporting-a-problem)).
 
-**Contents:** [Get started](#get-started) · [What's new in 1.1](#whats-new-in-11) · [Playing](#playing) · [Settings](#settings-) · [Mods and cheats](#mods-and-cheats) · [Compatibility](#compatibility) · [Known problems](#known-problems) · [Reporting a problem](#reporting-a-problem) · [Support the project](#support-the-project) · [Building](#building) · [License](#license)
+**Contents:** [Get started](#get-started) · [What's new in 1.2](#whats-new-in-12) · [Playing](#playing) · [Settings](#settings-) · [Mods and cheats](#mods-and-cheats) · [Compatibility](#compatibility) · [Known problems](#known-problems) · [Reporting a problem](#reporting-a-problem) · [Support the project](#support-the-project) · [Building](#building) · [License](#license)
 
 ## Get started
 
@@ -28,7 +28,7 @@
 
 **Steps:**
 
-1. Install the newest `ArceusNative-v<version>.apk` (for example `ArceusNative-v1.1.15.apk`) from [Releases](https://github.com/simipoB/Arceus-Native-Android/releases/latest).
+1. Install the newest `ArceusNative-v<version>.apk` (for example `ArceusNative-v1.2.0.apk`) from [Releases](https://github.com/simipoB/Arceus-Native-Android/releases/latest).
 2. Set up the game in one of two ways:
    - **From your own dump:** tap **Choose game files** and pick the base game and the 1.1.1 update (`.nsp` or `.xci`). Then tap **Choose keys** and pick the `prod.keys` from your own Switch (add `title.keys` if your dump needs it). Your keys stay in the app's private storage and are never uploaded.
    - **From a Switch 2 console's dump in one `.nup` file:** tap **Choose game files** and pick that file alone. It needs no keys.
@@ -40,6 +40,22 @@
 **Official builds** are signed with this key:
 `SHA-256: a5f49b44b6181758d82504f3beb0851c92093f454c792b49688728130673a070`
 Any other build shows "Unofficial build". The in-app updater only installs builds signed with this key.
+
+## What's new in 1.2
+
+- **Choose how the game runs.** At the first start the app asks once: **Graphics** (full picture, 30 fps), **Performance** (60 fps, the 3D a little softer) or **Battery saver** (30 fps, cooler). Performance is offered on fast chips only. **Keep my settings** changes nothing. You can switch at any time in ☰ → Performance.
+- **Test this phone** (☰ → Performance): runs each mode for a moment where you stand, measures frame rate, late frames, power and heat, and says which one your phone holds. It takes about a minute and a half.
+- **Play for…**: choose 1 to 4 hours, and the game saves power only when the battery would not last that long.
+- **Cooler and steadier:** less work for the processor and the graphics chip, 30 fps while nobody plays, and several causes of late frames fixed.
+- **Less stutter:** the game's graphics pipelines are prepared ahead instead of when something first comes into view.
+- **Sharper below 100 %:** full-screen effects now read exactly the pixel they draw, so a lower 3D render scale loses less detail. FSR 1 works in the new renderer too.
+- **Look around by touch:** drag anywhere on the picture, and the view turns with your finger, exactly as far as it moves, both walking and aiming. The older **Drag** and **Stick** ways are still in ☰ → Controls → **Touch camera**.
+- **30 and 60 fps** can be switched while you play. On the fastest Snapdragon phones, Auto is 60.
+- **Save backups while you play:** a copy every 20 minutes once the game has saved, on top of the one made at each start.
+- **New control settings:** invert camera, vibration strength, aiming and gyro sensitivity. The touch stick follows the finger properly on 1440p screens.
+- **Exynos (Xclipse):** a fix for a graphics hang. We have no such phone, so it is untested.
+
+Each version's full notes are on the [releases page](https://github.com/simipoB/Arceus-Native-Android/releases).
 
 ## What's new in 1.1
 
@@ -75,18 +91,21 @@ Settings marked "next start" are applied the next time the game starts. ☰ → 
 | | Steady picture | Off, On (spots that flicker every frame are held steady) |
 | | Colour | Natural, Vibrant, Cinematic |
 | | Performance overlay | Off, On (fps, temperature, GPU, memory, battery) |
-| Performance | Graphics | Auto, High, Low, Adaptive |
+| Performance | How the game runs | Graphics, Performance, Battery saver, or Custom (your own mix of the settings below); **Test this phone** measures them |
+| | Graphics | Auto, High, Low, Adaptive |
 | | Mode | Auto, Quality (docked), Performance (handheld) |
 | | Resolution | 720p, 1080p, 1440p (next start) |
 | | 3D render scale | Auto, or 35–100 %. Text and menus stay sharp |
-| | Frame rate | Auto (30), 30, 60, Dynamic (60 where the phone can, 30 where it can't; the game speed stays right) |
+| | Frame rate | Auto (60 on the fastest Snapdragon phones, else 30), 30, 60, Dynamic (60 where the phone can, 30 where it can't; the game speed stays right) |
 | | No reflections | On (default): smooth ground lighting, no purple shadows. Off: the ground's full lighting detail |
 | | Lower specs | Auto, Off, On (shorter draw distance, lighter shadows), Lowest (no shadows) |
 | | Draw distance | 50–200 % (next start) |
 | | Style move effects | Off (default; the full-screen animation left grey boxes on many phones), On |
 | | Shadows | Auto, Normal, Low (softer shadow edges, lighter on the GPU; next start) |
 | | Textures | Auto, Full, Half |
-| Controls | | Button layout, remapping, rumble, stick and camera sensitivity, touch camera (drag or stick), gyro aiming, touch gestures, menu taps, edge-run, ride button, fixed or floating sticks, L3 / R3, vibrate on press, touch control size, opacity and position |
+| | When nobody plays | 30 fps after 2 minutes without input, No change |
+| | Play for | Off, 1 to 4 hours |
+| Controls | | Button layout, remapping, rumble, stick and camera sensitivity, touch camera (look, drag or stick), invert camera, gyro aiming, aiming sensitivity, vibration strength, touch gestures, menu taps, edge-run, ride button, fixed or floating sticks, L3 / R3, vibrate on press, touch control size, opacity and position |
 | Mods, Cheats, Saves | | See [Mods and cheats](#mods-and-cheats); save export / import |
 | Online | Local play | Off, On, a friend's VPN address and online play in rooms on a room server (see [Local play](#local-play)) |
 | System | | Graphics driver, language, pause or keep playing in the background, Quit, Restart |
@@ -129,7 +148,7 @@ Good to know:
 
 ## Compatibility
 
-Only the Galaxy S25+ was tested for 1.1. Reports from other phones help a lot.
+1.2's engine was played on a Galaxy S26+ (Snapdragon) in the developer's own build, 1.1 on a Galaxy S25+. Nothing else was tested by us.
 
 | GPU | Status |
 | --- | --- |
@@ -189,6 +208,8 @@ Arceus Native is free software under the **GNU General Public License, version 3
 - **Ryujinx** (MIT): shader translator. **[LibHac](https://github.com/Thealexbarney/LibHac)**: NSP / XCI reading.
 - **Eden** (GPL-3.0): the Lossless Scaling frame-generation chain. **dxbc-spirv** (MIT): converting the imported shaders.
 - **[libadrenotools](https://github.com/bylaws/libadrenotools)** (BSD-2-Clause) and **Mesa Turnip / PanVK**: custom drivers.
+- **[ZeroFG](https://github.com/ZeroFGLabs/ZeroFG)** (Apache-2.0): built in, but frame generation is off in this release. **AMD FidelityFX Super Resolution 1** (MIT): the FSR 1 upscaler.
+- **[Peanuts Native](https://github.com/igawa6/peanuts-native)** (MIT): the GPU clock floor, the game notification, and ideas such as Play for and splitting a frame into parts.
 - **[Snapdragon Game Super Resolution](https://github.com/SnapdragonStudios/snapdragon-gsr)** (Qualcomm, BSD-3-Clause): the SGSR upscaler.
 - **[Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)**, **yuzu**: references.
 - **SPIRV-Cross**, **CPython**, **capstone**, **LZ4**, **libvpx**, **stb_vorbis**, **Vulkan Headers**, **DejaVu Sans**, **native_app_glue**.

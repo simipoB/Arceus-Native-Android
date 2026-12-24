@@ -13,6 +13,7 @@
 static _Atomic uint64_t t_sync_ns, t_acq_ns;   // the game's sync waits and acquire sleeps on any thread, never reset (nvn_work_own: taken out of the presenting thread's frame).
 //   Per process, not per thread (12-08): Sword / Shield acquire on one thread and present on another, so a per-thread count left the acquire sleep in the frame's work (~26 ms)
 #include "nvn_fstep.h"
+#include "../native/vsync_period.h"   // (vp_tick_hz)
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #include "vk_quirks.h"   // (Q_NVN_ASYNC: rq_on asks nvn_vk.c's table)
@@ -98,6 +99,7 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
                 (unsigned long long)cnt[3], cnt[3] ? ns[3] / 1e6 / cnt[3] : 0, 0); LOG("[prof] of them fenced inside a command list: %llu (%.1f ms each)", (unsigned long long)inl, inl ? inl_ns / 1e6 / inl : 0); inl = inl_ns = 0; memset(cnt, 0, sizeof cnt); memset(ns, 0, sizeof ns); } } }
     return r;
 }
+static int arc_at30(void);   // (below: Legends: Arceus held at 30 while playing: the fence lag is for 60 only)
 static NVNsyncWaitResult sync_wait_(const sync_t *o, uint64_t timeout) {
     // 3: an acquired image's previous present (nvnWindowAcquireTexture, perf-1124 G1): the replay up to that present, then its fence; 4: a fence the game set with the
     //   replay on its own thread (sync_fence_now, G1'): the replay up to that fence's place, then the fence. Later work is not waited for in either
@@ -115,7 +117,7 @@ static NVNsyncWaitResult sync_wait_(const sync_t *o, uint64_t timeout) {
     //   a frame: game, replay and GPU take turns, the GPU idles ~11 ms a frame at 75 % busy and its clock stays at 222 MHz of 832. Unsafe where the game rewrites
     //   memory the GPU still reads or reads back what the GPU wrote: a test switch only
     { static int64_t lag = -1; if (lag < 0) { const char *e = getenv("DM_NVN_SYNC_LAG"); lag = e ? atoll(e) : 0; if (lag < 0 || lag > 2) lag = 0; if (lag) LOG("[nvn] DM_NVN_SYNC_LAG=%lld: the game's fence waits end %lld submission(s) early (an experiment)", (long long)lag, (long long)lag); }
-      if (lag && timeout && o->fence != UINT64_MAX && o->fence > (uint64_t)lag) { uint64_t f = o->fence - (uint64_t)lag;
+      if (lag && !arc_at30() && timeout && o->fence != UINT64_MAX && o->fence > (uint64_t)lag) { uint64_t f = o->fence - (uint64_t)lag;
           if (mtl_wait(f, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
           return mtl_wait(f, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; } }
     if (mtl_wait(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
@@ -411,7 +413,7 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Default (Mac)
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
 #define LFN 16
 // (the waits inside the frame: the game's GPU sync waits, a free submission slot, the queue submissions, the swapchain image, the present queue; ms)
-typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, w_sync, w_slot, w_sub, w_acq, w_pq, own, rw; unsigned pso, lib, up, rup; } lf_rec;   // own: the game thread's own work, rw: the replay thread's (G2')
+typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms, w_sync, w_slot, w_sub, w_acq, w_pq, cpu, own, rw; unsigned pso, lib, up, rup; } lf_rec;   // own: the game thread's own work, rw: the replay thread's (G2')
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
@@ -608,6 +610,7 @@ static nvn_fstep g_fs;   // present thread only
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
 // Shield's high frame rate (loader.c fps_patch, DM_FPS_TARGET): the same controller with slots of 1 / dm_step_hz, the step going into the game's own step word
 __attribute__((weak)) int dm_step_hz; __attribute__((weak)) uint8_t *dm_step_word;   // graphics unit tests have no loader
+static uint32_t *g_arc_step;   // Legends: Arceus's own frame time, once arc_step holds it (below)
 __attribute__((weak)) int dm_fps_live;   // loader.c: the live target, 30 or 60 (0: not live); the menu changes it while playing
 static int vstep_on(void) { return &dm_step_hz && dm_step_hz > 0 && &dm_step_word && dm_step_word && !dm_detclock_enabled(); }
 static int live_fps(void) { return &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0; }
@@ -635,13 +638,15 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window, fixed 60 Hz" : "no window, fixed 60 Hz");
 }
-static int present_itv(const win_t *o) { int c = fps_step_cap(), k = atomic_load(&g_fs_k); if (!c && (vstep_on() || dyn_on())) return k ? k : 1; return c ? (k && fstep_on() ? k : 60 / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+static int present_itv(const win_t *o) { if (g_arc_step) return live_fps() == 30 ? 2 : 1;   // (Legends: Arceus, 30 / 60 live: arc_step)
+    int c = fps_step_cap(), k = atomic_load(&g_fs_k); if (!c && (vstep_on() || dyn_on())) return k ? k : 1; return c ? (k && fstep_on() ? k : 60 / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
     // the slot rate set after the first present (Sword / Shield's 120 Hz slots: the fps patch lands after the title's first frames): the tick follows it, else a hold of
-    //   3 / 4 slots was paced as 3 / 4 sixtieths (12-09 S25+: 40 / 30 shown as 20 / 15). DM_PRESENT_HZ still wins
+    //   3 / 4 slots was paced as 3 / 4 sixtieths (12-09 S25+: 40 / 30 shown as 20 / 15), and goes back to 60 while the patch is out. DM_PRESENT_HZ still wins
     { static int fixed = -1; if (fixed < 0) fixed = getenv("DM_PRESENT_HZ") != NULL;
-      if (!fixed && vstep_on() && dm_step_hz > 0 && g_hz != dm_step_hz) { LOG("[nvn] present tick %d -> %d Hz (the frame step's slots)", g_hz, dm_step_hz); g_hz = dm_step_hz; } }
+      static int fed; int on = vstep_on(), hz = fixed ? g_hz : vp_tick_hz(g_hz, on ? dm_step_hz : 0, &fed);
+      if (hz != g_hz) { LOG("[nvn] present tick %d -> %d Hz (%s)", g_hz, hz, on ? "the frame step's slots" : "the 60 fps patch is out"); g_hz = hz; } }
     int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
     if (want != was) {
         atomic_store(&g_game_itv, want);
@@ -753,11 +758,15 @@ static void dyn_tick(const win_t *o) {
 //   the interval-2 call (main+0x2aa2780; here the present interval is not followed instead, android_main.c DM_PRESENT_INTERVAL=display) and writes 16,666,667 there.
 //   Here the frame time written is the time each frame really took, in whole refreshes of 60 Hz: 16,666,667 ns for one, the game's own 33,333,334 (never more) for two
 //   or more, so the game keeps to real time when a frame comes late. Only for the 1.1.1 main build holding 33,333,334 there, in memory it may write; otherwise nothing
-static uint32_t *g_arc_step;
+//   Since 12-24 at every start, so the menu's 30 / 60, Battery saver and the idle rate switch it while playing (dm_fps_live; it was read once at the start;
+//   heat does not: only Sword / Shield's build lowers 60 to 30 on a hot phone, android_main.c heat_fps_hold): live 30 holds every
+//   frame two refreshes (present_itv) and the game's step is its own again. DM_FPS_LIVE=0: only at a start with 60, as before
 int dm_photo_step_hold(void) __attribute__((weak));   // photo.c: the world paused
+static int arc_at30(void) { return g_arc_step && live_fps() == 30; }
 static void arc_step(uint64_t frame_ns) {
     static int init; if (!init) { init = 1;
-        const char *e = getenv("DM_FPS_TARGET"); if (!e || atoi(e) < 60) return;
+        const char *e = getenv("DM_FPS_TARGET"), *lv = getenv("DM_FPS_LIVE"); int at60 = e && atoi(e) >= 60, live = DM_PORT_ARCEUS && !(lv && !strcmp(lv, "0"));
+        if (!at60 && !live) return;
         module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
         if (!m || strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32) || m->size < 0x397e8dc) {   // (the build id may come in capitals)
             LOG("[RED] 60 fps: not Legends: Arceus 1.1.1's main (build %s): the game's frame time left alone", m ? m->build_id : "-"); return; }
@@ -770,10 +779,12 @@ static void arc_step(uint64_t frame_ns) {
         if (f) { while (fgets(ln, sizeof ln, f)) { unsigned long lo, hi; char pm[8];
             if (sscanf(ln, "%lx-%lx %7s", &lo, &hi, pm) == 3 && (uintptr_t)t >= lo && (uintptr_t)t + 4 <= hi) { w = pm[1] == 'w'; break; } } fclose(f); }
         if (!w) { LOG("[RED] 60 fps: the game's frame time is in memory that is not writable: left alone"); return; }
-        g_arc_step = t; LOG("60 fps: the game's frame time follows the time each frame takes (16.7 ms, or 33.3 ms for a late frame)"); }
+        if (live) __atomic_store_n(&dm_fps_live, at60 ? 60 : 30, __ATOMIC_RELAXED);
+        g_arc_step = t; if (live) LOG("frame rate: live, now %d (the menu switches 30 / 60 at once)", at60 ? 60 : 30);
+        LOG("60 fps: the game's frame time follows the time each frame takes (16.7 ms, or 33.3 ms for a late frame)"); }
     if (!g_arc_step || !frame_ns) return;
     if (dm_photo_step_hold && dm_photo_step_hold()) return;   // (photo mode's pause, photo.c: the frame time is its own meanwhile; written again once it lets go)
-    *g_arc_step = frame_ns >= 25000000ull ? 33333334u : 16666667u;   // (25 ms: halfway between one refresh and two)
+    *g_arc_step = frame_ns >= 25000000ull || live_fps() == 30 ? 33333334u : 16666667u;   // (25 ms: halfway between one refresh and two)
 }
 // ---------- Loading screens (fable-loads.md L1 / I1) ----------
 // A load told by the picture (load_detect.h: reads of 8 MB/s or more with under 60 draws in each of the last 15 presents, over at the first present with 60 or
@@ -786,7 +797,7 @@ __attribute__((weak)) void mtl_pso_stats(uint64_t *draw, uint64_t *bg) { *draw =
 __attribute__((weak)) void mtl_pre_stats(uint64_t *budget, uint64_t *queue) { *budget = *queue = 0; }   // (nvn_vk.c: textures left to their first use)
 __attribute__((weak)) uint64_t mtl_prewarm_play_n(void) { return 0; }   // (nvn_vk.c: list pipelines the start-up prewarm handled while the game ran; a stamped start, perf-1124 S3, holds nothing, so its prewarm goes on through the first loads)
 __attribute__((weak)) void mtl_upload_fg_stats(uint64_t *n, uint64_t *ns) { *n = *ns = 0; }   // (nvn_vk.c: uploads the drawing threads waited for)
-static load_det g_ld; static pthread_mutex_t g_ld_mu = PTHREAD_MUTEX_INITIALIZER; static _Atomic int g_ld_on; static _Atomic uint64_t g_ld_since, g_ld_n;
+static load_det g_ld; static pthread_mutex_t g_ld_mu = PTHREAD_MUTEX_INITIALIZER; static _Atomic int g_ld_on; static _Atomic uint64_t g_ld_since, g_ld_n; static _Atomic int g_ld_bare = 1;   // (g_ld_bare: the last picture had next to no scene in it, LP_BARE)
 int dm_loading(void) { return atomic_load(&g_ld_on); }
 uint64_t dm_loading_since(void) { return atomic_load(&g_ld_since); }   // (CLOCK_MONOTONIC ns, 0 before the first load)
 uint64_t dm_loading_count(void) { return atomic_load(&g_ld_n); }      // loads seen so far (a poll that missed a short one sees this move)
@@ -807,9 +818,19 @@ static void ld_change(int r, uint64_t t) {
             (atomic_load(&g_st_sync_ns) - g_ls.sync0) / 1e9, (unsigned long long)(un - g_ls.up0), (uns - g_ls.upns0) / 1e6, (unsigned long long)(qb - g_ls.preb0), (unsigned long long)(qq - g_ls.preq0),
             (unsigned long long)(pd - g_ls.psod0), (unsigned long long)(pb - g_ls.psob0), (unsigned long long)(mtl_prewarm_play_n() - g_ls.pspw0), (unsigned long long)(sc - g_ls.scans0), (scn - g_ls.scan_ns0) / 1e6); }
 }
-static void ld_present(uint64_t draws) {
+// Reads that could have been a load and were not told as one (the Galar logs of 12-23 have doors and no load at all): the fewest draws a present had while the game read
+//   LD_MBS_ON or more, one line a burst. A black screen that still draws the reflection cubes (~108 draws) would show here as a floor above LD_DRAWS
+static void ld_burst(uint64_t t, uint64_t draws, uint64_t all) {   // (under g_ld_mu, after the detector's own look)
+    static uint64_t t0, last, lo, hi, n, ahi; static double peak; static unsigned said; double m = load_det_rate(&g_ld, t, dm_fs_read_bytes_now());
+    if (m >= LD_MBS_ON) { if (!t0) { t0 = t; lo = ~0ull; hi = n = ahi = 0; peak = 0; } last = t; n++; if (draws < lo) lo = draws; if (draws > hi) hi = draws; if (all > ahi) ahi = all; if (m > peak) peak = m; return; }
+    if (!t0 || t - last < 500000000ull) return;
+    if (last - t0 >= 300000000ull && said < 200 && !atomic_load(&g_ld_on)) { said++;
+        LOG("[load] reads of up to %.0f MB/s for %.2f s: %llu presents of %llu to %llu scene draws (at most %llu draws in all; a loading screen counts from %d presents under %d)", peak, (last - t0) / 1e9, (unsigned long long)n, (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)ahi, LD_PRESENTS, LD_DRAWS); }
+    t0 = 0;
+}
+static void ld_present(uint64_t draws, uint64_t all) {
     if (!&dm_fs_read_bytes) return;
-    uint64_t t = ld_now_ns(); pthread_mutex_lock(&g_ld_mu); int r = load_det_present(&g_ld, t, dm_fs_read_bytes_now(), draws); ld_change(r, t); pthread_mutex_unlock(&g_ld_mu);
+    uint64_t t = ld_now_ns(); pthread_mutex_lock(&g_ld_mu); int r = load_det_present(&g_ld, t, dm_fs_read_bytes_now(), draws); ld_change(r, t); ld_burst(t, draws, all); pthread_mutex_unlock(&g_ld_mu);
 }
 int dm_loading_poll(void) {   // android_main.c nativeLoading, every 500 ms: a frozen picture while the game reads
     if (!&dm_fs_read_bytes) return 0;
@@ -850,7 +871,7 @@ static uint64_t present_hold(uint64_t period, uint64_t *grid) {
     { static uint64_t said; if (g != period && g != said && period) { said = g; LOG("[nvn] frame grid %.3f ms: %llu refreshes of the display's %.3f ms (the game's own %.3f ms; DM_PACE_GRID=display)",
           g / 1e6, (unsigned long long)(g / (r ? r : 1)), r / 1e6, period / 1e6); } }
     if (grid) *grid = g;
-    return load_pace_period(load_pace_mode(), atomic_load(&g_ld_on), g, one);
+    return load_pace_period(load_pace_mode(), atomic_load(&g_ld_on) && atomic_load(&g_ld_bare), g, one);
 }
 // The present runs on the thread's own pthread stack, not the game's (hle_thread.c dm_on_thread_stack: vkAcquireNextImageKHR can attach the thread to Java; Arceus #194)
 static void present_texture(NVNqueue *q, NVNwindow *w, int idx);
@@ -894,7 +915,12 @@ static void present_texture(NVNqueue *q, NVNwindow *w, int idx) {
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     { extern uint64_t gr_draws_total(void) __attribute__((weak)); if (gr_draws_total) dr += gr_draws_total(); }   // (the game renderer's draws too, DM_GR=2: they reach no backend counter)
-    ld_present(dr - prev_draw);   // (the load detector: this present's draws)
+    // The load detector: this present's draws. With the game renderer, those with a depth buffer (the scene and its shadow maps): Sword / Shield's reflection cubes
+    //   and picture passes are ~150 draws a frame whatever is on screen, so a black screen never came under LD_DRAWS and no load was ever told (12-23).
+    //   DM_LOAD_COUNT=all: every draw, as before
+    { extern uint64_t gr_scene_draws_total(void) __attribute__((weak)); static uint64_t ps0; static int sc = -1;
+      if (sc < 0) { const char *e = getenv("DM_LOAD_COUNT"); sc = gr_scene_draws_total && !(e && !strcmp(e, "all")); }
+      uint64_t s = sc ? gr_scene_draws_total() : 0, all = dr - prev_draw; atomic_store(&g_ld_bare, !(sc && s) || s - ps0 < LP_BARE); ld_present(sc && s ? s - ps0 : all, all); ps0 = s; }   // (none ever counted: another renderer draws)
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
         if (isub == ~0u) for (isub = 0; isub < NVN_NFUNC && strcmp(nvn_names[isub], "nvnQueueSubmitCommands"); isub++) {}
@@ -948,7 +974,7 @@ static void present_texture(NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@lib_new", (double)(lib_ - plib)); trow(f, "@pso_new", (double)(pso_ - ppso));
         {   // long-frame log: this frame's items are first recorded into the ring; whether to print is decided 8 frames later, once the GPU time has arrived (see below)
             static uint64_t plns, ppns, pup, prup, pub; uint64_t lns, pns, up, rup, ub; mtl_create_ns(&lns, &pns); mtl_pkg_stats(&up, &rup); ub = mtl_upload_bytes();
-            lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->own = own / 1e6; r->rw = rq_on() ? atomic_load(&g_nvn_replay_work_ns) / 1e6 : 0; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
+            lf_rec *r = &g_lf[f % LFN]; r->f = f; r->fr = fr; r->nv = nv; r->own = own / 1e6; { static __thread uint64_t c0; uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); r->cpu = c0 ? (c - c0) / 1e6 : 0; c0 = c; } r->rw = rq_on() ? atomic_load(&g_nvn_replay_work_ns) / 1e6 : 0; r->t_s = (now_ns() - g_t0_ns) / 1e9; r->pso = (unsigned)(pso_ - ppso); r->lib = (unsigned)(lib_ - plib);
             r->make_ms = ((lns - plns) + (pns - ppns)) / 1e6; r->up = (unsigned)(up - pup); r->rup = (unsigned)(rup - prup); r->up_mb = (ub - pub) / 1048576.0; r->up_ms = up_ms;
             plns = lns; ppns = pns; pup = up; prup = rup; pub = ub;
             { extern _Atomic uint64_t g_st_slot_ns, g_st_submit_ns; static uint64_t psy, psl, psu; uint64_t sy = atomic_load(&g_st_sync_ns), sl = atomic_load(&g_st_slot_ns), su = atomic_load(&g_st_submit_ns);
@@ -966,10 +992,10 @@ static void present_texture(NVNqueue *q, NVNwindow *w, int idx) {
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count
           static double ef = 16.7, eg = 8; int lf = r->fr > 20.0 && r->fr > 1.4 * ef, lg = g > 16.7 && g > 1.3 * eg;
           if (r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
-          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[640];
+          if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[720];
               snprintf(b, sizeof b, "frame %llu (%.2f s) whole frame %.1f ms (game thread's own work %.1f, replay thread %.1f), submit+present %.1f ms, GPU %.1f ms; new pipelines %u + shader libraries %u, %.1f ms in all; texture uploads %u first + %u re-uploads, %.1f MB / %.1f ms; "
-                       "waits: GPU sync %.1f, submission slot %.1f, queue submit %.1f, image acquire %.1f, present queue %.1f ms",
-                       (unsigned long long)r->f, r->t_s, r->fr, r->own, r->rw, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->w_sync, r->w_slot, r->w_sub, r->w_acq, r->w_pq);
+                       "waits: GPU sync %.1f, submission slot %.1f, queue submit %.1f, image acquire %.1f, present queue %.1f ms; this thread on a core %.1f ms",
+                       (unsigned long long)r->f, r->t_s, r->fr, r->own, r->rw, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms, r->w_sync, r->w_slot, r->w_sub, r->w_acq, r->w_pq, r->cpu);
               // Visibility: during the time a long frame "comes out late", what stays on screen is the previous frame; if the previous frame was a loading screen (or this frame itself is one), all the player sees is the loading screen staying a bit longer, with no motion interrupted
               dm_longframe_note(b); } }
         uint64_t g0, g1; if (frame_rec() && mtl_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }

@@ -88,7 +88,11 @@ static int swap_make_now(void *win, int srgb) {
       int q = t == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1 : t == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2 : t == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 3 : 0;
       if (e && atoi(e) && q && nr_scale_ready(W.fmt)) { W.rot = q; pre = t; if (q & 1) W.ext = (VkExtent2D){ W.lext.height, W.lext.width }; }
       static int said; if (e && atoi(e) && !said++) NLOG("window: pre-rotation %s (surface transform 0x%x)", W.rot ? "on" : q ? "off: the upscaler cannot be made" : "not needed", (unsigned)t); }
-    uint32_t want_n = caps.minImageCount + (nr_fg_on() ? 4 : 2);   // (frame generation: up to 4 images a frame in flight, nr_fg.c; else one more than before for the frame the present thread holds for its place)
+    // (frame generation: up to 4 images a frame in flight, nr_fg.c, and the next frame's acquired while the last ones still wait for their time; with 4 more, 4x
+    //   got only 1.5 pictures a frame on the S26+ (none free within 4 ms: 2x and 3x in turn, 300 of 750 uneven), so 7 more (DM_NR_FG_IMAGES 2..10); else one more
+    //   than before for the frame the present thread holds for its place)
+    int fgx = 2; if (nr_fg_on()) { const char *e = getenv("DM_NR_FG_IMAGES"); fgx = e && atoi(e) >= 2 && atoi(e) <= 10 ? atoi(e) : 7; }
+    uint32_t want_n = caps.minImageCount + (uint32_t)fgx;
     if (caps.maxImageCount && want_n > caps.maxImageCount) want_n = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = W.surf, .minImageCount = want_n, .imageFormat = W.fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
         .imageExtent = W.ext, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -155,9 +159,12 @@ static struct { uint64_t tgt, last_log, n, late, sum, nsum, prev; } VG;
 // The frame interval to pace to: the one the present asked for (hle_nvn.c present_hold: whole vsyncs of the frame-step hold, so at 60 a frame the 60 fps controller
 //   holds 2 slots is paced at 33.3 ms, not left uneven at 16.7), else 1 / the target rate (live menu or DM_FPS_TARGET). DM_NR_PACE_PERIOD=0: the target rate only (before 12-02)
 static uint64_t g_want_ns;   // nr_present sets it from period_s
-static uint64_t want_frame_ns(void) {
+static uint64_t asked_frame_ns(void) {   // the present's own period; 0: none usable, or DM_NR_PACE_PERIOD=0
     static int use = -1; if (use < 0) { const char *e = getenv("DM_NR_PACE_PERIOD"); use = !(e && !strcmp(e, "0")); }
-    if (use && g_want_ns >= 4000000ull && g_want_ns <= 100000000ull) return g_want_ns;
+    uint64_t w = g_want_ns; return use && w >= 4000000ull && w <= 100000000ull ? w : 0;
+}
+static uint64_t want_frame_ns(void) {
+    uint64_t w = asked_frame_ns(); if (w) return w;
     int lf = &dm_fps_live ? __atomic_load_n(&dm_fps_live, __ATOMIC_RELAXED) : 0, fps = lf ? lf : nr_fps_target();
     return 1000000000ull / (uint64_t)(fps > 0 ? fps : 30);
 }
@@ -183,28 +190,42 @@ static void pace_phase_note(int busy, uint64_t iv, uint64_t r) {
     n = nb = 0;
 }
 // The vsync link (nr_link_active) off for the rest of the run once the gate's rescue has stood aside (12-10, S25+ Shield lobby: with the link the game thread
-//   slept to each vsync, the CPU and the GPU never overlapped, the GPU sat at 160 MHz and frames came 66.7 ms apart; DM_NR_LINK=0 there: 301 of 301 at 33.4 ms, 419 MHz)
+//   slept to each vsync, the CPU and the GPU never overlapped, the GPU sat at 160 MHz and frames came 66.7 ms apart; DM_NR_LINK=0 there: 301 of 301 at 33.4 ms, 419 MHz.
+//   12-24: the link itself asked for those 66.7 ms, 4 slots of 120 Hz taken as 60 Hz refreshes, vsync_period.h vp_link_iv; the rescue stays as the safety net)
+#include "pace_rescue.h"
+#include "vsync_period.h"
 static _Atomic int g_link_rescued;
+static pace_rescue pr = { .len = 10 * PR_S };
 static uint64_t vsync_gate(uint64_t *iv_out) {
     uint64_t now = mono(), vs = 0, r = 0;
     if (!nr_vsync_get(&vs, &r) || !r) { r = 16666667ull; vs = 0; }
-    uint64_t frame = want_frame_ns(), k = (frame + r / 2) / r; if (!k) k = 1;
+    uint64_t frame = want_frame_ns(), k = (frame + r / 16 * 9) / r; if (!k) k = 1;   // (9/16: vsync_period.h vp_due)
     // The hand-over's place in the refresh before the frame's own: eps after that vsync (Choreographer's). At 1 ms the present raced the compositor's own wake
     //   on the S25+ (Shield Route 4, gr, 60 Hz, 12-04): the present path's 'gpu' split 15.6 / 32.3 ms, about half the frames shown a refresh late, so uneven.
     //   DM_NR_PACE_GATE_US: microseconds after that vsync (kept under a refresh)
     static int64_t geps = -1; if (geps < 0) { const char *e = getenv("DM_NR_PACE_GATE_US"); geps = e && *e ? (int64_t)strtoll(e, NULL, 10) * 1000 : 1000000; if (geps < 0) geps = 0;
         NLOG("frame pacing (vsync): hand-over %.1f ms after the vsync before the frame's place", geps / 1e6); }
     uint64_t iv = k * r, eps = (uint64_t)geps + 500000ull < r ? (uint64_t)geps : r - 500000ull; *iv_out = iv; g_gate_r = r;
+    // The rate the phone gives the app moves by itself (120 Hz while touched, 60 Hz after): how often, for the log
+    { static uint64_t r0, last; static int ch; if (r0 && (r > r0 + r0 / 8 || r + r / 8 < r0)) ch++; r0 = r;
+      if (ch && now - last >= 10000000000ull) { NLOG("frame pacing (vsync): the app's vsync changed its rate %d time(s), now %.2f ms", ch, r / 1e6); ch = 0; last = now; } }
     if (k < 2) return 0;   // (the display's own rate: FIFO paces it)
     // Rescue (12-10): when the GPU can not fit the interval, the gate's hold starves it: the render thread waits for a swapchain image behind the held present,
     //   the GPU idles, the governor lowers its clock and frames grow later still. S25+ Shield, Wyndon stadium lobby, native: 150 of 150 frames late, 66.7 ms
     //   apart, the GPU at 160-222 MHz; the same scene without the gate (DM_NR_PACE=0): 30 fps, 33.2 ms p50, GPU 24 ms at 67 % busy. So: half or more of 30 frames
     //   late, the gate stands aside (present at once, FIFO paces) for 10 s, then tries again; each failed try doubles the wait (to 160 s). DM_NR_PACE_RESCUE=0: off
-    static int rescue_on = -1; static uint64_t rescue_until, rescue_len = 10000000000ull; static int rw_n, rw_late, rescue_tries;
+    //   (12-24: those 66.7 ms were also what the vsync link asked for by mistake, vp_link_iv, so how much the gate's own hold did there is not known)
+    static int rescue_on = -1;
     if (rescue_on < 0) { const char *e = getenv("DM_NR_PACE_RESCUE"); rescue_on = !(e && !strcmp(e, "0")); }
-    if (rescue_on && rescue_until) {
-        if (now < rescue_until) { VG.tgt = 0; return 0; }
-        rescue_until = 0; rw_n = rw_late = 0; NLOG("frame pacing (vsync): the grid tried again after %.0f s at once", rescue_len / 1e9); }
+    // (12-23: a screen that changes its rate ends it at once: what could not fit was measured at the other rate. S26+ Shield: the idle screen at 60 Hz took frames
+    //   slowly, the wait doubled to 160 s, and play went on unpaced after the player was back)
+    static uint64_t rescue_r; if (rescue_r && (r > rescue_r + rescue_r / 8 || r + r / 8 < rescue_r)) {
+        if (pr.until || pr.tries) NLOG("frame pacing (vsync): the screen's rate changed (%.2f -> %.2f ms): the grid again", rescue_r / 1e6, r / 1e6);
+        pr_reset(&pr); }
+    rescue_r = r;
+    if (rescue_on) { int again;
+        if (pr_aside(&pr, now, &again)) { VG.tgt = 0; return 0; }
+        if (again) NLOG("frame pacing (vsync): the grid tried again after %.0f s at once", pr.len / 1e9); }
     uint64_t t = VG.tgt ? VG.tgt + iv : 0;
     if (t && vs) { int64_t m = ((int64_t)(t - vs) + (int64_t)r / 2) / (int64_t)r; t = vs + (uint64_t)(m * (int64_t)r); }   // (on a vsync the display reported: no drift)
     // The lead, as the display-timing route asks (vkp_want_grid with a lead of one interval): a frame (re)starting the grid takes the place an interval after the
@@ -228,14 +249,10 @@ static uint64_t vsync_gate(uint64_t *iv_out) {
     VG.tgt = t;
     // (a late frame counts only with the GPU busy for most of the interval: a load's late frames, the game's own work with 2-6 ms of GPU, tripped it at the
     //   first area load on the S25+, 12-10)
-    if (rescue_on) { extern double nr_gpu_last_ms(void); double gms = nr_gpu_last_ms(); rw_n++; rw_late += VG.late != late0 && gms > iv / 1e6 * 0.6;
-        if (rw_n >= 30) {
-            if (rw_late * 2 >= rw_n) { if (rescue_tries++) rescue_len = rescue_len * 2 > 160000000000ull ? 160000000000ull : rescue_len * 2;
-                rescue_until = now + rescue_len; VG.tgt = 0;
-                if (!atomic_exchange(&g_link_rescued, 1)) NLOG("game pacing: the game's own clock from now on (frames could not fit the vsync link's interval: its wait idled the GPU and kept its clock low)");
-                NLOG("frame pacing (vsync): %d of %d frames late, the GPU can not fit %.1f ms: the gate stands aside for %.0f s (presents at once, FIFO paces)", rw_late, rw_n, iv / 1e6, rescue_len / 1e9); }
-            else if (rw_late == 0 && rescue_tries) { rescue_tries = 0; rescue_len = 10000000000ull; }
-            rw_n = rw_late = 0; } }
+    if (rescue_on) { extern double nr_gpu_last_ms(void); double gms = nr_gpu_last_ms();
+        if (pr_frame(&pr, now, VG.late != late0 && gms > iv / 1e6 * 0.6)) { VG.tgt = 0;
+            if (!atomic_exchange(&g_link_rescued, 1)) NLOG("game pacing: the game's own clock from now on (frames could not fit the vsync link's interval: its wait idled the GPU and kept its clock low)");
+            NLOG("frame pacing (vsync): half or more of 2 s of frames late, the GPU can not fit %.1f ms: the gate stands aside for %.0f s (presents at once, FIFO paces)", iv / 1e6, pr.len / 1e9); } }
     uint64_t g = t - r + eps;
     if (VG.prev) { uint64_t d = g - VG.prev; VG.sum += d; VG.nsum++; } VG.prev = g; VG.n++;
     if (now - VG.last_log >= 10000000000ull) {
@@ -350,6 +367,28 @@ static VkResult acquire(VkSemaphore sem, uint64_t timeout_ns, uint32_t *idx) {
         struct timespec ts = { 0, 500000 }; nanosleep(&ts, NULL);
     }
 }
+// How long frame generation may wait for its pictures' images (12-23). The display gives one back a refresh at a time (8.3 ms at 120 Hz), and the wait was 4 ms an
+//   image: once the images ran short the second picture's try failed frame after frame, so 40 fps was shown as 80-90 a second, 7 of 10 pictures uneven, with the GPU
+//   at 8 ms of 25 (S26+ Shield vc256: 493 pictures in 400 frames). An image is free long before the frame is due: waiting for it makes this frame no later and holds
+//   the images for a shorter time, which ends the shortage. So: until the frame's own hand-over (its place on the grid, vsync_gate) less the GPU's time and 2 ms,
+//   at most 6 tenths of the interval and never less than the 4 ms from before. No grid: 4 ms. DM_NR_FG_WAIT=0: 4 ms an image, as before
+extern double nr_gpu_last_ms(void);
+static uint64_t fg_wait_until(uint64_t now) {   // (0: 4 ms an image)
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_FG_WAIT"); on = !(e && !strcmp(e, "0")); }
+    if (!on) return 0;
+    uint64_t least = now + 4000000ull; if (!VG.tgt || !g_iv || !g_gate_r) return least;
+    double gms = nr_gpu_last_ms(); uint64_t need = (uint64_t)((gms > 0 ? gms : 8.0) * 1e6) + 2000000ull, gate = VG.tgt + g_iv - g_gate_r, most = now + g_iv / 10 * 6;
+    uint64_t t = gate > need ? gate - need : 0; if (t > most) t = most;
+    return t > least ? t : least;
+}
+static uint64_t fg_wait_ns(uint64_t until) { if (!until) return 4000000ull; uint64_t n = mono(); return until > n ? until - n : 0; }
+static void fg_wait_note(int want, int got, uint64_t ns) {   // (every 10 s while frames go short of their pictures or wait long for them)
+    static uint64_t last, n, miss, sum, most; uint64_t t = mono(); n++; miss += got < want; sum += ns; if (ns > most) most = ns;
+    if (t - last < 10000000000ull) return;
+    if (last && (miss || most > 4000000ull)) NLOG("frame generation: %llu of %llu frames without all their pictures (no image free in time); waited %.1f ms a frame, %.1f at most",
+        (unsigned long long)miss, (unsigned long long)n, sum / 1e6 / (double)n, most / 1e6);
+    last = t; n = miss = sum = most = 0;
+}
 // the swapchain found out of date and made again: the first few said, then a count every 10 s while it keeps happening (#439: hundreds of remakes, none said why)
 static void sc_lost_note(const char *by) {
     static int n; static uint64_t last, cnt; cnt++; uint64_t t = mono();
@@ -387,6 +426,7 @@ static int nr_pace(VkSwapchainKHR sc, VkPresentTimeGOOGLE *pt) {
     return 1;
 }
 static uint64_t g_presents;
+uint64_t nr_presents(void) { return g_presents; }
 uint64_t nr_present_count(void) { return __atomic_load_n(&g_presents, __ATOMIC_RELAXED); }
 void nr_present_count_add(void) { __atomic_add_fetch(&g_presents, 1, __ATOMIC_RELAXED); }   // (the PC golden player's repeats: each a frame, nr_golden.c)   // (frames presented: gr_exec.c shadow_skip's frame, on the phone and the PC player alike)
 static uint64_t present_body(const tex_t *t, double period_s, const int crop[4]);
@@ -450,13 +490,20 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         if (x->scaled) { float fx = nr_img_sx(x), fy = nr_img_sy(x); cx = (int32_t)(cx * fx + 0.5f); cy = (int32_t)(cy * fy + 0.5f); cw = (int32_t)(cw * fx + 0.5f); ch = (int32_t)(ch * fy + 0.5f); if (cw < 1) cw = 1; if (ch < 1) ch = 1; } }   // (resolution scale: the game's crop in the image's pixels)
     // frame generation (nr_fg.c): pictures between the frame before and this one, each shown before it on an image of its own (none free within 4 ms: fewer)
     uint32_t imgs[4] = { idx }; int npic = 0, fg = nr_fg_on() && g_refresh && nr_fg_ready(x->fmt, (uint32_t)cw, (uint32_t)ch);
-    if (fg && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv);
-        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = pa ? pa_take(s, 0, &imgs[1 + k], &xsem[k]) : acquire(W.acqx[s][k], 4000000ull, &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; } }
+    if (fg && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv); uint64_t wt0 = mono(), until = fg_wait_until(wt0);
+        for (int k = 0; k < want && k < 3; k++) { VkResult r2 = pa ? pa_take(s, 0, &imgs[1 + k], &xsem[k]) : acquire(W.acqx[s][k], fg_wait_ns(until), &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; }
+        fg_wait_note(want, npic, mono() - wt0); }
     nrv.vkResetFences(N.dev, 1, &W.fence[s]);
     VkCommandBuffer cb = W.cb[s];
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(cb, &bi);
     nr_barrier_all(cb);
-    int made = fg ? nr_fg_record(cb, x, cx, cy, npic) : 0;   // (the frame always goes into the history; pictures once there are two frames before it)
+    // ZeroFG goes round 8 frame contexts, one a picture (nvn_lsfg.h LS_ZF_CTX): the pictures still on the GPU in the two older slots and this frame's must fit in
+    //   them, else the oldest slot's submission is waited for first (4x: 3 pictures a frame, 9 with three slots in flight)
+    static int zrec[NSLOT];
+    if (fg && npic && nr_fg_zero()) { uint32_t o = (s + 1) % NSLOT, o2 = (s + 2) % NSLOT;
+        if (zrec[o] + zrec[o2] + npic > 8) { nrv.vkWaitForFences(N.dev, 1, &W.fence[o], VK_TRUE, 1000000000ull); zrec[o] = 0; } }
+    int made = fg ? nr_fg_record(cb, x, cx, cy, npic) : 0;
+    zrec[s] = made;   // (the frame always goes into the history; pictures once there are two frames before it)
     // the acquired images in the order they are shown: the pictures made, then the frame; an image acquired for a picture not made shows the frame (all are presented)
     uint32_t order[4]; int nshow = 0; for (int k = 0; k < made; k++) order[nshow++] = imgs[k];
     order[nshow++] = imgs[made]; for (int k = made + 1; k <= npic; k++) order[nshow++] = imgs[k];
@@ -465,18 +512,24 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = W.img[im], .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
-        VkClearColorValue black = {{ 0, 0, 0, 1 }}; VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        nrv.vkCmdClearColorImage(cb, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
         // the picture's box as the menu's Picture setting says (nvn_ovl.h dm_picture_box: fit / 20:9 / fill, DM_ASPECT, live), the same box the touch menu maps
         //   touches with (before this nr always fitted the picture's own aspect, whatever was chosen)
         int32_t pb[4]; dm_picture_box((int32_t)W.lext.width, (int32_t)W.lext.height, cw, ch, pb);   // (the window's unturned layout)
         int32_t dw = pb[2], dh = pb[3], ox = pb[0], oy = pb[1];
         VkImageBlit bl = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { sx0, sy0, 0 }, { sx0 + cw, sy0 + ch, 1 } }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
         if (N.origin_ll) { bl.dstOffsets[0].y = oy + dh; bl.dstOffsets[1].y = oy; }   // (row 0 of a lower-left texture is the bottom of the picture)
-        { int32_t box[4] = { ox, oy, dw, dh };   // the upscaler the menu chose (nr_scale.c: sharp, SGSR); else, or when it cannot, the plain stretch
-          if (!nr_scale_draw(cb, (nr_img *)src, sx0, sy0, cw, ch, N.origin_ll, W.img[im], W.fmt, W.ext, box, (int)s * 4 + j))
-              nrv.vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR); }
-        nr_ovl_draw(cb, W.img[im], W.fmt, W.ext);   // the touch controls over the picture (nr_ovl.c)
+        { int32_t box[4] = { ox, oy, dw, dh };   // the upscaler the menu chose (nr_scale.c: sharp, SGSR, FSR); else, or when it cannot, the plain stretch
+          // (12-22) one pass for the picture, its black and the touch controls where the upscaler draws (nr_scale_merge); the plain stretch as before
+          static int one = -1; if (one < 0) { const char *e = getenv("DM_NR_PRESENT_ONE"); one = !(e && !strcmp(e, "0")); NLOG("present: %s", one ? "the picture, the black around it and the touch controls in one pass where an upscaler draws (DM_NR_PRESENT_ONE=0: as before)" : "cleared, drawn and the controls in passes of their own (DM_NR_PRESENT_ONE=0)"); }
+          int drawn = 0, mg = 0;
+          if (one) { nr_scale_merge = 1 | (nr_ovl_prep(cb, W.fmt, W.ext) ? 2 : 0);
+              drawn = nr_scale_draw(cb, (nr_img *)src, sx0, sy0, cw, ch, N.origin_ll, W.img[im], W.fmt, W.ext, box, (int)s * 4 + j); mg = drawn ? nr_scale_merged : 0; nr_scale_merge = 0; }
+          if (!drawn || !(mg & 1)) { VkClearColorValue black = {{ 0, 0, 0, 1 }}; VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+              if (drawn) NRED_ONCE(234, "present: the upscaler drew without making the black around the picture");   // (never: nr_scale.c always takes 1)
+              else nrv.vkCmdClearColorImage(cb, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr); }
+          if (!drawn && !(!one && nr_scale_draw(cb, (nr_img *)src, sx0, sy0, cw, ch, N.origin_ll, W.img[im], W.fmt, W.ext, box, (int)s * 4 + j)))
+              nrv.vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, W.img[im], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+          if (!(mg & 2)) nr_ovl_draw(cb, W.img[im], W.fmt, W.ext); }   // the touch controls over the picture (nr_ovl.c), unless drawn in the upscaler's pass
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.dstAccessMask = 0; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
     nrv.vkEndCommandBuffer(cb);
@@ -523,9 +576,9 @@ int nr_has_window(void) { return front_metal_layer && front_metal_layer() != NUL
 // The game's own pacer (hle_nvn.c, the window's image acquire) on the display's vsyncs, as on iOS with the display link. Before 12-03 it slept to its own clock
 //   while the present gate (vsync_gate) held each frame to Choreographer's vsyncs: two clocks a frame apart beat, and Scarlet's field on the S25+ had a long frame
 //   about every second with vsync pacing (78 over 50 ms in 2 min, "GPU sync" ~41 ms in them) against 27 with pacing off, all of those in one area change.
-//   Now with vsync pacing and Choreographer running, the game starts each frame on a vsync, `vsyncs` 60 Hz refreshes after the last (at once when it is already
+//   Now with vsync pacing and Choreographer running, the game starts each frame on a vsync, the last present's period after the last (at once when it is already
 //   behind). DM_NR_LINK=0: the game's own clock, as before.
-int nr_vsync_wait_ticks(uint64_t ticks, uint64_t timeout_ns);
+int nr_vsync_wait_iv(uint64_t iv, uint64_t timeout_ns);
 int nr_link_active(void) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_LINK"); on = !(e && !strcmp(e, "0")); }
     if (!on || pace_mode() != 2 || atomic_load(&g_link_rescued)) return 0;
@@ -536,11 +589,9 @@ int nr_link_active(void) {
 int nr_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     uint64_t vs, r; if (!nr_vsync_get(&vs, &r) || !r) return 0;
     if (vsyncs < 1) vsyncs = 1;
-    // the interval the present gate paces to (the hold the game layer asked for with the last present: a load's hold, the 60 fps controller's 2 slots), at least
-    //   the game's own present interval; in the display's refreshes: 2 at 60 Hz for a 30 fps frame, 4 at 120 Hz
-    uint64_t want = want_frame_ns(), iv = (uint64_t)vsyncs * 16666667ull; if (want > iv) iv = want;
-    uint64_t ticks = (iv + r / 2) / r;
-    return nr_vsync_wait_ticks(ticks ? ticks : 1, timeout_ns);
+    // the interval the present gate paces to: the hold the game layer asked for with the last present (a load's, the frame step's slots at 60 or 120 Hz), a frame
+    //   behind at a change; `vsyncs` 60 Hz refreshes only before the first present
+    return nr_vsync_wait_iv(vp_link_iv(vsyncs, asked_frame_ns(), want_frame_ns()), timeout_ns);
 }
 uint32_t nr_present_qos(void) { return 0; }
 void nr_present_wait(uint64_t ticket) { (void)ticket; }   // (nr_present hands each frame to the queue before it returns)

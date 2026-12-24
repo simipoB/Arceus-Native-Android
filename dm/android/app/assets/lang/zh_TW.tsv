@@ -831,3 +831,71 @@ Photo mode is not available for this game yet	此遊戲暫時還不能使用拍�
 A free camera: the world pauses and the HUD goes. Left stick: fly. Right stick: look. ZR / ZL: up / down. R / L: tilt. D-pad up / down: zoom; left / right: speed. A: pause or play the world. X: HUD. Y: screenshot. Stick click: back to the game's view. B: leave. − and B on a controller; touch: the on-screen controls do the same.	自由鏡頭：世界暫停，HUD 隱藏。左搖桿：移動。右搖桿：視角。ZR / ZL：上升 / 下降。R / L：傾斜。十字鍵上 / 下：縮放；左 / 右：速度。A：暫停或繼續世界。X：HUD。Y：截圖。按下搖桿：回到遊戲視角。B：離開。手把上按 − 和 B；觸控：螢幕上的按鍵效果相同。
 Photo mode: sticks fly and look, A pauses or plays the world, Y takes a screenshot, B leaves	拍照模式：搖桿移動和轉視角，A 暫停或繼續世界，Y 截圖，B 離開
 Photo mode: sticks fly and look, Y takes a screenshot, B leaves. The world keeps moving at fixed 60 fps: choose 30 or Dynamic to pause it	拍照模式：搖桿移動和轉視角，Y 截圖，B 離開。固定 60 fps 時世界會繼續運動：選 30 或動態即可暫停
+Measuring the phone's power…	正在測量手機功耗…
+This phone does not report its battery's charge: no goal.	這支手機不提供電池電量資料：無法設定目標。
+This phone does not report its battery's current: no measurement.	這支手機不提供電池電流資料：無法測量。
+Turn off the phone's battery saver first: it slows the phone.	請先關閉手機的省電模式：它會降低手機速度。
+%s left	剩餘 %s
+30 fps after 2 minutes without a button or touch, your own frame rate again at the first input	2 分鐘沒有按鍵或觸控後降到 30 fps，一有操作立即恢復原影格率
+30 fps	30 fps
+A copy of your save is made each time the game starts after you played, and every 20 minutes while you play once the game has saved. Put one back and the game uses it from the next start; your current save is kept as a backup too.	每次遊玩後再次啟動遊戲時都會備份存檔；遊玩過程中，只要遊戲已存檔，每 20 分鐘也會備份一次。還原後從下次啟動開始使用；目前的存檔也會保留為備份。
+A steady 30 fps, the 3D a little softer, the phone cooler and the battery longer	穩定 30 fps，3D 畫面略柔和，手機更涼、續航更久
+A steady 40 fps, the 3D drawn a little softer. Uses more battery	穩定 40 fps，3D 畫面略柔和。耗電較多
+About a minute and a half: runs each mode where you stand and measures the frame rate, late frames, power and heat, then says which one this phone holds. Walk around meanwhile. Your settings come back after it.	約一分半鐘：在目前位置依序執行每種模式，測量影格率、延遲影格、功耗和發熱，然後告訴你這支手機能穩定執行哪一種。期間請四處走動。結束後會恢復你的設定。
+Aiming sensitivity	瞄準靈敏度
+Battery saver and a %d %% 3D scale	省電，3D 縮放 %d %%
+Battery saver on	省電已開啟
+Both	兩者
+Custom	自訂
+Frame generation pictures	生成影格數
+Full 1080p always, at a steady 30 fps, with Smooth motion so it moves like 60	始終完整 1080p，穩定 30 fps，搭配流暢動態，看起來像 60 fps
+Goal: %s more; %s.	目標：再玩 %s；%s。
+Graphics was tested without its full picture, which needs a restart. For a full test: choose Graphics, restart the game, test again.	「畫質」模式測試時未啟用完整畫質，需要重新啟動才生效。完整測試：選擇「畫質」，重新啟動遊戲，再測一次。
+Gyro sensitivity	陀螺儀靈敏度
+Holds steady	穩定
+How should the game run?	希望遊戲如何執行？
+How the game runs	遊戲執行方式
+Invert camera	反轉鏡頭
+Keep my settings	保留我的設定
+Keeps the battery going for 2 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	讓電池從現在起再撐 2 小時：僅在需要時先開省電，再降低 3D 縮放；有餘裕時恢復
+Keeps the battery going for 3 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	讓電池從現在起再撐 3 小時：僅在需要時先開省電，再降低 3D 縮放；有餘裕時恢復
+Keeps the battery going for 4 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	讓電池從現在起再撐 4 小時：僅在需要時先開省電，再降低 3D 縮放；有餘裕時恢復
+Keeps the battery going for an hour from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	讓電池從現在起再撐 1 小時：僅在需要時先開省電，再降低 3D 縮放；有餘裕時恢復
+Left / right	左右
+Left / right: push left to look right	左右：向左推時看向右邊
+Look	視角
+Look: drag anywhere and the view turns with your finger, exactly as far as it moves. Throw with the throw button	視角：在任意位置拖曳，視角會隨手指精確轉動。投擲請使用投擲按鈕
+Measured here: %s of %s fps, %s %% late	此處實測：%s / %s fps，延遲 %s %%
+No change	不變更
+No change: always your own frame rate	不變更：始終使用你設定的影格率
+Not measured: loading screens came in between	未測量：期間出現了載入畫面
+Not possible with the older engine	舊引擎不支援
+Not steady	不穩定
+Nothing changes	不做任何變更
+Now %.1f W	目前 %.1f W
+Off: your own Power and 3D render scale, always	關閉：始終使用你自己的電源和 3D 渲染縮放設定
+On the charger: the goal waits, nothing is held back.	充電中：目標暫停，不做任何限制。
+Part of it applies from the next start: restart the game	部分設定下次啟動生效：請重新啟動遊戲
+Play for %s: %s to last	遊玩時長 %s：還需撐 %s
+Play for %s: room to spare, %s	遊玩時長 %s：電量充裕，%s
+Play for	遊玩時長
+Play for: the time is up, your own settings are back	遊玩時長：時間到，已恢復你的設定
+Recommended for this phone: %s	推薦這支手機使用：%s
+Steady, but without the full picture	穩定，但未啟用完整畫質
+Test this phone	測試這支手機
+Testing this phone: %s, %s of %s. Keep walking around	正在測試這支手機：%s，%s / %s。請繼續走動
+The best picture this phone holds, at a steady 30 fps	這支手機能維持的最佳畫面，穩定 30 fps
+The phone was warm during this test. Cool, it may hold more: test again later.	測試時手機偏熱。冷卻後可能表現更好：請稍後再測。
+This cannot be measured on this phone: it does not report when a frame is shown. Your settings are unchanged.	這支手機無法測量：它不回報畫面顯示的時間。你的設定未變更。
+This phone, measured	這支手機實測
+Up / down	上下
+Up / down: push up to look down	上下：向上推時看向下方
+Up to 60 fps, the 3D drawn a little softer. Uses the most battery	最高 60 fps，3D 畫面略柔和。耗電最多
+Use %s	使用 %s
+Vibration strength	震動強度
+When nobody plays	無人操作時
+Your own mix of the settings below	由下方設定自由組合
+ZeroFG: frame generation that comes with the app (no Lossless.dll needed); Vulkan 1.3 GPUs	ZeroFG：應用程式內建的影格生成（不需 Lossless.dll）；需 Vulkan 1.3 GPU
+about %s left	約剩 %s
+charging	充電中
+your own settings	你自己的設定

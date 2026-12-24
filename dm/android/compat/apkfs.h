@@ -27,6 +27,7 @@ int dm_closedir(DIR *d);
 int dm_dirfd(DIR *d);
 int dm_fstatat(int dfd, const char *name, struct stat *st, int flags);
 FILE *dm_fopen(const char *path, const char *mode);
+int dm_fadvise(int fd, off_t off, off_t len, int advice);   // (an entry's own bytes: the descriptor is the whole APK's, 2 GB)
 void *dm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 #ifndef APKFS_IMPL
 #define open(...) dm_open(__VA_ARGS__)
@@ -45,5 +46,6 @@ void *dm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 #define dirfd(d) dm_dirfd(d)
 #define fstatat(d, n, s, f) dm_fstatat(d, n, s, f)
 #define fopen(p, m) dm_fopen(p, m)
+#define posix_fadvise(fd, o, l, a) dm_fadvise(fd, o, l, a)
 #define mmap(a, l, p, f, fd, o) dm_mmap(a, l, p, f, fd, o)
 #endif

@@ -172,6 +172,9 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         }
 #endif
         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
+        // a function of ours under comparison with the game's (dt.h dt_check, test runs) crashed: that call goes back to the game's. After every hook above: a page fault of the renderer's is not a crash
+        { extern int dt_fault(uint64_t *pc, uint64_t *sp, uint64_t *x0) __attribute__((weak)); uint64_t pc = (uint64_t)DM_UC_SS(uc).__pc, sp = (uint64_t)DM_UC_SS(uc).__sp, x0 = (uint64_t)DM_UC_SS(uc).__x[0];
+          if (dt_fault && dt_fault(&pc, &sp, &x0)) { DM_UC_SS(uc).__pc = pc; DM_UC_SS(uc).__sp = sp; DM_UC_SS(uc).__x[0] = x0; return; } }
     }
     crash_gate(sig);
     if (dm_crash_note) dm_crash_note(module_of((void *)DM_UC_SS(uc).__pc) != NULL);

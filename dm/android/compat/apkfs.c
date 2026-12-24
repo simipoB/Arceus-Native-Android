@@ -25,6 +25,7 @@
 #undef fstatat
 #undef fopen
 #undef mmap
+#undef posix_fadvise
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -234,6 +235,12 @@ FILE *dm_fopen(const char *path, const char *mode) {
     vcookie *c = malloc(sizeof *c); c->fd = fd;
     FILE *f = funopen(c, fo_read, NULL, fo_seek, fo_close); if (!f) { dm_close(fd); free(c); }
     return f;
+}
+int dm_fadvise(int fd, off_t off, off_t len, int advice) {   // (the bounds of the entry: a length of 0 on the real descriptor is the rest of the APK)
+    struct vfd *v = vf(fd); if (!v) return posix_fadvise(fd, off, len, advice);
+    if (v->n->dir || off < 0 || (uint64_t)off >= v->n->size) return 0;
+    uint64_t left = v->n->size - (uint64_t)off, n = len > 0 && (uint64_t)len < left ? (uint64_t)len : left;
+    return posix_fadvise(fd, (off_t)(v->n->off + (uint64_t)off), (off_t)n, advice);
 }
 void *dm_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     struct vfd *v = vf(fd); if (!v) return mmap(addr, len, prot, flags, fd, off);

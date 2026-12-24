@@ -2,7 +2,7 @@
 //   SVC lock is let go, waiters listed by address). The mode is read once per process, so the test runs once per mode (make GAME=<id> linux-thread runs both and
 //   compares). Guest threads are host pthreads registered with a priority (dm_test_thread_register); the mutex and condition variable are the SDK's user-mode protocol
 //   around the SVCs (as t_condvar): CAS on the lock word, ArbitrateLock 0x1a with the waiters bit, ArbitrateUnlock 0x1b; WaitProcessWideKeyAtomic 0x1c, and
-//   SignalProcessWideKey 0x1d only when the key is non-zero.
+//   SignalProcessWideKey 0x1d only when the key is non-zero (newer SDKs), or every time in the queue's second condition variable (older ones: Sword / Shield).
 // Lines starting "=" must be the same in both modes (who gets the lock in what order, condition and address wake order, SignalToAddress's value rules, timeouts,
 //   CancelSynchronization); the stress part (T_SECS, default 10 s) checks invariants: mutual exclusion, every produced item consumed, every address waiter released at
 //   the end, and no stall (a lost wakeup with waits that have no timeout stops a workload for good: the monitor reports it, the watchdog ends a hang)
@@ -49,6 +49,7 @@ static uint64_t cv_wait(_Atomic uint32_t *m, _Atomic uint32_t *key, int64_t ns) 
     return r;
 }
 static void cv_signal(_Atomic uint32_t *key, int n) { if (atomic_load(key)) svc(0x1D, (uint64_t)(uintptr_t)key, (uint64_t)(int64_t)n, 0, 0, NULL); }
+static void cv_signal_always(_Atomic uint32_t *key, int n) { svc(0x1D, (uint64_t)(uintptr_t)key, (uint64_t)(int64_t)n, 0, 0, NULL); }
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void ms_sleep(int ms) { usleep((useconds_t)ms * 1000); }
 static uint32_t rnd(uint32_t *s) { *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; return *s; }
@@ -90,7 +91,7 @@ static void *consB(void *p) {
         while (qn == 0 && !stopB) if (cv_wait(&mB, &kNotEmpty, (i++ & 1) ? 300000 : -1) == R_TIMEOUT) toB++;
         if (qn == 0 && stopB) { mx_unlock(&mB); break; }
         uint64_t v = qB[qh]; qh = (qh + 1) % 8; qn--; consN++; consSum += v;
-        cv_signal(&kNotFull, 1);
+        cv_signal_always(&kNotFull, 1);
         mx_unlock(&mB); atomic_fetch_add(&progB, 1);
     }
     return NULL;

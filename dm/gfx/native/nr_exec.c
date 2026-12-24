@@ -664,6 +664,7 @@ static int res_tid(int st, const spv_res *r, const nr_how *h) {
 }
 // ---------- Resolution scale: the support buffer's render scales for a draw or dispatch (Ryujinx SupportBuffer: RenderScale[0] the render target's, then
 // fragment (or compute) textures and images at 1 + their descriptor index, vertex ones after the fragment stage's count, frag_scale_count at byte 176) ----------
+int nr_pixel_exact(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PIXEL_EXACT"); v = !(e && !strcmp(e, "0")); NLOG("resolution scale: full-screen steps read %s", v ? "exactly the pixel they draw (DM_NR_PIXEL_EXACT=0: as before)" : "the pixel or its neighbour (DM_NR_PIXEL_EXACT=0)"); } return v; }
 static void sup_prepare(nr_prog *pr, int compute) {
     g_sup_b = VK_NULL_HANDLE; if (!nr_res_on()) return;
     float rs[73]; for (int i = 0; i < 73; i++) rs[i] = 1.0f; int any = 0;
@@ -672,7 +673,8 @@ static void sup_prepare(nr_prog *pr, int compute) {
     for (int st = compute ? 5 : 0; st < (compute ? 6 : 2); st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue; int base = st == 0 ? nfrag : 0;
         for (int i = 0; i < sh->nres; i++) { int k = sh->sidx[i]; if (k < 0 || 1 + base + k >= 73) continue;
             int tid = res_tid(st, &sh->res[i], &sh->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
-            if (x && x->scaled && !(g_nr_sgsr_bind && x->sgsr_ok && x->twin_img && sh->res[i].kind != SPV_RES_IMG)) { rs[1 + base + k] = nr_img_sx(x); any = 1; } } }
+            if (x && x->scaled && !(g_nr_sgsr_bind && x->sgsr_ok && x->twin_img && sh->res[i].kind != SPV_RES_IMG)) { rs[1 + base + k] = nr_img_sx(x); any = 1;
+                if (st == 1 && P.scaled && x->w == P.w && x->h == P.h && sh->res[i].kind != SPV_RES_IMG && nr_pixel_exact()) { rs[0] = nr_px_scale(P.scx); rs[1 + base + k] = -rs[0]; } } } }
     if (!any) return;
     static struct { uint64_t h; uint32_t gen; VkBuffer b; VkDeviceSize o; } c[64];
     uint64_t h = mix64(0, (uint64_t)nfrag); for (int i = 0; i < 73; i++) { uint32_t u; memcpy(&u, &rs[i], 4); if (u != 0x3f800000u) h = mix64(h, (uint64_t)u << 8 | (uint64_t)i); }

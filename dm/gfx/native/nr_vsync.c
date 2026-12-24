@@ -26,18 +26,14 @@ static ALooper *(*p_prepare)(int);
 static int (*p_poll)(int, int *, int *, void **);
 static AChoreographer *g_ch;
 
-static uint64_t g_vs, g_period, g_n; static uint64_t g_d[32]; static int g_nd;
+#include "vsync_period.h"
+static uint64_t g_vs, g_period, g_n; static vsync_period g_vp;
 static pthread_mutex_t g_vmu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_vcv = PTHREAD_COND_INITIALIZER;   // (broadcast on every vsync: nr_vsync_wait_ticks)
+static pthread_cond_t g_vcv = PTHREAD_COND_INITIALIZER;   // (broadcast on every vsync: nr_vsync_wait_iv)
 static void post(void);
 static void on_vsync(uint64_t t) {
     pthread_mutex_lock(&g_vmu);
-    if (g_vs && t > g_vs) {   // the period: the smallest of the last 32 gaps that are not a skipped vsync (a gap within 1.5x of the smallest)
-        uint64_t d = t - g_vs; g_d[g_nd++ % 32] = d;
-        uint64_t mn = UINT64_MAX; int n = g_nd < 32 ? g_nd : 32; for (int i = 0; i < n; i++) if (g_d[i] < mn) mn = g_d[i];
-        uint64_t s = 0; int c = 0; for (int i = 0; i < n; i++) if (g_d[i] < mn + mn / 2) { s += g_d[i]; c++; }
-        if (c) g_period = s / (uint64_t)c;
-    }
+    if (g_vs && t > g_vs) { vp_note(&g_vp, t - g_vs); g_period = g_vp.period; }
     g_vs = t; g_n++;
     pthread_cond_broadcast(&g_vcv);
     pthread_mutex_unlock(&g_vmu);
@@ -74,24 +70,24 @@ int nr_vsync_get(uint64_t *vs, uint64_t *period) {
     if (vs) *vs = v; if (period) *period = p;
     return 1;
 }
-// The game's frame start on the same vsyncs the present gate uses (nr_api.c nr_link_wait_tick; the game layer's acquire, hle_nvn.c): returns at once when `ticks`
-// vsyncs already passed since the frame before started (it is behind: waiting for the next vsync would turn a slightly long frame into a whole extra interval),
+// The game's frame start on the same vsyncs the present gate uses (nr_api.c nr_link_wait_tick; the game layer's acquire, hle_nvn.c): returns at once when `iv`
+// (ns, less half a refresh) already passed since the frame before started (it is behind: waiting for the next vsync would turn a slightly long frame into a whole extra interval),
 // else waits for that vsync. 1 = on a vsync, 0 = no vsyncs (none yet, or none within timeout_ns: the app in the background) and the caller paces by its own clock.
 // Only the game's present thread calls it, as the iOS display link's mtl_link_wait_tick.
-int nr_vsync_wait_ticks(uint64_t ticks, uint64_t timeout_ns) {
+// By time since 12-24, not by a count of vsyncs: vsync_period.h.
+int nr_vsync_wait_iv(uint64_t iv, uint64_t timeout_ns) {
     if (!nr_vsync_get(NULL, NULL)) return 0;
     static uint64_t started;
-    if (ticks < 1) ticks = 1;
     pthread_mutex_lock(&g_vmu);
-    if (!started || g_n >= started + ticks) { started = g_n; pthread_mutex_unlock(&g_vmu); return 1; }
+    if (vp_due(g_vs, started, iv, g_period)) { started = g_vs; pthread_mutex_unlock(&g_vmu); return 1; }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += (time_t)(timeout_ns / 1000000000ull); ts.tv_nsec += (long)(timeout_ns % 1000000000ull);
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    while (g_n < started + ticks) if (pthread_cond_timedwait(&g_vcv, &g_vmu, &ts) == ETIMEDOUT) { started = 0; pthread_mutex_unlock(&g_vmu); return 0; }
-    started = g_n;
+    while (!vp_due(g_vs, started, iv, g_period)) if (pthread_cond_timedwait(&g_vcv, &g_vmu, &ts) == ETIMEDOUT) { started = 0; pthread_mutex_unlock(&g_vmu); return 0; }
+    started = g_vs;
     pthread_mutex_unlock(&g_vmu); return 1;
 }
 #else
 int nr_vsync_get(uint64_t *vs, uint64_t *period) { (void)vs; (void)period; return 0; }
-int nr_vsync_wait_ticks(uint64_t ticks, uint64_t timeout_ns) { (void)ticks; (void)timeout_ns; return 0; }
+int nr_vsync_wait_iv(uint64_t iv, uint64_t timeout_ns) { (void)iv; (void)timeout_ns; return 0; }
 #endif

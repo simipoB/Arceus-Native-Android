@@ -67,7 +67,8 @@ linux-step: $(B)/t_steptrace_linux
 	$(B)/t_steptrace_linux
 .PHONY: linux-step
 # the lock and wait SVCs of hle_thread.c: t_condvar, its negative control, and t_svc_wake once per wake path (DM_SVC_WAKE=locked / after, T_SECS of stress
-#   each, default 10), whose "=" lines must agree
+#   each, default 10; DM_SVC_WAKE=after also with DM_SVC_RETAKE=0), whose "=" lines must agree; t_cv_free (memory freed as soon as a wait returns) and its negative
+#   control. linux-thread-tsan: the same under the thread sanitizer (setarch -R: its shadow memory wants the fixed address layout)
 T_SECS ?= 10
 LTHR = ../hle_thread.c t_condvar_stub.c t_linux_stub.c
 LDEP = $(LTHR) ../dm.h t_linux_prelude.h $(LGEN)/game_profile.h
@@ -77,12 +78,26 @@ $(B)/t_condvar_old_linux: t_condvar.c $(LDEP)
 	$(LCC) -DDM_TEST_CV_OLD_ORDER -o $@ t_condvar.c $(LTHR) -ldl
 $(B)/t_svc_wake_linux: t_svc_wake.c $(LDEP)
 	$(LCC) -o $@ t_svc_wake.c $(LTHR) -ldl
-linux-thread: $(B)/t_condvar_linux $(B)/t_condvar_old_linux $(B)/t_svc_wake_linux
+$(B)/t_cv_free_linux: t_cv_free.c $(LDEP)
+	$(LCC) -o $@ t_cv_free.c $(LTHR) -ldl
+$(B)/t_cv_free_late_linux: t_cv_free.c $(LDEP)
+	$(LCC) -DDM_TEST_KEY_LATE -o $@ t_cv_free.c $(LTHR) -ldl
+$(B)/t_cv_free_tsan: t_cv_free.c $(LDEP)
+	$(LCC) -fsanitize=thread -o $@ t_cv_free.c $(LTHR) -ldl
+$(B)/t_svc_wake_tsan: t_svc_wake.c $(LDEP)
+	$(LCC) -fsanitize=thread -o $@ t_svc_wake.c $(LTHR) -ldl
+linux-thread-tsan: $(B)/t_cv_free_tsan $(B)/t_svc_wake_tsan
+	for r in 1 0; do for t in t_cv_free_tsan t_svc_wake_tsan; do DM_SVC_RETAKE=$$r T_SECS=$(T_SECS) setarch -R $(B)/$$t || exit 1; done; done
+.PHONY: linux-thread-tsan
+linux-thread: $(B)/t_condvar_linux $(B)/t_condvar_old_linux $(B)/t_svc_wake_linux $(B)/t_cv_free_linux $(B)/t_cv_free_late_linux
+	for w in locked after; do for r in 1 0; do for t in t_cv_free_late_linux t_cv_free_linux; do DM_SVC_WAKE=$$w DM_SVC_RETAKE=$$r T_SECS=3 $(B)/$$t || exit 1; done; done; done
 	$(B)/t_condvar_linux
 	$(B)/t_condvar_old_linux
 	DM_SVC_WAKE=locked T_SECS=$(T_SECS) $(B)/t_svc_wake_linux | tee $(B)/svc_wake_locked.txt
 	DM_SVC_WAKE=after T_SECS=$(T_SECS) $(B)/t_svc_wake_linux | tee $(B)/svc_wake_after.txt
-	grep -q '^all passed' $(B)/svc_wake_locked.txt && grep -q '^all passed' $(B)/svc_wake_after.txt
+	DM_SVC_WAKE=after DM_SVC_RETAKE=0 T_SECS=$(T_SECS) $(B)/t_svc_wake_linux | tee $(B)/svc_wake_noretake.txt
+	for f in locked after noretake; do grep -q '^all passed' $(B)/svc_wake_$$f.txt || exit 1; done
 	grep '^=' $(B)/svc_wake_locked.txt > $(B)/svc_wake_locked.eq; grep '^=' $(B)/svc_wake_after.txt > $(B)/svc_wake_after.eq
+	grep '^=' $(B)/svc_wake_noretake.txt | diff $(B)/svc_wake_after.eq -
 	diff $(B)/svc_wake_locked.eq $(B)/svc_wake_after.eq && echo "t_svc_wake: both wake paths give the same results"
 .PHONY: linux-thread

@@ -54,6 +54,12 @@ static void lsens(int32_t *x, int32_t *y) {
 // The touch camera carries its own sensitivity (touch_ui.c cam_pct, DM_TOUCH_CAM_SENS): while it is the touch source's right stick, DM_RSTICK_SENS is not applied
 //   on top (Arceus-Native-Android #28: the camera slider barely changed a drag). The on-screen right stick keeps DM_RSTICK_SENS
 _Atomic int dm_touch_cam_own;
+// The camera's own ways (12-24, both games' menus, as the console ports by Feral offer them): the speed while aiming (ZL held; DM_AIM_SENS, percent on top of the camera's),
+//   the camera turned the other way (DM_INVERT_CAM: x, y or xy) and the gyro's own speed (DM_GYRO_SENS; unset: the camera sensitivity, as before)
+_Atomic int dm_aim_pct = -1, dm_invert = -1, dm_gyro_pct = -1;   // -1: not read yet
+static int pct_env(_Atomic int *p, const char *k, int def) { int v = atomic_load(p); if (v < 0) { const char *e = getenv(k); v = e && *e ? atoi(e) : def; if (v != def && (v < 10 || v > 400)) v = def; atomic_store(p, v); } return v; }
+int dm_cam_aim_pct(void) { return pct_env(&dm_aim_pct, "DM_AIM_SENS", 100); }
+int dm_cam_invert(void) { int v = atomic_load(&dm_invert); if (v < 0) { const char *e = getenv("DM_INVERT_CAM"); v = e ? (strchr(e, 'x') ? 1 : 0) | (strchr(e, 'y') ? 2 : 0) : 0; atomic_store(&dm_invert, v); } return v; }
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (!atomic_load(&dm_touch_cam_own)) { rx = rsens(rx); ry = rsens(ry); } lsens(&lx, &ly);
     uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
@@ -67,7 +73,8 @@ static _Atomic uint64_t g_gyro, g_gyro_t;
 static int gyro_mode(void) { int m = atomic_load(&dm_gyro_mode); if (m < 0) { const char *e = getenv("DM_GYRO"); m = e && !strcmp(e, "on") ? 2 : e && !strcmp(e, "aim") ? 1 : 0; atomic_store(&dm_gyro_mode, m); } return m; }
 static int32_t gyro_axis(float r) {
     float a = r < 0 ? -r : r; if (a < 0.03f) return 0;
-    float v = (a - 0.03f) / 2.5f * 32767.0f; if (v > 32767.0f) v = 32767.0f; return rsens((int32_t)(r < 0 ? -v : v));
+    float v = (a - 0.03f) / 2.5f * 32767.0f; int p = pct_env(&dm_gyro_pct, "DM_GYRO_SENS", 0); if (p) v *= (float)p / 100.0f;   // (0: unset)
+    if (v > 32767.0f) v = 32767.0f; int32_t i = (int32_t)(r < 0 ? -v : v); return p ? i : rsens(i);
 }
 void dm_gyro_set(float yaw, float pitch) { atomic_store(&g_gyro, pack(0, 0, gyro_axis(yaw), gyro_axis(pitch))); atomic_store(&g_gyro_t, now_ns()); }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
@@ -183,6 +190,9 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     if (now_ns() < atomic_load(&g_auto_until) || dm_guest_frame() < atomic_load(&g_auto_frame)) b |= atomic_load(&g_auto_btn);
     uint64_t k = atomic_load(&g_axes), p = atomic_load(&g_pad_axes);
     s->lx = pick(ax(k, 0), ax(p, 0)); s->ly = pick(ax(k, 1), ax(p, 1)); s->rx = pick(ax(k, 2), ax(p, 2)); s->ry = pick(ax(k, 3), ax(p, 3));
+    if (b & (1u << 8)) { int p = dm_cam_aim_pct(); if (p != 100) { int32_t x = s->rx * p / 100, y = s->ry * p / 100;
+        s->rx = x > 32767 ? 32767 : x < -32767 ? -32767 : x; s->ry = y > 32767 ? 32767 : y < -32767 ? -32767 : y; } }
+    { int iv = dm_cam_invert(); if (iv & 1) s->rx = -s->rx; if (iv & 2) s->ry = -s->ry; }   // (the stick and the touch camera; the gyro follows the hand)
     { int gm = gyro_mode(); if (gm && (gm == 2 || (b & (1u << 8))) && now_ns() - atomic_load(&g_gyro_t) < 100000000ull) {   // (bit 8: ZL)
         uint64_t g = atomic_load(&g_gyro); int32_t x = s->rx + ax(g, 2), y = s->ry + ax(g, 3);
         s->rx = x > 32767 ? 32767 : x < -32767 ? -32767 : x; s->ry = y > 32767 ? 32767 : y < -32767 ? -32767 : y; } }

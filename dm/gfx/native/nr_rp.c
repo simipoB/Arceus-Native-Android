@@ -32,7 +32,9 @@ int nr_rp_on(void) {
     return v;
 }
 
-typedef struct { uint32_t cfmt[8], ncolor, dfmt, samples; uint8_t ld[8], st[8], dld, dst, sld, sst; } rp_key;   // (ops all 0 for a compatible pass; a store op NONE kept as 3: op8/op_vk)
+typedef struct { uint32_t cfmt[8], ncolor, dfmt, samples; uint8_t ld[8], st[8], dld, dst, sld, sst; } rp_key;   // (ops all 0 for a compatible pass; a load or store op NONE kept as 3: ld8 / ld_vk, op8 / st_vk)
+static uint8_t ld8(uint32_t op) { return op == VK_ATTACHMENT_LOAD_OP_NONE_EXT ? 3 : (uint8_t)op; }
+static VkAttachmentLoadOp ld_vk(uint8_t op) { return op == 3 ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : (VkAttachmentLoadOp)op; }
 static uint8_t op8(uint32_t op) { return op == VK_ATTACHMENT_STORE_OP_NONE ? 3 : (uint8_t)op; }
 static VkAttachmentStoreOp st_vk(uint8_t op) { return op == 3 ? VK_ATTACHMENT_STORE_OP_NONE : (VkAttachmentStoreOp)op; }
 typedef struct rp_ent { rp_key k; VkRenderPass rp; struct rp_ent *next; } rp_ent;
@@ -47,15 +49,15 @@ static VkRenderPass rp_make(const rp_key *k) {
     for (uint32_t i = 0; i < k->ncolor; i++) {
         if (!k->cfmt[i]) { cr[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL }; continue; }
         ad[na] = (VkAttachmentDescription){ .format = (VkFormat)k->cfmt[i], .samples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1),
-            .loadOp = (VkAttachmentLoadOp)k->ld[i], .storeOp = st_vk(k->st[i]), .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .loadOp = ld_vk(k->ld[i]), .storeOp = st_vk(k->st[i]), .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
         cr[i] = (VkAttachmentReference){ na++, VK_IMAGE_LAYOUT_GENERAL };
     }
     int hasds = k->dfmt && (fmt_has_depth(k->dfmt) || fmt_has_stencil(k->dfmt));
     if (hasds) {
         ad[na] = (VkAttachmentDescription){ .format = (VkFormat)k->dfmt, .samples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1),
-            .loadOp = fmt_has_depth(k->dfmt) ? (VkAttachmentLoadOp)k->dld : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = fmt_has_depth(k->dfmt) ? st_vk(k->dst) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .stencilLoadOp = fmt_has_stencil(k->dfmt) ? (VkAttachmentLoadOp)k->sld : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = fmt_has_stencil(k->dfmt) ? st_vk(k->sst) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .loadOp = fmt_has_depth(k->dfmt) ? ld_vk(k->dld) : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = fmt_has_depth(k->dfmt) ? st_vk(k->dst) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilLoadOp = fmt_has_stencil(k->dfmt) ? ld_vk(k->sld) : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = fmt_has_stencil(k->dfmt) ? st_vk(k->sst) : VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
         dr = (VkAttachmentReference){ na++, VK_IMAGE_LAYOUT_GENERAL };
     }
@@ -174,10 +176,10 @@ int nr_rp_begin_fb(VkCommandBuffer cb, const VkRenderingInfo *ri, const uint32_t
     const VkRenderingAttachmentInfo *dsa = ri->pDepthAttachment ? ri->pDepthAttachment : ri->pStencilAttachment;
     uint32_t df = dsa && dsa->imageView && ax[8] ? dfmt : 0;
     key_shape(&k, cf, ncolor, df, samples);
-    for (uint32_t i = 0; i < k.ncolor; i++) if (k.cfmt[i]) { k.ld[i] = (uint8_t)ri->pColorAttachments[i].loadOp; k.st[i] = op8(ri->pColorAttachments[i].storeOp); }
+    for (uint32_t i = 0; i < k.ncolor; i++) if (k.cfmt[i]) { k.ld[i] = ld8(ri->pColorAttachments[i].loadOp); k.st[i] = op8(ri->pColorAttachments[i].storeOp); }
     if (k.dfmt) {
         const VkRenderingAttachmentInfo *d = ri->pDepthAttachment ? ri->pDepthAttachment : dsa, *s = ri->pStencilAttachment ? ri->pStencilAttachment : dsa;
-        k.dld = (uint8_t)d->loadOp; k.dst = op8(d->storeOp); k.sld = (uint8_t)s->loadOp; k.sst = op8(s->storeOp);
+        k.dld = ld8(d->loadOp); k.dst = op8(d->storeOp); k.sld = ld8(s->loadOp); k.sst = op8(s->storeOp);
     }
     VkRenderPass rp = rp_get(&k), crp = nr_rp_compat(cf, k.ncolor, k.dfmt, k.samples); if (!rp || !crp) return 0;
     fb_key fk; memset(&fk, 0, sizeof fk);

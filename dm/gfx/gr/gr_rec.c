@@ -90,38 +90,47 @@ static gr_list *rec(void *o) { gr_list *l = OBJ_LIST(o); return l && l->recordin
 
 // The NVN command buffers inside nn::gfx objects that are recording into gr lists (the object's +0xb8): SiGfx records into them through the host NVN, and those
 //   records come here (hle_nvn.c cmd_alloc → gr_nvn_alloc), in order with the nn::gfx commands
+//   Read without a lock (12-23): every record of every recording thread asks, and one lock for all of them, held while the record was written, had the render threads
+//   queue behind each other (S25+ profile 12-17: 40-50 % of RenderWorker's time in that lock). A command buffer is registered, recorded and ended in order (the
+//   game's own synchronisation), so its reader sees its own entry; the key is read again after the list, as a slot whose list is gone may be given to another key
 enum { RN = 1024 };
-static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
-static const void *g_reg_cb[RN]; static gr_list *g_reg_l[RN]; static _Atomic int g_nreg;
+static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;   // (writers only)
+static const void *_Atomic g_reg_cb[RN]; static gr_list *_Atomic g_reg_l[RN]; static _Atomic int g_regany;   // (g_regany: one was registered this run)
 static uint32_t reg_slot(const void *cb) { return (uint32_t)(((uintptr_t)cb >> 4) * 0x9e3779b97f4a7c15ull >> 54) & (RN - 1); }
 static void reg_set(const void *cb, gr_list *l) {   // l NULL: remove
     if (!cb) return;
     pthread_mutex_lock(&g_reg_mu);
-    uint32_t s = reg_slot(cb), k = 0;
-    while (k < RN && g_reg_cb[s] && g_reg_cb[s] != cb) { s = (s + 1) & (RN - 1); k++; }
-    if (k < RN) {
-        if (l) { if (g_reg_cb[s] != cb) atomic_fetch_add(&g_nreg, 1); g_reg_cb[s] = cb; g_reg_l[s] = l; }
-        else if (g_reg_cb[s] == cb) { g_reg_l[s] = NULL; atomic_fetch_sub(&g_nreg, 1);   // (kept as a tombstone with no list: its slot stays taken, the probe goes on past it)
-        }
-    }
+    // a key whose list is gone keeps its slot (probes go on past it) until a new key takes it, once the whole path shows the new key is not there. Before, such
+    //   slots were never taken again: after 1024 different addresses no new list got in, and every record searched the whole table
+    uint32_t s = reg_slot(cb), k = 0; int64_t tomb = -1; const void *c;
+    while (k < RN && (c = atomic_load_explicit(&g_reg_cb[s], memory_order_relaxed)) && c != cb) {
+        if (tomb < 0 && !atomic_load_explicit(&g_reg_l[s], memory_order_relaxed)) tomb = s;
+        s = (s + 1) & (RN - 1); k++; }
+    int here = k < RN && atomic_load_explicit(&g_reg_cb[s], memory_order_relaxed) == cb;
+    if (here) atomic_store_explicit(&g_reg_l[s], l, memory_order_release);
+    else if (l && (tomb >= 0 || k < RN)) {
+        if (tomb >= 0) s = (uint32_t)tomb;
+        atomic_store_explicit(&g_reg_cb[s], cb, memory_order_release); atomic_store_explicit(&g_reg_l[s], l, memory_order_release);   // (the key first: see reg_find)
+        atomic_store_explicit(&g_regany, 1, memory_order_release);
+    } else if (l) { static int red; if (!red++) LOG("[RED] DM_GR=2: more than %d command buffers recording at once: one is left without its list", RN); }
     pthread_mutex_unlock(&g_reg_mu);
+}
+static gr_list *reg_find(const void *cb) {
+    if (!atomic_load_explicit(&g_regany, memory_order_acquire)) return NULL;
+    uint32_t s = reg_slot(cb); const void *c;
+    for (uint32_t k = 0; k < RN && (c = atomic_load_explicit(&g_reg_cb[s], memory_order_acquire)); k++, s = (s + 1) & (RN - 1)) if (c == cb) {
+        gr_list *l = atomic_load_explicit(&g_reg_l[s], memory_order_acquire);
+        return atomic_load_explicit(&g_reg_cb[s], memory_order_relaxed) == cb ? l : NULL; }
+    return NULL;
 }
 static int nvn_mode(void); static gr_list *cb_list(const void *cb, int make);
 uint8_t *gr_nvn_alloc(void *cb, uint32_t size);
 // the list the command buffer records into: an nn::gfx object's own (registered by grl_begin) first, else its own NVN list (nvn_mode: every command buffer).
 //   rec_put(): room for a record of size payload bytes in it, NULL when it is not recording into gr
 static void *rec_put(void *cb, uint16_t op, uint32_t size) {
-    if (atomic_load_explicit(&g_nreg, memory_order_relaxed)) {
-        pthread_mutex_lock(&g_reg_mu);
-        uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
-        while (k < RN && g_reg_cb[s]) { if (g_reg_cb[s] == cb) { l = g_reg_l[s]; break; } s = (s + 1) & (RN - 1); k++; }
-        uint8_t *p = NULL;
-        if (l && l->recording) { if (op == GRC_DRAW || op == GRC_DRAW_INDEXED) l->ndraw++; p = put(l, op, sizeof(grc_hdr) + size); }
-        pthread_mutex_unlock(&g_reg_mu);
-        if (l) return p;
-    }
-    if (!nvn_mode()) return NULL;
-    gr_list *l = cb_list(cb, 0); if (!l || !l->recording) return NULL;
+    gr_list *l = reg_find(cb);
+    if (!l) { if (!nvn_mode()) return NULL; l = cb_list(cb, 0); }
+    if (!l || !l->recording) return NULL;
     if (op == GRC_DRAW || op == GRC_DRAW_INDEXED) l->ndraw++;
     return put(l, op, sizeof(grc_hdr) + size);
 }
@@ -341,17 +350,21 @@ static int nvn_mode(void) { static int v = -1; if (v < 0) { const char *e = gete
         v = e && atoi(e) == 2 && (g_gr_game >= 3 || (g_gr_game >= 1 && !(sg && !strcmp(sg, "0"))));
         if (v) LOG("[gr] %s: its NVN command buffers record into gr lists", g_gr_game == 3 ? "Legends: Arceus" : g_gr_game == 4 ? "Scarlet / Violet" : "Sword / Shield (SiGfx)"); } return v; }
 enum { CBN = 1 << 15 };
-static pthread_mutex_t g_cbmu = PTHREAD_MUTEX_INITIALIZER;
-static const void *g_cbk[CBN]; static gr_list *g_cbl[CBN];
+static pthread_mutex_t g_cbmu = PTHREAD_MUTEX_INITIALIZER;   // (writers only)
+static const void *_Atomic g_cbk[CBN]; static gr_list *g_cbl[CBN];   // (an entry never changes or goes once its key is in: read without the lock)
 static gr_list *cb_list(const void *cb, int make) {   // the gr list an NVN command buffer records into (kept for its next recordings: its chunks are reused)
-    uint32_t s = (uint32_t)(((uintptr_t)cb >> 4) * 0x9e3779b97f4a7c15ull >> 49) & (CBN - 1); gr_list *l = NULL;
+    uint32_t s = (uint32_t)(((uintptr_t)cb >> 4) * 0x9e3779b97f4a7c15ull >> 49) & (CBN - 1); gr_list *l = NULL; const void *c;
+    for (uint32_t k = 0, i = s; k < CBN && (c = atomic_load_explicit(&g_cbk[i], memory_order_acquire)); k++, i = (i + 1) & (CBN - 1)) if (c == cb) return g_cbl[i];
+    if (!make) return NULL;
     pthread_mutex_lock(&g_cbmu);
     for (uint32_t k = 0; k < CBN; k++, s = (s + 1) & (CBN - 1)) {
-        if (g_cbk[s] == cb) { l = g_cbl[s]; break; }
-        if (!g_cbk[s]) { if (make) { l = calloc(1, sizeof *l); if (!l) abort(); l->magic = GR_LIST_MAGIC; l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; g_cbk[s] = cb; g_cbl[s] = l; } break; }
+        c = atomic_load_explicit(&g_cbk[s], memory_order_relaxed);
+        if (c == cb) { l = g_cbl[s]; break; }
+        if (!c) { l = calloc(1, sizeof *l); if (!l) abort(); l->magic = GR_LIST_MAGIC; l->first = chunk_new(); *(uint8_t **)(l->first + CHUNK - 8) = NULL; g_cbl[s] = l;
+                  atomic_store_explicit(&g_cbk[s], cb, memory_order_release); break; }
     }
     pthread_mutex_unlock(&g_cbmu);
-    if (make && !l) { static int once; if (!once++) LOG("[RED] DM_GR=2: more than %d NVN command buffers: the rest record as NVN", CBN); }
+    if (!l) { static int once; if (!once++) LOG("[RED] DM_GR=2: more than %d NVN command buffers: the rest record as NVN", CBN); }
     return l;
 }
 int gr_nvn_begin(void *cb);
@@ -403,15 +416,9 @@ int gr_nvn_mode(void) { return nvn_mode(); }
 int gr_stage2(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR"); v = e && atoi(e) == 2; } return v; }   // (DM_GR=2 on Legends: Arceus / Scarlet / Violet: every command buffer records into gr)
 int gr_nvn_recording(void *cb);   // (the command buffer records into a gr list now: gr_nvn_put would give room)
 int gr_nvn_recording(void *cb) {
-    if (atomic_load_explicit(&g_nreg, memory_order_relaxed)) {
-        pthread_mutex_lock(&g_reg_mu);
-        uint32_t s = reg_slot(cb), k = 0; gr_list *l = NULL;
-        while (k < RN && g_reg_cb[s]) { if (g_reg_cb[s] == cb) { l = g_reg_l[s]; break; } s = (s + 1) & (RN - 1); k++; }
-        int r = l && l->recording; pthread_mutex_unlock(&g_reg_mu);
-        if (l) return r;
-    }
+    gr_list *l = reg_find(cb); if (l) return l->recording;
     if (!nvn_mode()) return 0;
-    gr_list *l = cb_list(cb, 0); return l && l->recording;
+    l = cb_list(cb, 0); return l && l->recording;
 }
 void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload);
 void *gr_nvn_put(void *cb, uint16_t op, uint32_t payload) { return rec_put(cb, op, payload); }

@@ -22,6 +22,7 @@ GAME_DIRS := $(shell python3 ../games/game.py dirs $(GAME))   # and the profile 
 GAME_H = $(OUT)/gen/game_profile.h
 CFLAGS = -O2 -g -fPIC -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format -fno-omit-frame-pointer -include compat/darwin.h -Icompat \
          -I$(HOST) -I$(GFXD)/nvn -I$(GFXD)/nvn/include -I../third_party/vulkan-headers/include -I$(OUT)/gen $(addprefix -I,$(GAME_DIRS)) -I../third_party/libvpx -I../third_party/stb_vorbis
+CFLAGS += $(if $(CPU),-march=$(CPU))   # (CPU=armv8.2-a: inline atomics and every Snapdragon from the 845, every Exynos from the 9820; armv8.7-a, as before that, closes with an illegal instruction on anything older than about the 8 Gen 1)
 # Darwin-only files: the Mac front end, the Metal / Vulkan-on-Metal backends, VideoToolbox, the memory sampler (memstat.m)
 SRC = $(filter-out $(HOST)/hle_movie_avc.c $(GFXD)/nvn/nvn_vk.c,$(wildcard $(HOST)/*.c)) $(filter-out $(GFXD)/nvn/nvn_vk.c,$(wildcard $(GFXD)/*.c $(GFXD)/nvn/*.c $(GFXD)/tex/*.c)) $(if $(filter vulkan,$(GFX)),$(GFXD)/nvn/nvn_vk.c)
 # The renderer selector (GFX=vulkan, RSEL=1 by default): the native renderer (dm/gfx/native, nr_*; its nr_shim.c is golden_play_native's only) built in beside the
@@ -49,7 +50,7 @@ SRC += $(wildcard $(GFXD)/gr/*.c)
 $(OUT)/obj/gfx/gr/%.o: CFLAGS += -I$(GFXD)/gr
 $(patsubst $(GFXD)/gr/%.c,$(OUT)/obj/gfx/gr/%.o,$(wildcard $(GFXD)/gr/*.c)): $(wildcard $(GFXD)/gr/*.h) $(GFXD)/gr/gr_hooks.inc $(GFXD)/gr/gr_nvn_pure.inc $(GFXD)/native/nr.h $(GFXD)/nvn/nvn_obj.h   # (no header dependency files here: the generated table must rebuild its object)
 LOCAL = compat/compat.c compat/apkfs.c compat/aaudio_unit.c compat/audio_converter.c host/movie_avc_android.c host/front_null.c $(if $(filter null,$(GFX)),host/null_gfx.c)
-ASM = $(HOST)/entry.S $(HOST)/recomp_entry.S $(GFXD)/nvn/nvn_entry.S $(GFXD)/nvn/nvn_thunks.S
+ASM = $(HOST)/dt_asm.S $(HOST)/entry.S $(HOST)/recomp_entry.S $(GFXD)/nvn/nvn_entry.S $(GFXD)/nvn/nvn_thunks.S
 ASM_ELF = $(patsubst %.S,$(OUT)/asm/%.S,$(notdir $(ASM)))
 OBJ = $(patsubst ../%.c,$(OUT)/obj/%.o,$(SRC)) $(patsubst %.c,$(OUT)/obj/android/%.o,$(LOCAL)) $(ASM_ELF:.S=.o)
 VPX = ../third_party/libvpx
@@ -65,6 +66,11 @@ $(OUT)/obj/android/%.o: %.c $(GAME_H) $(wildcard compat/*.h compat/*/*.h)
 	@mkdir -p $(dir $@); $(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/asm/entry.S: $(HOST)/entry.S elf_asm.py
 	@mkdir -p $(dir $@); python3 elf_asm.py $< $@
+# wrapping the game's functions (dt.h): written for the NDK's assembler, no conversion; dt.c touches the game's code and the signal handler's stack: no protector, no library calls
+$(OUT)/asm/dt_asm.S: $(HOST)/dt_asm.S
+	@mkdir -p $(dir $@); cp $< $@
+$(OUT)/obj/host/dt.o: CFLAGS += -fno-stack-protector -fno-builtin
+$(OUT)/obj/host/dt.o $(OUT)/obj/host/wraps.o $(OUT)/obj/host/loader.o: $(HOST)/dt.h
 $(OUT)/asm/recomp_entry.S: $(HOST)/recomp_entry.S elf_asm.py
 	@mkdir -p $(dir $@); python3 elf_asm.py $< $@
 $(OUT)/asm/%.S: $(GFXD)/nvn/%.S elf_asm.py
@@ -102,6 +108,18 @@ $(OUT)/libdxbcspv.a: $(DXS_OBJ)
 $(OUT)/objl/lsfg_import.o: app/jni/lsfg_import.cpp
 	@mkdir -p $(dir $@); $(CXX) $(CXXFLAGS) -c $< -o $@
 LIBOBJ += $(OUT)/objl/lsfg_import.o
+# ZeroFG (dm/third_party/zerofg, ZeroFG 1.3.0, Apache-2.0 OR GPL-2.0-or-later): frame generation without the player's Lossless.dll (DM_FRAMEGEN=zerofg,
+#   nvn_lsfg.h runs it in the Lossless Scaling path). Its shipped SPIR-V only (shaders/prebuilt/rc3): no glslang at build time. C++20, no exceptions in it
+ZFG = ../third_party/zerofg
+ZFG_FLAGS = -std=c++20 -O2 -fPIC -fno-exceptions -fvisibility=hidden -w -I$(ZFG)/include -I$(ZFG)/src -I$(ZFG)/shaders/prebuilt/rc3 -I../third_party/vulkan-headers/include
+ZFG_OBJ = $(OUT)/zfg/zerofg.o $(OUT)/zfg/df/df_context.o $(OUT)/zfg/rc7/rc7_context.o $(OUT)/zfg/hud/hud_layer.o $(OUT)/zfg/zerofg_c.o
+$(OUT)/zfg/%.o: $(ZFG)/src/%.cc $(wildcard $(ZFG)/include/zerofg/*.h)
+	@mkdir -p $(dir $@); $(CXX) $(ZFG_FLAGS) -c $< -o $@
+$(OUT)/zfg/zerofg_c.o: $(GFXD)/nvn/zerofg/zerofg_c.cc $(GFXD)/nvn/zerofg/zerofg_c.h
+	@mkdir -p $(dir $@); $(CXX) $(ZFG_FLAGS) -c $< -o $@
+ifneq ($(NATIVE_ONLY),1)
+LIBOBJ += $(ZFG_OBJ)
+endif
 # meshoptimizer's vertex cache optimizer (MIT, dm/third_party/meshoptimizer): the engine's index reordering (gfx/nvn/idx_opt.h)
 MO = ../third_party/meshoptimizer
 $(OUT)/mo/%.o: $(MO)/%.cpp $(MO)/meshoptimizer.h

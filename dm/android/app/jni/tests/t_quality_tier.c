@@ -56,6 +56,12 @@ int main(void) {
         CHECK(has(g, QT_MID, "DM_NR_LIGHT_SHADERS", "1") && has(g, QT_LOW, "DM_NR_LIGHT_SHADERS", "1") && !has(g, QT_TOP, "DM_NR_LIGHT_SHADERS", "1"), "lighter shaders on mid and low only");
         CHECK(qt_settings(g, QT_LOW, 1, s) <= 8, "at most 8 settings"); }
     CHECK(has(QT_PALDEA, QT_LOW, "DM_PAL_CASCADES", "1") && has(QT_PALDEA, QT_LOW, "DM_PAL_DYNRES_MIN", "0.5"), "Scarlet / Violet low: one cascade, dynres 0.5");
+    // Legends: Arceus at 60
+    { struct qt_set r[4]; int k;
+      k = qt_arc60_settings(QT_TOP, 1, 60, r);
+      CHECK(k == 3 && !strcmp(r[0].env, "DM_NVN_SYNC_LAG") && !strcmp(r[0].val, "1") && !strcmp(r[1].env, "DM_RES_CAP") && !strcmp(r[1].val, "0.70") && !strcmp(r[2].env, "DM_NR_SGSR"), "Arceus at 60, top sd8: fence lag, 70 %, SGSR");
+      CHECK(qt_arc60_settings(QT_TOP, 1, 30, r) == 2 && !strcmp(r[0].env, "DM_NVN_SYNC_LAG") && !strcmp(r[1].env, "DM_NR_SGSR") && qt_arc60_settings(QT_TOP, 1, 0, r) == 2, "Arceus at 30 or Dynamic: ready for a live 60, the scale left alone");
+      CHECK(qt_arc60_settings(QT_TOP, 0, 60, r) == 0 && qt_arc60_settings(QT_MID, 1, 60, r) == 0, "Arceus at 60 on another chip or a lower tier: nothing"); }
     // automatic resolution
     { struct qt_set r[4]; int k;
       k = qt_res_settings(QT_TOP, r); CHECK(k == 2 && !strcmp(r[0].val, "auto") && !strcmp(r[1].val, "0.75"), "top: auto, floor 75 %, no SGSR");

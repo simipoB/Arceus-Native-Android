@@ -1303,6 +1303,87 @@ static int gr_hooks(module_t *m, int64_t p0, int64_t p1) {
     LOG("%s: DM_GR: the game renderer: %d of %s's graphics functions go to the host", m->name, n, gi == 1 ? "Shield 1.3.2" : gi == 2 ? "Sword 1.3.2" : "Legends: Arceus 1.1.1");
     return n;
 }
+// Legends: Arceus 1.1.1: a finger's drag turns the game's cameras directly (arc_look.c says where and why). Two places of five words, checked first. DM_TOUCH_LOOK=0: not patched
+int dm_arc_look_install(uint8_t *base, void **walk, void **aim);
+static int arc_look(module_t *m, int64_t p0, int64_t p1) {
+    const char *e = getenv("DM_TOUCH_LOOK"); if (e && !strcmp(e, "0")) return 0;
+    static const struct { uint64_t off; uint32_t w[6]; } S[2] = {
+        { 0x193d200, { 0xbd443661u, 0x1e202028u, 0x540002ecu, 0xbd443a61u, 0x1e202028u, 0xbd402be8u } },
+        { 0x19358cc, { 0x94002051u, 0x94001a7du, 0x3dc00be1u, 0x2e21dc21u, 0x2e21d422u, 0xbd405fe1u } } };
+    for (int i = 0; i < 2; i++) if (S[i].off + 24 > m->text_end || memcmp(m->base + S[i].off, S[i].w, 24) || overlaps_rewrite(m, S[i].off, 20, p0, p1)) {
+        LOG("[RED] %s: direct touch look not available (the camera code differs at +%#llx)", m->name, (unsigned long long)S[i].off); return 0; }
+    void *to[2]; if (!dm_arc_look_install(m->base, &to[0], &to[1])) return 0;
+    for (int i = 0; i < 2; i++) { uint64_t a = (uint64_t)(uintptr_t)to[i];
+        uint32_t w[5] = { 0x58000050u, 0xd61f0200u, (uint32_t)a, (uint32_t)(a >> 32), 0xd503201fu };   // LDR X16, #8 / BR X16 / .quad stub / NOP
+        memcpy(m->base + S[i].off, w, 20); mod_page_note(m, S[i].off, 20); }
+    LOG("%s: direct touch look for Legends: Arceus 1.1.1: the walking and the aiming camera take the finger's movement", m->name);
+    return 2;
+}
+// The SDK's mutex looks again a few times before it queues in the kernel (enter_look.c says why). DM_ENTER_LOOK=<looks>, 0: off; unset: on for Legends: Arceus, off for Sword / Shield (few lock calls, not measured there). Four words, checked first with the three places it goes back to
+void *dm_enter_look_install(uint8_t *sdk, const uint32_t back[3], int looks);
+static int enter_look(module_t *m, int64_t p0, int64_t p1) {
+    static const struct { uint32_t at, back[3], w[3]; int looks; } S[] = {   // back: ask the kernel, store the tag, look again
+        { 0x3516e4, { 0x3516f4, 0x3516d4, 0x351720 }, { 0x12017900u, 0x8808fe74u, 0x885ffe68u }, 64 },     // Legends: Arceus 1.1.1
+        { 0x32f7c0, { 0x32f7d0, 0x32f7b4, 0x32f7fc }, { 0x12017900u, 0x8808fe74u, 0x885ffe68u }, 0 } };   // Sword / Shield 1.3.2
+    static const uint32_t o[4] = { 0x37f00088u, 0x32020109u, 0x880afe69u, 0x3500018au };
+    const char *e = getenv("DM_ENTER_LOOK"); if (e && *e && atoi(e) <= 0) return 0;
+    for (int i = 0; i < 2; i++) {
+        if (S[i].back[2] + 4 > m->text_end || memcmp(m->base + S[i].at, o, 16) || overlaps_rewrite(m, S[i].at, 16, p0, p1)) continue;
+        int ok = 1; for (int k = 0; k < 3; k++) ok &= !memcmp(m->base + S[i].back[k], &S[i].w[k], 4);
+        if (!ok) continue;
+        int looks = e && *e ? atoi(e) : S[i].looks; if (looks <= 0) return 0;
+        uint64_t a = (uint64_t)(uintptr_t)dm_enter_look_install(m->base, S[i].back, looks); if (!a) return 0;
+        uint32_t w[4] = { 0x58000050u, 0xd61f0200u, (uint32_t)a, (uint32_t)(a >> 32) };   // LDR X16, #8 / BR X16 / .quad stub
+        memcpy(m->base + S[i].at, w, 16); mod_page_note(m, S[i].at, 16);
+        return 1;
+    }
+    if (e && *e) LOG("[RED] %s: DM_ENTER_LOOK: this SDK's mutex code is not a known one, left as it is", m->name);
+    return 0;
+}
+// Legends: Arceus 1.1.1's job queues (DM_ARC_JOBS=1; off by default: checked on the game's own code in an emulator, not measured on a phone). A worker that wakes another signals its
+//   condition variable while it still holds that worker's mutex, so the woken thread runs straight into it; and a worker with nothing to do locks each other worker's queue only to find
+//   it empty. Four places unlock first and signal then (the waiter looks at its event again in a loop, under the mutex, so the order may change); at the steal loop the three queue
+//   lengths are read first, after a full barrier, and the lock is left out where all are 0. The barrier pairs with the submit code: it stores the length, unlocks (store-release) and
+//   then reads the worker's state (load-acquire); a worker clears its state before it looks, so one of the two always sees the other. Added code in the zero gap at +0x38c8580
+//   (free up to +0x38c8600, crash #3's). Every word is checked first; all or nothing
+static int arc_jobs(module_t *m, uint64_t lim, int64_t p0, int64_t p1) {
+    const char *e = getenv("DM_ARC_JOBS"); if (!e || atoi(e) <= 0) return 0;
+    static const struct { uint32_t off, n, orig[6], rep[6]; } S[5] = {
+        { 0x296b83c, 4, { 0x9116e300u, 0x9424dfd0u, 0xaa1503e0u, 0x9424de2eu },
+          { 0xaa1503e0u, 0x9424de30u, 0x9116e300u, 0x9424dfceu } },   // submit wakes a worker
+        { 0x296b034, 4, { 0x9116e2a0u, 0x9424e1d2u, 0xaa1403e0u, 0x9424e030u },
+          { 0xaa1403e0u, 0x9424e032u, 0x9116e2a0u, 0x9424e1d0u } },   // start of the frame's jobs
+        { 0x296da4c, 6, { 0x9116e260u, 0x9424d74cu, 0xa9417bfdu, 0xaa1403e0u, 0xa8c24ff4u, 0x1424d5a8u },
+          { 0xaa1403e0u, 0x9424d5acu, 0x9116e260u, 0xa9417bfdu, 0xa8c24ff4u, 0x1424d748u } },   // the end's wake
+        { 0x296d22c, 3, { 0x9116e260u, 0x9424d954u, 0x14000019u },
+          { 0xaa1503e0u, 0x9424d7b4u, 0x143d6cdfu } },   // push wakes the queue's owner (ends in the gap)
+        { 0x296d8a4, 1, { 0x911582b6u },
+          { 0x143d6b37u } } };   // steal: look first (in the gap)
+    static const uint32_t code[15] = {
+        0xd5033bbfu, 0xf9422ea9u, 0xf94266aau, 0xaa0a0129u, 0xf9429eaau, 0xaa0a0129u,   // dmb ish / ldr x9, [x21, #0x458] / ldr x10, [x21, #0x4c8] / orr / ldr x10, [x21, #0x538] / orr
+        0xb4000069u, 0x911582b6u, 0x17c294c2u, 0xaa1f03f5u, 0x17c294c9u, 0xd503201fu,   // cbz x9, 1f / add x22, x21, #0x560 / b +0x296d8a8 / 1: mov x21, xzr / b +0x296d8cc / nop
+        0x9116e260u, 0x97e76c73u, 0x17c2933au };   // +0x38c85b0: add x0, x19, #0x5b8 / bl SignalConditionVariable / b +0x296d2a0
+    const uint64_t cave = 0x38c8580; uint32_t w; int ok = cave + sizeof code <= lim;
+    for (unsigned i = 0; ok && i < sizeof code / 4; i++) { memcpy(&w, m->base + cave + 4 * i, 4); ok = !w; }
+    for (int i = 0; ok && i < 5; i++) ok = S[i].off + 4 * S[i].n <= m->text_end && !memcmp(m->base + S[i].off, S[i].orig, 4 * S[i].n) && !overlaps_rewrite(m, S[i].off, 4 * S[i].n, p0, p1);
+    if (!ok) { LOG("[RED] %s: DM_ARC_JOBS: the job queue code or the gap differs, left as it is", m->name); return 0; }
+    memcpy(m->base + cave, code, sizeof code); mod_page_note(m, cave, sizeof code);
+    for (int i = 0; i < 5; i++) { memcpy(m->base + S[i].off, S[i].rep, 4 * S[i].n); mod_page_note(m, S[i].off, 4 * S[i].n); }
+    LOG("%s: DM_ARC_JOBS: the job workers wake each other after the unlock, and look at a queue before they lock it", m->name);
+    return 6;
+}
+// The game's own functions with ours around them (dt.h the tool, wraps.c what is wrapped): in after every other patch, so a place one of those changed is refused
+#include "dt.h"
+extern int dt_seal(dt_area *) __attribute__((weak)); extern int dt_open(dt_area *, uint8_t *, uint64_t) __attribute__((weak)); extern int dt_replace(dt_area *, void *, const void *, void **) __attribute__((weak));
+extern int dt_check(dt_area *, void *, dt_rec *) __attribute__((weak)); extern int dm_wraps(uint8_t *, uint64_t, dt_area *, int, int (*)(uint64_t, uint32_t)) __attribute__((weak));
+static dt_area g_dt; static const module_t *g_dt_m; static int64_t g_dt_p0, g_dt_p1;
+static int dt_ok(uint64_t off, uint32_t n) { return !overlaps_rewrite(g_dt_m, off, n, g_dt_p0, g_dt_p1); }
+static int wraps(module_t *m, int64_t p0, int64_t p1, int game) {
+    g_dt_m = m; g_dt_p0 = p0; g_dt_p1 = p1;
+    int n = dm_wraps ? dm_wraps(m->base, m->text_end, &g_dt, game, dt_ok) : 0;
+    if (g_dt.p && !dt_seal(&g_dt)) die("%s: the wraps' code cannot be made executable", m->name);
+    return n;
+}
 // Photo mode (photo.c; on by default, DM_PHOTO=0 leaves it out) for Legends: Arceus 1.1.1: the render camera "Main" is refreshed each frame by its owner's vfunc
 //   +0x90, called through one shared thunk, main+0x294d1ac (19 words: this - 0x48, the vfunc, then main+0x294e5f4(this + 0x28, arg) if byte +0x191 of the object
 //   is set; 10+ vtables point at it). Its first five words become LDR X16, <literal> / BR X16 / NOP and the literal, photo.c's dm_photo_arc_update, which does
@@ -1333,10 +1414,11 @@ static int arc_photo_patch(module_t *m, int64_t p0, int64_t p1) {
 }
 static int builtin_patches(module_t *m, uint64_t lim, int64_t p0, int64_t p1, int modded) {
     (void)modded;
+    if (!strcmp(m->name, "sdk")) return enter_look(m, p0, p1);
     if (strcmp(m->name, "main")) return 0;
     int n = bmod_apply(m, lim, p0, p1);
     if (pfps_build(m->build_id)) return n + paldea_fps_patch(m, lim, p0, p1);   // (Scarlet / Violet 4.0.0: none of the Sword / Shield patches below are its)
-    if (!strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) return n + arc_wide(m, lim, p0, p1) + arc_res(m, p0, p1) + arc_wide_render(m, p0, p1) + arc_pool_retry(m, lim, p0, p1) + arc_heap_keep(m, p0, p1) + arc_quality(m, p0, p1) + arc_scale(m, lim, p0, p1) + gr_hooks(m, p0, p1) + arc_photo_patch(m, p0, p1);   // (Legends: Arceus 1.1.1: its 60 is hle_nvn.c arc_step, not the Sword / Shield patch; the game renderer after its patches)
+    if (!strncasecmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a", 32)) return n + arc_wide(m, lim, p0, p1) + arc_res(m, p0, p1) + arc_wide_render(m, p0, p1) + arc_pool_retry(m, lim, p0, p1) + arc_heap_keep(m, p0, p1) + arc_quality(m, p0, p1) + arc_scale(m, lim, p0, p1) + arc_look(m, p0, p1) + arc_jobs(m, lim, p0, p1) + gr_hooks(m, p0, p1) + arc_photo_patch(m, p0, p1) + wraps(m, p0, p1, 3);   // (Legends: Arceus 1.1.1: its 60 is hle_nvn.c arc_step, not the Sword / Shield patch; the game renderer after its patches)
     n += wide_patch(m, lim, p0, p1);
     n += galar_shadow_patch(m, p0, p1) + galar_draw_patch(m, p0, p1) + galar_step_pin(m, p0, p1);
     n += galar_pool_dump(m, p0, p1);

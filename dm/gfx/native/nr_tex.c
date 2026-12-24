@@ -191,7 +191,7 @@ static int tex_lod_drop(const tex_t *t, const nr_img *x, VkImageUsageFlags use) 
 }
 static nr_img *img_make(const tex_t *t, VkCommandBuffer wcb) { return img_make_ex(t, -1, wcb); }
 static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {   // force: -1 as the rules say; else that scale (an eligible image remade, or a twin at 1). wcb: the upload-ahead worker's command buffer for its first layout and clear; NULL: the current submission's
-    const nvn_texdesc *d = &t->d; nr_img *x = calloc(1, sizeof *x);
+    const nvn_texdesc *d = &t->d; nr_img *x = calloc(1, sizeof *x); nr_img_touch(x);
     x->mem = t->mem; x->d = *d; x->fmt = nr_vkfmt(d->format, NULL); x->aspect = fmt_aspect(x->fmt);
     x->samples = d->samples > 1 ? (uint32_t)d->samples : 1; x->levels = d->levels ? d->levels : 1; x->is3d = d->target == NVN_TEXTURE_TARGET_3D;
     x->w = d->width ? d->width : 1; x->h = d->height ? d->height : 1; x->depth = 1; x->layers = 1;
@@ -289,6 +289,26 @@ static nr_img *img_make_ex(const tex_t *t, float force, VkCommandBuffer wcb) {  
     if (wcb || g_nr_sub) nr_barrier_all(cb); else nr_once_end(cb);
     return x;
 }
+// x: the registration's image once nr_img_for found it (it holds until the ID is registered again, or its image goes with its pool: nr_tex_pool_gone; gen tells a store that raced a new registration)
+typedef struct { int ok, has_v; tex_t t; view_t v; nr_img *x; uint32_t gen; } treg_t;
+static treg_t *g_treg; static int g_ntreg;
+// What a draw asks for each texture it binds (nr_tex_view, nr_tex_img), kept per thread and found again without a lock: the registration's texture and view copied
+//   out, the view worked out and searched, the sampler, 2-3 locks a texture, came out the same draw after draw (S25+ profile 12-17: 7-10 % of the replay thread).
+//   An entry holds while its texture ID and sampler ID have not been registered again (their counters) and no image was made again, dropped or freed (g_img_gen);
+//   the counters move inside g_tmu after the change and are read before it is taken, so an entry made meanwhile is only made once more. DM_NR_VIEW_CACHE=0: off; =check: each hit worked out again
+//   the long way and compared (a RED line for the first that differ)
+enum { TGEN = 1 << 20, SGEN = 1 << 12, VC = 1024, IC = 1024 };
+static _Atomic uint32_t g_tgen[TGEN + 1], g_sgen[SGEN + 1], g_img_gen = 1;
+static void gen_up(_Atomic uint32_t *g) { atomic_fetch_add_explicit(g, 1, memory_order_release); }
+typedef struct { int tid, sid, kind; uint32_t tg, sg, ig; float scale; nr_img *x; VkImageView v; VkSampler s; const uint8_t *mem; uint64_t size; } vc_t;
+typedef struct { int tid; uint32_t tg, ig; nr_img *x; } ic_t;
+typedef struct { vc_t v[VC]; ic_t i[IC]; } bind_cache;
+static int g_vc_check; static _Atomic uint64_t g_vc_hits, g_vc_bad;
+static bind_cache *bind_cache_get(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_VIEW_CACHE"); g_vc_check = e && !strcmp(e, "check"); on = !(e && !strcmp(e, "0")); }
+    static __thread bind_cache *t; if (!t && on) t = calloc(1, sizeof *t);   // (one per drawing thread, kept as long as the game)
+    return t;
+}
 static pthread_cond_t g_pre_cv = PTHREAD_COND_INITIALIZER;   // (with g_tmu: an image the upload-ahead worker had in hand is done)
 static void pre_wait_locked(nr_img *x) { while (x && x->pre) pthread_cond_wait(&g_pre_cv, &g_tmu); }
 nr_img *nr_img_for(const tex_t *t) {
@@ -310,7 +330,7 @@ void nr_grave_add(int kind, uint64_t h, uint64_t h2);   // (below: freed some fr
 static void pre_used(nr_img *x);   // (below: an image uploaded ahead and never drawn gives its bytes back to the worker's budget)
 void nr_tex_pool_gone(const void *base, uint64_t size) {
     if (!N.dev || !size) return;
-    uint64_t freed = 0, kept = 0; int n = 0;
+    uint64_t freed = 0, kept = 0; int n = 0; nr_img *gone = NULL;
     const uint8_t *lo = (const uint8_t *)base, *hi = lo + size;
     pthread_mutex_lock(&g_tmu);
     for (int h = 0; h < IMG_HASH; h++) for (nr_img **pp = &g_imgs[h]; *pp; ) { nr_img *x = *pp;
@@ -322,14 +342,19 @@ void nr_tex_pool_gone(const void *base, uint64_t size) {
         if (x->img) nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem);
         for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
         atomic_fetch_sub(&g_img_bytes, x->bytes); freed += x->bytes; n++;
-        free(x->views); free(x); }
+        free(x->views); x->mem = NULL; x->next = gone; gone = x; }
+    if (gone) {   // (a registration kept its image's address after the image was freed here: a bind of that ID afterwards read freed memory. Every such one forgets it first)
+        for (int i = 0; i < g_ntreg; i++) if (g_treg[i].x && !g_treg[i].x->mem) g_treg[i].x = NULL;
+        gen_up(&g_img_gen);
+        while (gone) { nr_img *x = gone; gone = x->next; free(x); } }
     pthread_mutex_unlock(&g_tmu);
     static uint64_t tot; tot += freed;
     if (n || kept) NLOG("textures: a pool of %.1f MB went: %d images freed (%.1f MB), %llu kept (targets); %.1f MB of images live, %.1f MB freed so far",
                         size / 1048576.0, n, freed / 1048576.0, (unsigned long long)kept, atomic_load(&g_img_bytes) / 1048576.0, tot / 1048576.0);
 }
 void nr_img_each(void (*fn)(nr_img *x, void *u), void *u) { for (int h = 0; h < IMG_HASH; h++) for (nr_img *x = g_imgs[h]; x; x = x->next) fn(x, u); }
-void nr_img_gpu_write(nr_img *x) { if (x) { x->gpu = 1; x->uploaded = 1; } }
+void nr_img_touch(nr_img *x) { static _Atomic uint64_t g; if (x) x->wgen = atomic_fetch_add_explicit(&g, 1, memory_order_relaxed) + 1; }   // (one count for all images: a freed image's number never comes back)
+void nr_img_gpu_write(nr_img *x) { if (x) { x->gpu = 1; x->uploaded = 1; nr_img_touch(x); } }
 nr_img *nr_img_twin(nr_img *x) {
     if (!x || !x->scaled) return x;
     if (x->twin_img) return x->twin_img;
@@ -360,10 +385,10 @@ static uint64_t *g_cpuw; static int g_ncpuw, g_ccpuw;
 void nr_tex_cpu_written(const tex_t *t) {
     if (!t) return; uint64_t serial = t->serial;
     pthread_mutex_lock(&g_tmu);
-    for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) { pthread_mutex_unlock(&g_tmu); nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; } return; }
+    for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) { pthread_mutex_unlock(&g_tmu); nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; nr_img_touch(x); } return; }
     if (g_ncpuw == g_ccpuw) { g_ccpuw = g_ccpuw ? 2 * g_ccpuw : 256; g_cpuw = realloc(g_cpuw, g_ccpuw * sizeof *g_cpuw); }
     g_cpuw[g_ncpuw++] = serial; pthread_mutex_unlock(&g_tmu);
-    nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; }   // (written again by the CPU: uploaded again at its next use)
+    nr_img *x = img_find(t); if (x && !x->bview) { x->uploaded = 0; x->gpu = 0; nr_img_touch(x); }   // (written again by the CPU: uploaded again at its next use)
     if (x && x->scaled) NRED_ONCE(161, "resolution scale: the CPU wrote a scaled target's texels (format %d, %ux%u): not uploaded", x->fmt, x->lw, x->lh);
 }
 static int cpu_written(uint64_t serial) { for (int i = 0; i < g_ncpuw; i++) if (g_cpuw[i] == serial) return 1; return 0; }
@@ -380,7 +405,7 @@ static nr_img *img_find(const tex_t *t) {
 void nr_tex_init(const tex_t *t) {
     nr_img *x = img_find(t); if (!x || x->bview) return;
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
-    if (t->has_layout || linear) { x->uploaded = 0; x->gpu = 0; }
+    if (t->has_layout || linear) { x->uploaded = 0; x->gpu = 0; nr_img_touch(x); }
 }
 void nr_tex_release(tex_t *t) { (void)t; }   // (images stay with their storage: freed with the pool, not yet)
 
@@ -402,7 +427,7 @@ static int reup_on(void) { static int v = -1; if (v < 0) { const char *e = geten
 void nr_img_ready(nr_img *x, const tex_t *t) {
     if (x && x->uploaded && x->span && !x->gpu && t && t->mem && reup_on()) {
         uint64_t now = nvn_dirty_now();
-        if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) x->uploaded = 0; }
+        if (now != x->seen) { x->seen = now; if (nvn_dirty_since_span(x->span, t->mem, t->L.size, x->stamp)) { x->uploaded = 0; nr_img_touch(x); } }
     }
     if (x && x->pre_bytes) pre_used(x);   // (uploaded ahead: drawn now, off the worker's budget)
     if (!x || x->uploaded || x->gpu || !x->img || !t || !t->mem || (x->scaled && !x->drop)) return;   // (a scaled target: never from memory; a texture loaded from its second level is)
@@ -723,9 +748,6 @@ VkImageView nr_view_get(nr_img *x, VkImageViewType vt, VkFormat fmt, uint32_t lv
 }
 
 // ---------- Registrations ----------
-// x: the registration's image once nr_img_for found it (images are never dropped, so it holds until the ID is registered again; gen tells a store that raced a new registration)
-typedef struct { int ok, has_v; tex_t t; view_t v; nr_img *x; uint32_t gen; } treg_t;
-static treg_t *g_treg; static int g_ntreg;
 typedef struct { int ok; samp_par p; VkSampler s, sn; float sb; } sreg_t;   // (sb: the scale bias s / sn were made with)
 static sreg_t *g_sreg; static int g_nsreg;
 void nr_reg_tex(int id, const tex_t *t, const view_t *v) {
@@ -733,7 +755,7 @@ void nr_reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id > (1 << 20)) return;
     pthread_mutex_lock(&g_tmu);
     if (id >= g_ntreg) { int n = id + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->x = NULL; e->gen++;
+    treg_t *e = &g_treg[id]; e->ok = t != NULL; if (t) e->t = *t; e->has_v = v != NULL; if (v) e->v = *v; e->x = NULL; e->gen++; gen_up(&g_tgen[id]);
     pthread_mutex_unlock(&g_tmu);
     // test (DM_NR_PREUPLOAD_TEST=1, golden_play: its recordings never initialize textures): each registered packaged texture handed to the upload-ahead worker when
     //   the next submission begins (nr_tex_pre_test_flush: the recording's memory and fills before it are in place by then, as a game's data is at its texture's
@@ -756,11 +778,18 @@ static int treg_img(int id, tex_t *t, view_t *v, int *has_v, nr_img **xo) {
     *xo = x; return ok;
 }
 nr_img *nr_tex_img(int tid) {   // (the image alone, without copying the texture and view out: once made, it is all a draw's hazard / scale checks ask for)
-    if (!tid) return NULL;
+    if (tid <= 0 || tid > TGEN || (N.tex_pool_n && tid >= N.tex_pool_n)) return NULL;
+    bind_cache *bc = bind_cache_get(); ic_t *c = bc ? &bc->i[tid & (IC - 1)] : NULL;
+    uint32_t tg = atomic_load_explicit(&g_tgen[tid], memory_order_acquire), ig = atomic_load_explicit(&g_img_gen, memory_order_acquire);
+    if (c && c->tid == tid && c->tg == tg && c->ig == ig) {
+        if (g_vc_check) { tex_t t; view_t v; int hv; nr_img *y; atomic_fetch_add(&g_vc_hits, 1); if (!treg_img(tid, &t, &v, &hv, &y) || y != c->x) { if (atomic_fetch_add(&g_vc_bad, 1) < 8) NLOG("[RED] bind cache: texture ID %d has another image now", tid); } }
+        return c->x; }
     nr_img *x = NULL; pthread_mutex_lock(&g_tmu);
-    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && (!N.tex_pool_n || tid < N.tex_pool_n)) x = g_treg[tid].x;
-    pthread_mutex_unlock(&g_tmu); if (x) return x;
-    tex_t t; view_t v; int hv = 0; return treg_img(tid, &t, &v, &hv, &x) ? x : NULL; }
+    if (tid < g_ntreg && g_treg[tid].ok) x = g_treg[tid].x;
+    pthread_mutex_unlock(&g_tmu);
+    if (!x) { tex_t t; view_t v; int hv = 0; if (!treg_img(tid, &t, &v, &hv, &x)) x = NULL; }
+    if (c && x) *c = (ic_t){ tid, tg, ig, x };
+    return x; }
 int nr_treg(int id, tex_t *t, view_t *v, int *has_v) {
     int ok = 0; pthread_mutex_lock(&g_tmu);
     if (id >= 0 && id < g_ntreg && g_treg[id].ok && (!N.tex_pool_n || id < N.tex_pool_n)) { *t = g_treg[id].t; *v = g_treg[id].v; *has_v = g_treg[id].has_v; ok = 1; }
@@ -772,7 +801,7 @@ void nr_reg_samp(int id, const samp_par *p) {
     pthread_mutex_lock(&g_tmu);
     if (id >= g_nsreg) { int n = id + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); memset(g_sreg + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sreg); g_nsreg = n; }
     sreg_t *e = &g_sreg[id];
-    if (!e->ok || memcmp(&e->p, p, sizeof *p)) { e->p = *p; e->ok = 1; e->s = e->sn = VK_NULL_HANDLE; }   // (the old Vulkan samplers are kept: a pending draw may hold them)
+    if (!e->ok || memcmp(&e->p, p, sizeof *p)) { e->p = *p; e->ok = 1; e->s = e->sn = VK_NULL_HANDLE; gen_up(&g_sgen[id]); }   // (the old Vulkan samplers are kept: a pending draw may hold them)
     pthread_mutex_unlock(&g_tmu);
 }
 static VkSamplerAddressMode wrapm(int w) {
@@ -819,6 +848,11 @@ static VkSampler samp_make(const samp_par *p, int nearest) {
     else ci.borderColor = p->border[3] > 0.5f ? (p->border[0] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     VkSampler s = VK_NULL_HANDLE; if (nrv.vkCreateSampler(N.dev, &ci, NULL, &s)) NRED_ONCE(24, "vkCreateSampler failed");
     return s;
+}
+int nr_samp_params(int id, samp_par *out) {
+    int ok = 0; pthread_mutex_lock(&g_tmu);
+    if (id >= 0 && id < g_nsreg && g_sreg[id].ok) { *out = g_sreg[id].p; ok = 1; }
+    pthread_mutex_unlock(&g_tmu); return ok;
 }
 VkSampler nr_samp(int id, int nearest) {
     VkSampler s = VK_NULL_HANDLE; pthread_mutex_lock(&g_tmu);
@@ -874,10 +908,22 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     tex_t t; view_t v; int hv = 0;
     if (smp) *smp = VK_NULL_HANDLE;
     nr_img *x;
+    // (kept from an earlier draw: only what is asked of the image itself at each use, its content's freshness and the store bookkeeping, is left. Not for storage
+    //   images, a twin's reads, or an image whose content is not in place)
+    bind_cache *bc = !storage && smp && tid > 0 && tid <= TGEN && sid >= 0 && sid <= SGEN ? bind_cache_get() : NULL; vc_t *c = NULL;
+    uint32_t tg = 0, sg = 0, ig = 0; float rs = 0; const int vk_ = vkind(r); VkImageView cv = VK_NULL_HANDLE; VkSampler cs = VK_NULL_HANDLE;
+    if (bc) {
+        c = &bc->v[((uint32_t)tid * 0x9e3779b1u ^ (uint32_t)sid * 0x85ebca6bu ^ (uint32_t)vk_ << 7) >> 7 & (VC - 1)];
+        tg = atomic_load_explicit(&g_tgen[tid], memory_order_acquire); sg = atomic_load_explicit(&g_sgen[sid], memory_order_acquire); ig = atomic_load_explicit(&g_img_gen, memory_order_acquire); rs = nr_res_scale();
+        if (c->v && c->tid == tid && c->sid == sid && c->kind == vk_ && c->tg == tg && c->sg == sg && c->ig == ig && c->scale == rs && (!N.tex_pool_n || tid < N.tex_pool_n)) {
+            x = c->x; int ok = x->uploaded && !x->pre_bytes && !(g_nr_sgsr_bind && x->scaled && x->sgsr_ok && x->twin_img);
+            if (ok && x->span && !x->gpu && reup_on()) { uint64_t now = nvn_dirty_now(); if (now != x->seen) { if (nvn_dirty_since_span(x->span, c->mem, c->size, x->stamp)) ok = 0; else x->seen = now; } }
+            if (ok && g_vc_check) { cv = c->v; cs = c->s; }
+            else if (ok) { nr_img_read(x); *smp = c->s; return c->v; } } }
     if (!tid || !treg_img(tid, &t, &v, &hv, &x)) return VK_NULL_HANDLE;
     if (!x || !x->img) return VK_NULL_HANDLE;
     nr_img_ready(x, &t);
-    if (g_nr_sgsr_bind && !storage && x->scaled && x->sgsr_ok && x->twin_img) x = x->twin_img;   // (DM_NR_SGSR: read through its upscaled twin)
+    if (g_nr_sgsr_bind && !storage && x->scaled && x->sgsr_ok && x->twin_img) { x = x->twin_img; c = NULL; }   // (DM_NR_SGSR: read through its upscaled twin)
     if (storage && !(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { NRED_ONCE(134, "a storage image over a texture made without the image flag (format %d): not bound", x->fmt); return VK_NULL_HANDLE; }
     if (storage) { nr_img_gpu_write(x); nr_img_overwritten(x); } else nr_img_read(x);   // (store bookkeeping, nr_exec.c)
     int fmt_n = hv && v.set_format ? v.format : t.d.format;
@@ -911,6 +957,9 @@ VkImageView nr_tex_view(int tid, const spv_res *r, int storage, VkSampler *smp, 
     if (storage) for (int i = 0; i < 4; i++) sw[i] = (uint8_t)(2 + i);   // (storage views take no swizzle)
     VkImageView view = nr_view_get(x, VT[vkind(r)], f, lvl, nl, lay, nlay, sw, asp);
     if (smp && !storage) *smp = nr_samp(sid, nr_fmt_is_int(f) || (asp & VK_IMAGE_ASPECT_STENCIL_BIT) || !fmt_linear(f));
+    if (cv) { uint64_t n = atomic_fetch_add(&g_vc_hits, 1) + 1; if ((view != cv || *smp != cs) && atomic_fetch_add(&g_vc_bad, 1) < 8) NLOG("[RED] bind cache: texture ID %d, sampler %d, kind %d differ from the long way", tid, sid, vk_);
+        if (n == 1000 || !(n % 1000000)) NLOG("bind cache: %llu hits checked, %llu differ", (unsigned long long)n, (unsigned long long)atomic_load(&g_vc_bad)); }
+    if (c && view && *smp && t.mem) *c = (vc_t){ tid, sid, vk_, tg, sg, ig, rs, x, view, *smp, t.mem, t.L.size };
     return view;
 }
 VkBufferView nr_tex_bview(int tid, int sclass) {
@@ -988,8 +1037,8 @@ static int res_remake(nr_img *x, float f, VkCommandBuffer cb, nr_img *pre) {   /
     pthread_mutex_lock(&g_tmu);
     nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem); atomic_fetch_sub(&g_img_bytes, x->bytes); x->bytes = n->bytes;
     for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
-    free(x->views); x->views = NULL; x->nviews = 0;
-    x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = n->scaled; x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin;
+    free(x->views); x->views = NULL; x->nviews = 0; gen_up(&g_img_gen);
+    x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = n->scaled; x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin; nr_img_touch(x);
     pthread_mutex_unlock(&g_tmu);
     free(n->views); free(n);
     return 1;
@@ -1007,9 +1056,9 @@ void nr_img_undrop(nr_img *x) {
     pthread_mutex_lock(&g_tmu);
     nr_grave_add(0, (uint64_t)(uintptr_t)x->img, (uint64_t)(uintptr_t)x->dmem); atomic_fetch_sub(&g_img_bytes, x->bytes); x->bytes = n->bytes;
     for (int i = 0; i < x->nviews; i++) if (x->views[i].v) nr_grave_add(1, (uint64_t)(uintptr_t)x->views[i].v, 0);
-    free(x->views); x->views = NULL; x->nviews = 0;
+    free(x->views); x->views = NULL; x->nviews = 0; gen_up(&g_img_gen);
     x->img = n->img; x->dmem = n->dmem; x->w = n->w; x->h = n->h; x->levels = n->levels; x->scaled = 0; x->drop = 0; x->nodrop = 1;
-    x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin; x->uploaded = 0; x->gpu = 0;
+    x->usage = n->usage; x->cflags = n->cflags; x->fixed = n->fixed; x->twin = n->twin; x->uploaded = 0; x->gpu = 0; nr_img_touch(x);
     pthread_mutex_unlock(&g_tmu);
     pthread_mutex_lock(&g_ndmu); if (g_nnodrop < 4096) g_nodrop[g_nnodrop++] = x->mem; pthread_mutex_unlock(&g_ndmu);
     free(n->views); free(n);
@@ -1072,6 +1121,7 @@ static const float RES_STEPS[] = { 1.0f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3
 static int shadow_half_mode(void) { static int m = -2; if (m == -2) { const char *e = getenv("DM_NR_SHADOW_HALF"); m = e && !strcmp(e, "auto") ? -1 : e && *e && atoi(e) ? 1 : 0; } return m; }
 int nr_shadow_half(void) { int m = shadow_half_mode(); return m >= 0 ? m : g_shadow_half; }   // (gr_exec.c: the shadow maps every other frame now)
 double nr_gpu_last_ms(void);
+int nr_res_limited(void) { return __atomic_load_n(&g_res_auto, __ATOMIC_RELAXED) && (g_shadow_half || (g_res_cur > 0 && g_res_cur < (res_host() > 0 ? res_host() : 1.0f) - 0.04f)); }   // (the automatic scale gave picture away for speed: android_main.c pace_frame keeps the clocks up)
 // The phone's heat narrows the budget (android_main.c heat_now, every 5 s: Android's headroom, 1.0 = throttling): a phone at 60-90 % of the budget never stepped
 //   down, and warmed into its clock caps over a long session. 1.0 = the whole budget
 static _Atomic float g_res_heat = 1.0f;

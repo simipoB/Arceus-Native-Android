@@ -64,6 +64,18 @@ static int qt_settings(int game, int tier, int sd8, struct qt_set *out) {
     out[n++] = (struct qt_set){ "DM_NR_LIGHT_SHADERS", "1" };
     return n;
 }
+// Legends: Arceus at 60 fps on a top Snapdragon 8 phone (sd8, tier top; fps: the start's DM_FPS_TARGET, 0 for Dynamic): the fence lag (nvn_frame.c DM_NVN_SYNC_LAG:
+//   the game's fence waits end a submission early, so CPU and GPU overlap instead of taking turns) and, where the 3D render scale slider is on Auto, 70 % with
+//   SGSR at the scale's boundary. Galaxy S26+ (8 Elite Gen 5) 12-23, standing at the camp: 60 fps without it ~50 fps and uneven (GPU 15 ms, CPU threads a third
+//   of a core each), with it a locked 600 frames in 10 s, 0 uneven, for 2.5 min (GPU 11.7 ms, 50 C); fields and battles not checked yet. Each only where unset
+static int qt_arc60_settings(int tier, int sd8, int fps, struct qt_set *out) {
+    int n = 0;
+    if (!sd8 || tier != QT_TOP) return 0;
+    out[n++] = (struct qt_set){ "DM_NVN_SYNC_LAG", "1" };   // (at every start since 12-24, 60 can be chosen while playing: nvn_frame.c leaves it out while the rate is 30)
+    if (fps >= 60) out[n++] = (struct qt_set){ "DM_RES_CAP", "0.70" };
+    out[n++] = (struct qt_set){ "DM_NR_SGSR", "1" };
+    return n;
+}
 // The native renderer's automatic resolution (nr_tex.c DM_NR_RES_SCALE=auto: down in steps while the GPU is over the frame's budget, back up to 100 % with room),
 //   every tier, with its floor by tier: top 75 %, mid 60 %, low 50 %. SGSR at the scale's boundary (DM_NR_SGSR=1, only does work while the scale is under 1) on
 //   top and mid; low keeps the plain filter (SGSR's extra passes, as the app's own scaler choice: SGSR on a mid or top GPU). Not when the player fixed a

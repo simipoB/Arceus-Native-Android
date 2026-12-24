@@ -71,3 +71,6 @@ vk_split_held	whole
 touch_menu	on
 touch_menu_build	a16802625e7826bf83b6f9708e475b91
 touch_menu_panes	0x260d7b0 0x260d9d8 0x260d8c8 0x260dd50 0x260e118 0x260d658
+# a loading screen's frames follow the display, not the game's 30 a second (hle_nvn.c DM_LOAD_PACE): the game's loads take a number of frames (~300 at a door: 10 s at
+# 30, #379), so its fades and spinner run faster and the door opens sooner. DM_LOAD_PACE=game: as before
+load_pace	display

@@ -690,7 +690,8 @@ HLE_FORCE("_ZN5movie7Decoder24ReleaseOutputBufferIndexEi", "movie decoder: relea
         return 0;
     }
     d->out[i].used = 0; d->out[i].pic = 0; d->out[i].rd = d->out[i].give = 0;
-    int queued = d->npend;
+    int queued = d->npend + d->avc_drain;   // (the end of an H.264 movie too: more pictures left in the phone's decoder than free slots wait for this one, and no packet comes any more to
+                                            //   hand them out; without it the last picture, which carries the end-of-stream flag, never came and the game waited for it at the credits' end)
     pthread_mutex_unlock(&d->mu);
     MD_TRACE(d, 13, "ReleaseOutputBufferIndex index %d (%d packets queued)", i, queued);
     if (queued) md_pump(d);

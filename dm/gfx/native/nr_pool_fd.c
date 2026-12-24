@@ -12,6 +12,7 @@
 // When the game frees the pool, nr_pool_fd_del gives the pages back as ordinary memory with the same content, in one step (pool_pages.h), then frees the GPU memory.
 // Switches (env.txt): DM_VK_NO_FDMAP=1 neither route; DM_VK_DMAHEAP=1 the heap route first, 0 never; DM_VK_NO_DMABUF=1 no dma-buf export (opaque fd only).
 #include "nr.h"
+#include "vk_quirks.h"   // (Q_HOST_IMPORT_OFF)
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ static const VkBufferUsageFlags POOL_USE = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK
 enum { RT_NONE, RT_EXPORT, RT_HEAP };
 static int g_route;                     // decided by nr_pool_fd_dev_exts, before the device exists
 static int g_proven;                    // a pool went through: later failures are that pool's alone
+static int g_exp_next;                  // the heap route was taken first where the driver exports a dma-buf too: that route if the first pool fails on the heap
 static VkExternalMemoryHandleTypeFlagBits g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 static int g_heapfd = -1; static const char *g_heapname;
 static PFN_vkGetMemoryFdKHR p_getfd;
@@ -77,9 +79,8 @@ void nr_pool_fd_dev_exts(const char **dext, uint32_t *n) {
     int has_fd = 0, has_dmabuf = 0, has_xmem = 0;
     for (uint32_t i = 0; i < ne; i++) { has_fd |= !strcmp(ep[i].extensionName, "VK_KHR_external_memory_fd"); has_dmabuf |= !strcmp(ep[i].extensionName, "VK_EXT_external_memory_dma_buf");
         has_xmem |= !strcmp(ep[i].extensionName, "VK_KHR_external_memory"); }
-    free(ep);
     int v10 = N.props.apiVersion < VK_API_VERSION_1_1;
-    if (!has_fd || (v10 && !has_xmem)) { NLOG("[RED] memory pools: no VK_KHR_external_memory_fd: no fd route (pools not drawn)"); return; }
+    if (!has_fd || (v10 && !has_xmem)) { free(ep); NLOG("[RED] memory pools: no VK_KHR_external_memory_fd: no fd route (pools not drawn)"); return; }
     if (env_is("DM_VK_NO_DMABUF", 1)) has_dmabuf = 0;
     // (a Vulkan 1.0 GPU: the KHR name, VK_KHR_external_memory_capabilities (nr_core.c enables it); the core name there is a 1.1 call it does not have)
     PFN_vkGetPhysicalDeviceExternalBufferProperties xbp = v10 ? NULL : (PFN_vkGetPhysicalDeviceExternalBufferProperties)nrv.vkGetInstanceProcAddr(N.inst, "vkGetPhysicalDeviceExternalBufferProperties");
@@ -93,15 +94,23 @@ void nr_pool_fd_dev_exts(const char **dext, uint32_t *n) {
         xbp(N.pd, &xi, &xp); feat[i] = xp.externalMemoryProperties.externalMemoryFeatures;
     }
     NLOG("memory pools: external buffer features: dma-buf %#x, opaque fd %#x", (unsigned)feat[0], (unsigned)feat[1]);
-    int heap_want = env_is("DM_VK_DMAHEAP", 1), heap_never = env_is("DM_VK_DMAHEAP", 0);
+    int heap_want = env_is("DM_VK_DMAHEAP", 1), heap_never = env_is("DM_VK_DMAHEAP", 0), heap_auto = 0;
     int exp_dmabuf = feat[0] & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT, exp_opaque = feat[1] & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
     int imp_dmabuf = has_dmabuf && (feat[0] & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+    // A Samsung GPU that lists host import (the Xclipse 940; nr_core.c leaves the import out there): the heap first, the route the older engine ran on that GPU
+    //   (Galar #385: 29,400 frames, no failed submission; the driver had crashed exporting its memory there), and the export only if the heap can not be had. The 530 / 540 list no import and stay on the export, which they play on (#473, Paldea #30)
+    if (nr_q(Q_HOST_IMPORT_OFF) && imp_dmabuf && !heap_want && !heap_never && !(getenv("DM_VK_DMAHEAP") && *getenv("DM_VK_DMAHEAP"))) {
+        int himp = 0; for (uint32_t i = 0; i < ne; i++) himp |= !strcmp(ep[i].extensionName, "VK_EXT_external_memory_host");
+        if (himp && (!access("/dev/dma_heap/system-uncached", R_OK) || !access("/dev/dma_heap/system", R_OK))) heap_want = heap_auto = 1;
+    }
+    free(ep);
     if (!heap_want && (exp_dmabuf || exp_opaque || !xbp)) {   // (no query at all, a 1.0 instance: the opaque fd, tried)
         g_route = RT_EXPORT; g_type = exp_dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     } else if (imp_dmabuf && !heap_never) {
         static const char *heaps[] = { "/dev/dma_heap/system-uncached", "/dev/dma_heap/system" };   // uncached first: the GPU sees the game's writes without cache upkeep
         for (int i = 0; i < 2 && g_heapfd < 0; i++) if ((g_heapfd = open(heaps[i], O_RDONLY | O_CLOEXEC)) >= 0) g_heapname = heaps[i];
-        if (g_heapfd >= 0) { g_route = RT_HEAP; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT; }
+        if (g_heapfd >= 0) { g_route = RT_HEAP; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT; g_exp_next = heap_auto && exp_dmabuf; }
+        else if (heap_auto && (exp_dmabuf || exp_opaque)) { g_route = RT_EXPORT; g_type = exp_dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT; }
         else NLOG("[RED] memory pools: the driver imports dma-bufs but no dma-buf heap opens (errno %d)", errno);
     } else if (has_dmabuf && !heap_want) {   // Mali lists no exportable buffer, and an export tried anyway worked on some: tried, it falls back by itself
         g_route = RT_EXPORT; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -191,7 +200,9 @@ fail:
     if (fd >= 0) close(fd);
     if (m) nrv.vkFreeMemory(N.dev, m, NULL);
     if (bf) nrv.vkDestroyBuffer(N.dev, bf, NULL);
-    if (!g_proven) { NLOG("[RED] memory pools: %s route failed on the first pool (%s; VkResult %d, errno %d): off for this run", g_route == RT_HEAP ? "the dma-buf heap" : "the export", why, r, err); g_route = RT_NONE; }
+    if (!g_proven) { NLOG("[RED] memory pools: %s route failed on the first pool (%s; VkResult %d, errno %d): %s", g_route == RT_HEAP ? "the dma-buf heap" : "the export", why, r, err, g_exp_next ? "the export tried" : "off for this run");
+        if (g_exp_next) { g_exp_next = 0; g_route = RT_EXPORT; pthread_mutex_unlock(&g_mu); return nr_pool_fd_add(mem, size, buf, dm, shift); }   // (Xclipse with host import: heap_auto above)
+        g_route = RT_NONE; }
     else NRED_ONCE(poolfd, "memory pool %p+%#llx: %s (VkResult %d, errno %d): this pool left as it is", mem, (unsigned long long)size, why, r, err);
     pthread_mutex_unlock(&g_mu);
     return 0;

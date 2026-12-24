@@ -910,3 +910,71 @@ Photo mode is not available for this game yet	O modo foto ainda não está dispo
 A free camera: the world pauses and the HUD goes. Left stick: fly. Right stick: look. ZR / ZL: up / down. R / L: tilt. D-pad up / down: zoom; left / right: speed. A: pause or play the world. X: HUD. Y: screenshot. Stick click: back to the game's view. B: leave. − and B on a controller; touch: the on-screen controls do the same.	Uma câmera livre: o mundo pausa e a interface some. Analógico esquerdo: voar. Analógico direito: olhar. ZR / ZL: subir / descer. R / L: inclinar. Direcional cima / baixo: zoom; esquerda / direita: velocidade. A: pausar ou retomar o mundo. X: interface. Y: captura de tela. Clicar um analógico: voltar à visão do jogo. B: sair. − e B num controle; toque: os controles na tela fazem o mesmo.
 Photo mode: sticks fly and look, A pauses or plays the world, Y takes a screenshot, B leaves	Modo foto: os analógicos voam e olham, A pausa ou retoma o mundo, Y tira uma captura, B sai
 Photo mode: sticks fly and look, Y takes a screenshot, B leaves. The world keeps moving at fixed 60 fps: choose 30 or Dynamic to pause it	Modo foto: os analógicos voam e olham, Y tira uma captura, B sai. A 60 fps fixos o mundo continua em movimento: escolha 30 ou Dinâmico para pausá-lo
+Measuring the phone's power…	Medindo a energia do telefone…
+This phone does not report its battery's charge: no goal.	Este telefone não informa a carga da bateria: sem meta.
+This phone does not report its battery's current: no measurement.	Este telefone não informa a corrente da bateria: sem medição.
+Turn off the phone's battery saver first: it slows the phone.	Desative primeiro a economia de bateria do telefone: ela deixa o telefone lento.
+%s left	restam %s
+30 fps after 2 minutes without a button or touch, your own frame rate again at the first input	30 fps após 2 minutos sem botão nem toque; a sua taxa volta na primeira ação
+30 fps	30 fps
+A copy of your save is made each time the game starts after you played, and every 20 minutes while you play once the game has saved. Put one back and the game uses it from the next start; your current save is kept as a backup too.	Uma cópia do seu save é feita sempre que o jogo inicia depois de você ter jogado, e a cada 20 minutos enquanto joga, assim que o jogo tiver salvado. Restaure uma e o jogo a usa a partir do próximo início; o save atual também fica guardado como cópia.
+A steady 30 fps, the 3D a little softer, the phone cooler and the battery longer	30 fps estáveis, o 3D um pouco mais suave, o telefone mais frio e mais bateria
+A steady 40 fps, the 3D drawn a little softer. Uses more battery	40 fps estáveis, o 3D um pouco mais suave. Gasta mais bateria
+About a minute and a half: runs each mode where you stand and measures the frame rate, late frames, power and heat, then says which one this phone holds. Walk around meanwhile. Your settings come back after it.	Cerca de um minuto e meio: roda cada modo onde você está e mede a taxa de quadros, os quadros atrasados, a energia e o calor, e depois diz qual este telefone aguenta. Ande por aí enquanto isso. Suas configurações voltam em seguida.
+Aiming sensitivity	Sensibilidade da mira
+Battery saver and a %d %% 3D scale	Economia de bateria e uma escala 3D de %d %%
+Battery saver on	Economia de bateria ativada
+Both	Ambos
+Custom	Personalizado
+Frame generation pictures	Imagens geradas
+Full 1080p always, at a steady 30 fps, with Smooth motion so it moves like 60	Sempre 1080p completos, a 30 fps estáveis, com Movimento suave para se mover como a 60
+Goal: %s more; %s.	Meta: mais %s; %s.
+Graphics was tested without its full picture, which needs a restart. For a full test: choose Graphics, restart the game, test again.	Gráficos foi testado sem a imagem completa, que precisa de um reinício. Para um teste completo: escolha Gráficos, reinicie o jogo e teste de novo.
+Gyro sensitivity	Sensibilidade do giroscópio
+Holds steady	Mantém-se estável
+How should the game run?	Como o jogo deve rodar?
+How the game runs	Como o jogo roda
+Invert camera	Inverter câmera
+Keep my settings	Manter minhas configurações
+Keeps the battery going for 2 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Faz a bateria durar 2 horas a partir de agora: Economia de bateria e depois uma escala 3D menor, só quando necessário; volta a subir quando há folga
+Keeps the battery going for 3 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Faz a bateria durar 3 horas a partir de agora: Economia de bateria e depois uma escala 3D menor, só quando necessário; volta a subir quando há folga
+Keeps the battery going for 4 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Faz a bateria durar 4 horas a partir de agora: Economia de bateria e depois uma escala 3D menor, só quando necessário; volta a subir quando há folga
+Keeps the battery going for an hour from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Faz a bateria durar uma hora a partir de agora: Economia de bateria e depois uma escala 3D menor, só quando necessário; volta a subir quando há folga
+Left / right	Esquerda / direita
+Left / right: push left to look right	Esquerda / direita: empurre para a esquerda para olhar para a direita
+Look	Olhar
+Look: drag anywhere and the view turns with your finger, exactly as far as it moves. Throw with the throw button	Olhar: arraste em qualquer lugar e a visão gira com o dedo, exatamente o quanto ele se move. Arremesse com o botão de arremessar
+Measured here: %s of %s fps, %s %% late	Medido aqui: %s de %s fps, %s %% atrasados
+No change	Sem alteração
+No change: always your own frame rate	Sem alteração: sempre a sua taxa de quadros
+Not measured: loading screens came in between	Não medido: houve telas de carregamento no meio
+Not possible with the older engine	Não é possível com o motor antigo
+Not steady	Instável
+Nothing changes	Nada muda
+Now %.1f W	Agora %.1f W
+Off: your own Power and 3D render scale, always	Desativado: sempre a sua própria Energia e escala de renderização 3D
+On the charger: the goal waits, nothing is held back.	No carregador: a meta espera e nada é limitado.
+Part of it applies from the next start: restart the game	Uma parte vale a partir do próximo início: reinicie o jogo
+Play for %s: %s to last	Jogar por %s: precisa durar %s
+Play for %s: room to spare, %s	Jogar por %s: há folga, %s
+Play for	Jogar por
+Play for: the time is up, your own settings are back	Jogar por: o tempo acabou, suas configurações voltaram
+Recommended for this phone: %s	Recomendado para este telefone: %s
+Steady, but without the full picture	Estável, mas sem a imagem completa
+Test this phone	Testar este telefone
+Testing this phone: %s, %s of %s. Keep walking around	Testando este telefone: %s, %s de %s. Continue andando
+The best picture this phone holds, at a steady 30 fps	A melhor imagem que este telefone aguenta, a 30 fps estáveis
+The phone was warm during this test. Cool, it may hold more: test again later.	O telefone estava quente durante este teste. Frio, talvez aguente mais: teste de novo mais tarde.
+This cannot be measured on this phone: it does not report when a frame is shown. Your settings are unchanged.	Isso não pode ser medido neste telefone: ele não informa quando um quadro é mostrado. Suas configurações não mudaram.
+This phone, measured	Este telefone, medido
+Up / down	Cima / baixo
+Up / down: push up to look down	Cima / baixo: empurre para cima para olhar para baixo
+Up to 60 fps, the 3D drawn a little softer. Uses the most battery	Até 60 fps, o 3D um pouco mais suave. É o que mais gasta bateria
+Use %s	Usar %s
+Vibration strength	Intensidade da vibração
+When nobody plays	Quando ninguém joga
+Your own mix of the settings below	A sua própria combinação das configurações abaixo
+ZeroFG: frame generation that comes with the app (no Lossless.dll needed); Vulkan 1.3 GPUs	ZeroFG: geração de quadros que vem com o app (sem Lossless.dll); GPUs com Vulkan 1.3
+about %s left	restam cerca de %s
+charging	carregando
+your own settings	suas próprias configurações

@@ -75,6 +75,7 @@ static void *dupx(const void *src, size_t n) { if (!src || !n) return NULL; void
 typedef struct { VkCommandPool pool; uint32_t epoch; VkCommandBuffer *cbs; int n, cap, used; } wpool;
 static wpool g_wp[MAXW + 1][MAXSLOT];   // (index MAXW: the replay thread's own, for the chunks it records while waiting at a submission's end)
 static void replay(VkCommandBuffer cb, chunk *c);
+static PFN_vkCmdSetFragmentShadingRateKHR g_fsr_real; static void fsr_set(VkCommandBuffer cb, uint32_t px);   // (the shading rate: below, by replay)
 static VkCommandBuffer wcb_get(int w, int slot) {
     wpool *p = &g_wp[w][slot]; uint32_t ep = atomic_load(&g_slot_epoch[slot]);
     if (!p->pool) { VkCommandPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = N.qf };
@@ -89,7 +90,7 @@ static VkCommandBuffer wcb_get(int w, int slot) {
 static void record(int w, chunk *c) {   // (a chunk taken off the queue: into a command buffer of w's pool for its slot)
     VkCommandBuffer cb = c->slot >= 0 ? wcb_get(w, c->slot) : VK_NULL_HANDLE;
     if (cb) { VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        R.vkBeginCommandBuffer(cb, &bi); replay(cb, c); R.vkEndCommandBuffer(cb); }
+        R.vkBeginCommandBuffer(cb, &bi); if (g_fsr_real) fsr_set(cb, 1); replay(cb, c); R.vkEndCommandBuffer(cb); }
     else NRED_ONCE(300, "DM_NR_MT: a worker had no command buffer: a chunk of the frame's commands left out");
     blk_put_list(c->first); c->first = c->cur = NULL; c->real = cb;
     pthread_mutex_lock(&g_mu); atomic_store(&c->done, 1); pthread_cond_broadcast(&g_dcv); pthread_mutex_unlock(&g_mu);
@@ -127,7 +128,7 @@ void nr_mt_slot_begin(int slot) { if (slot >= 0 && slot < MAXSLOT) { g_slot = sl
 
 // ---------- Wrappers: a record per call on VCB ----------
 enum { O_RQP = 1, O_TS, O_BR, O_ER, O_PC, O_BP, O_BDS, O_BIB, O_BVB, O_D, O_DI, O_DIN, O_DIIN, O_DINC, O_DIINC, O_DS, O_DSIN, O_PB, O_CB, O_CBI, O_CI, O_CIB,
-       O_BLIT, O_RES, O_FILL, O_UPD, O_CLA, O_CCI, O_CDS, O_VP, O_SC, O_DB, O_BC, O_SCM, O_SWM, O_SR, O_BRP, O_ERP, O_PDS, O_EXE };
+       O_BLIT, O_RES, O_FILL, O_UPD, O_CLA, O_CCI, O_CDS, O_VP, O_SC, O_DB, O_BC, O_SCM, O_SWM, O_SR, O_BRP, O_ERP, O_PDS, O_EXE, O_FSR };
 #define PASS(fn, ...) do { if (cb != VCB) { R.fn(cb, __VA_ARGS__); return; } } while (0)
 #define PASS0(fn) do { if (cb != VCB) { R.fn(cb); return; } } while (0)
 
@@ -262,6 +263,11 @@ static VKAPI_ATTR void VKAPI_CALL w_exe(VkCommandBuffer cb, uint32_t n, const Vk
     a_exe *x = rec(O_EXE, sizeof *x, A16(n * sizeof *c)); if (!x) return; *x = (a_exe){ n, NULL }; x->c = dupx(c, n * sizeof *c); g_cur->weight += n; }
 PFN_vkCmdExecuteCommands nr_mt_exec_fn(PFN_vkCmdExecuteCommands real) { if (!g_nr_mt || !real) return real; g_exec_real = real; return w_exe; }
 
+// the fragment shading rate (N.vrs, nr_vrs_set): a record on the stand-in; each chunk's command buffer begins at 1x1 (a new command buffer has no dynamic state, and
+//   the game's pipelines take the rate as one), and chunks are cut only after a pass ends, where gr has set 1x1 again, so a pass's 2x2 never reaches another chunk
+void nr_mt_fsr_fn(PFN_vkCmdSetFragmentShadingRateKHR f) { g_fsr_real = f; }
+static void fsr_set(VkCommandBuffer cb, uint32_t px) { VkExtent2D e = { px, px }; VkFragmentShadingRateCombinerOpKHR ops[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR }; g_fsr_real(cb, &e, ops); }
+int nr_mt_fsr(VkCommandBuffer cb, uint32_t px) { if (!g_nr_mt || cb != VCB) return 0; a_st *x = rec(O_FSR, sizeof *x, 0); if (x) *x = (a_st){ 0, px }; return 1; }
 static void replay(VkCommandBuffer cb, chunk *c) {
     static long tlo = -2, thi; if (tlo == -2) { const char *e = getenv("DM_NR_MT_TRACE"); tlo = -1; if (e) { tlo = atol(e); const char *d = strchr(e, '-'); thi = d ? atol(d + 1) : tlo; } }   // (DM_NR_MT_TRACE=lo-hi: those chunks' records logged)
     int tr = tlo >= 0 && c->idx >= tlo && c->idx <= thi; uint32_t ri = 0;
@@ -310,6 +316,7 @@ static void replay(VkCommandBuffer cb, chunk *c) {
             case O_ERP: R.vkCmdEndRenderPass(cb); break;
             case O_PDS: { const a_pds *x = p; R.vkCmdPushDescriptorSetKHR(cb, x->bp, x->l, x->set, x->n, x->w); break; }
             case O_EXE: { const a_exe *x = p; g_exec_real(cb, x->n, x->c); break; }
+            case O_FSR: { const a_st *x = p; if (g_fsr_real) fsr_set(cb, x->v); break; }
             default: NRED_ONCE(304, "DM_NR_MT: an unknown record (%u) in the stream", h->op); return;
             }
         }

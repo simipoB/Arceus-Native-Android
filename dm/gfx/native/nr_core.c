@@ -48,6 +48,7 @@ nr_vkfn nrv;
 nr_dev N;
 nr_sub *g_nr_sub;
 uint32_t g_nr_cbgen, g_nr_subgen;
+static PFN_vkCmdSetFragmentShadingRateKHR g_vrs_fn;   // (N.vrs: nr_vrs_set)
 
 void nr_log(const char *fmt, ...) {
     char b[2048]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
@@ -173,7 +174,7 @@ static void init_dev(void) {
     for (uint32_t i = 0; i < nq; i++) if ((qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { N.qf = i; break; }
     uint32_t ne = 0; nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); nrv.vkEnumerateDeviceExtensionProperties(N.pd, NULL, &ne, ep);
-    const char *dext[24]; uint32_t nde = 0;
+    const char *dext[36]; uint32_t nde = 0;
     int dynr13 = N.props.apiVersion >= VK_API_VERSION_1_3, dynr_ext = 0;
     if (!dynr13) { if ((dynr_ext = has_ext(ep, ne, "VK_KHR_dynamic_rendering") && has_ext(ep, ne, "VK_KHR_depth_stencil_resolve") && has_ext(ep, ne, "VK_KHR_create_renderpass2")))
                        { dext[nde++] = "VK_KHR_dynamic_rendering"; dext[nde++] = "VK_KHR_depth_stencil_resolve"; dext[nde++] = "VK_KHR_create_renderpass2"; }
@@ -182,21 +183,41 @@ static void init_dev(void) {
     dext[nde++] = "VK_KHR_swapchain";
     if ((N.dtiming = has_ext(ep, ne, "VK_GOOGLE_display_timing"))) dext[nde++] = "VK_GOOGLE_display_timing";
 #endif
-    if ((N.host_import = has_ext(ep, ne, "VK_EXT_external_memory_host") && !getenv("DM_NR_NO_HOST_IMPORT"))) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
+    // The game's pools imported as host memory: not on Samsung's Xclipse (vk_quirks.h Q_HOST_IMPORT_OFF, the older engine's rule since #39, which the native renderer
+    //   never applied): the import pins every pool for every submission, and that driver refuses it a few frames into play (vkQueueSubmit
+    //   VK_ERROR_OUT_OF_HOST_MEMORY, then a submission that never finishes: Arceus #199, Xclipse 940, 656 MB of pools imported at frame 10; Galar #463 #470 end the
+    //   same way on that GPU). The Xclipse 530 / 540 list no import and play on the fd routes. DM_VK_HOST_IMPORT=1 forces it, DM_NR_NO_HOST_IMPORT=1 turns it off anywhere
+    int himp = has_ext(ep, ne, "VK_EXT_external_memory_host") && !getenv("DM_NR_NO_HOST_IMPORT");
+    if (himp && nr_q(Q_HOST_IMPORT_OFF)) {
+        const char *e = getenv("DM_VK_HOST_IMPORT"); int force = e && atoi(e) == 1;
+        nr_qnote(Q_HOST_IMPORT_OFF, !force, e != NULL);
+        if (!force) { himp = 0; NLOG("memory pools: host import off (Samsung Xclipse, #39, Arceus #199): the fd routes back the pools (DM_VK_HOST_IMPORT=1 forces it)"); }
+    }
+    if ((N.host_import = himp)) { dext[nde++] = "VK_EXT_external_memory_host"; if (N.props.apiVersion < VK_API_VERSION_1_1) dext[nde++] = "VK_KHR_external_memory"; }
     int drawp_ext = N.props.apiVersion < VK_API_VERSION_1_1 && has_ext(ep, ne, "VK_KHR_shader_draw_parameters"); if (drawp_ext) dext[nde++] = "VK_KHR_shader_draw_parameters";
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
     if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
     if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
     // store op NONE (gr_vk.c: an attachment a pass writes nothing into is not written back): core in Vulkan 1.3, else one of its extensions; Qualcomm's own covers render passes only
-    if (N.props.apiVersion >= VK_API_VERSION_1_3) N.store_none = 1;
-    else if (has_ext(ep, ne, "VK_KHR_load_store_op_none")) { N.store_none = 1; dext[nde++] = "VK_KHR_load_store_op_none"; }
-    else if (has_ext(ep, ne, "VK_EXT_load_store_op_none")) { N.store_none = 1; dext[nde++] = "VK_EXT_load_store_op_none"; }
+    //   load op NONE (gr_vk.c load_none_on) is the extensions' alone on 1.3: enabled there too where listed (DM_GR_LOAD_NONE: 0 never, 1 any GPU, unset Qualcomm's)
+    const char *lne = getenv("DM_GR_LOAD_NONE"); int lnw = lne && *lne ? strcmp(lne, "0") != 0 : N.props.vendorID == 0x5143;
+    const char *lnx = has_ext(ep, ne, "VK_KHR_load_store_op_none") ? "VK_KHR_load_store_op_none" : has_ext(ep, ne, "VK_EXT_load_store_op_none") ? "VK_EXT_load_store_op_none" : NULL;
+    if (N.props.apiVersion >= VK_API_VERSION_1_3) { N.store_none = 1; if (lnw && lnx) { N.load_none = 1; dext[nde++] = lnx; } }
+    else if (lnx) { N.store_none = 1; N.load_none = lnw; dext[nde++] = lnx; }
     else if (has_ext(ep, ne, "VK_QCOM_render_pass_store_ops")) { N.store_none = 2; dext[nde++] = "VK_QCOM_render_pass_store_ops"; }
     if ((N.divisor = has_ext(ep, ne, "VK_EXT_vertex_attribute_divisor"))) dext[nde++] = "VK_EXT_vertex_attribute_divisor";
     { const char *e = getenv("DM_NR_PUSH"); if ((N.maxpush = has_ext(ep, ne, "VK_KHR_push_descriptor") && !(e && !strcmp(e, "0")))) dext[nde++] = "VK_KHR_push_descriptor"; }
     // Float controls (the Switch's float rules kept by the driver, nr_shader.c spv_norm): core in 1.2, an extension on 1.1 (Mali-G52 / G72 / G76 phones list it there)
     int fctl_ext = N.props.apiVersion >= VK_API_VERSION_1_1 && N.props.apiVersion < VK_API_VERSION_1_2 && has_ext(ep, ne, "VK_KHR_shader_float_controls");
     if (fctl_ext) dext[nde++] = "VK_KHR_shader_float_controls";
+    // the GPU clock floor through Qualcomm's own driver (VK_QCOM_queue_perf_hint, nr_gpufloor.c nr_gpu_hint_*): only on Qualcomm's GPUs; DM_NR_GPU_HINT=0 leaves it out
+    int ph_ext = N.props.vendorID == 0x5143 && has_ext(ep, ne, "VK_QCOM_queue_perf_hint") && !(getenv("DM_NR_GPU_HINT") && !strcmp(getenv("DM_NR_GPU_HINT"), "0"));
+    if (ph_ext) dext[nde++] = "VK_QCOM_queue_perf_hint";
+    // the fragment shading rate per pass (VK_KHR_fragment_shading_rate, its pipeline rate only; gr_vk.c vrs_*, 12-22): Vulkan 1.2 and up, not on Mali (not supported
+    //   for now); with DM_NR_MT the call is a record the workers make (nr_mt_fsr). DM_GR_VRS=0 leaves it out, and the device and its pipelines are made as before
+    int vrs_ext = N.props.apiVersion >= VK_API_VERSION_1_2 && N.props.vendorID != 0x13B5 && has_ext(ep, ne, "VK_KHR_fragment_shading_rate")
+                  && !(getenv("DM_GR_VRS") && !strcmp(getenv("DM_GR_VRS"), "0"));
+    if (vrs_ext) dext[nde++] = "VK_KHR_fragment_shading_rate";
     free(ep);
     if (!N.host_import) nr_pool_fd_dev_exts(dext, &nde);   // (phones: GPU memory mapped over the pools, nr_pool_fd.c)
     // features: everything the device has, as queried (the game was made for a GPU that has it all)
@@ -220,6 +241,10 @@ static void init_dev(void) {
     if (N.clip_control) CHAIN(fdc);
     if (N.custom_border) CHAIN(fcb);
     if (N.divisor) CHAIN(fvd);
+    struct { VkStructureType sType; void *pNext; VkBool32 queuePerfHint; } fph = { (VkStructureType)1000302001, NULL, VK_FALSE };   // (VkPhysicalDeviceQueuePerfHintFeaturesQCOM: not in the NDK's headers yet)
+    if (ph_ext) CHAIN(fph);
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR ffsr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+    if (vrs_ext) CHAIN(ffsr);
     int have_f2 = nrv.vkGetPhysicalDeviceFeatures2 != NULL;
     if (have_f2) nrv.vkGetPhysicalDeviceFeatures2(N.pd, &f2);
     else {   // (a Vulkan 1.0 driver without VK_KHR_get_physical_device_properties2: core features, and no extension that needs a feature structure)
@@ -232,6 +257,7 @@ static void init_dev(void) {
     f12.descriptorBindingUniformBufferUpdateAfterBind = f12.descriptorBindingStorageBufferUpdateAfterBind = f12.descriptorBindingUniformTexelBufferUpdateAfterBind =
         f12.descriptorBindingStorageTexelBufferUpdateAfterBind = f12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
     N.dynren = dynr13 ? f13.dynamicRendering : dynr_ext && fdr.dynamicRendering;
+    ffsr.primitiveFragmentShadingRate = ffsr.attachmentFragmentShadingRate = VK_FALSE; N.vrs = vrs_ext && have_f2 && ffsr.pipelineFragmentShadingRate;   // (the pipeline rate alone: no rate image, no per-primitive rate)
     { int dp = N.props.apiVersion >= VK_API_VERSION_1_2 ? f11.shaderDrawParameters : N.props.apiVersion >= VK_API_VERSION_1_1 ? fdp.shaderDrawParameters : drawp_ext;
       if (!dp) NLOG("[RED] no shader draw parameters on this GPU (VK_KHR_shader_draw_parameters / shaderDrawParameters): the shaders that read the base vertex or instance are not valid here"); }
     N.mdic = N.props.apiVersion >= VK_API_VERSION_1_2 && f12.drawIndirectCount;
@@ -251,7 +277,7 @@ static void init_dev(void) {
     // Two queues of the family where it has them: presents go on the second (nr_queue_present), so vkQueuePresentKHR blocking in the window system (Android's
     //   queueBuffer with the FIFO full, a vsync or more) no longer holds the lock every vkQueueSubmit takes: in Scarlet the game then waited 47 ms a frame on fences
     //   for work its GPU did in 18-20 (12-02, phone). DM_NR_PRESENT_QUEUE=0: one queue as before
-    float prio[2] = { 1, 1 };
+    float prio[3] = { 1, 1, 1 };
     //   Not on Mali unless DM_NR_PRESENT_QUEUE=1: Arm's driver fails the present on the second queue (QueueSignalReleaseImageANDROID returns VK_TIMEOUT), Android
     //   then drops the swapchain, and it was made again every few frames: 40 fps fell to an uneven 30 and the picture froze (Galar #439, Mali-G615, 12-12).
     //   The older engine always presented on its one queue and ran on that phone
@@ -259,7 +285,8 @@ static void init_dev(void) {
     //   12-12). The gain was measured on Adreno only, so the second queue is Qualcomm's alone (Adreno, Turnip); every other GPU presents on the one queue, as the older engine
     int two_q = qp[N.qf].queueCount >= 2, mali_q = N.props.vendorID != 0x5143;   // (mali_q: "not a GPU the second queue was measured on")
     { const char *e = getenv("DM_NR_PRESENT_QUEUE"); if (e && !strcmp(e, "0")) two_q = 0; else if (mali_q && !(e && !strcmp(e, "1"))) two_q = 0; else mali_q = 0; }
-    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = two_q ? 2 : 1, .pQueuePriorities = prio };
+    uint32_t nqc = two_q ? 2 : 1;
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = N.qf, .queueCount = nqc, .pQueuePriorities = prio };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = nde, .ppEnabledExtensionNames = dext };
     if (!have_f2) { dci.pNext = NULL; dci.pEnabledFeatures = &f2.features; }   // (features the 1.0 way)
     { extern void nr_test_device_info(VkDeviceCreateInfo *ci) __attribute__((weak)); if (nr_test_device_info) nr_test_device_info(&dci); }   // (PC tests only: golden_play.c's SIMGAP filter)
@@ -271,6 +298,7 @@ static void init_dev(void) {
     if (!nrv.vkCmdBeginRendering) { nrv.vkCmdBeginRendering = (PFN_vkCmdBeginRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdBeginRenderingKHR"); nrv.vkCmdEndRendering = (PFN_vkCmdEndRendering)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdEndRenderingKHR"); }
     if (N.dynren && (!nrv.vkCmdBeginRendering || !nrv.vkCmdEndRendering)) { NLOG("[RED] dynamic rendering on, but the driver gave no vkCmdBeginRendering: render passes for every pass"); N.dynren = 0; }   // (#179: never a call through NULL)
     nrv.vkGetDeviceQueue(N.dev, N.qf, 0, &N.q); N.qpres = N.q;
+    { void nr_gpu_hint_init(void *fn, int ext, int feat); nr_gpu_hint_init(ph_ext && fph.queuePerfHint ? (void *)nrv.vkGetDeviceProcAddr(N.dev, "vkQueueSetPerfHintQCOM") : NULL, ph_ext, fph.queuePerfHint); }
     // a driver package that libadrenotools did not load (it hands over the phone's own driver without a word) or that is not the package's kind: said, and this start
     //   goes on as one on the phone's own driver (vk_driver_open.h vkdrv_pkg_wrong / vkdrv_not_loaded, as the older engine's pkg_check). Always logged with a package
     if (g_vk_custom) { const char *lib = NULL, *wrong = vkdrv_pkg_wrong((const void *)nrv.vkCreateGraphicsPipelines, nr_driver_id(), &lib);
@@ -280,6 +308,9 @@ static void init_dev(void) {
                                             N.props.deviceName, nr_driver_id(), N.props.driverVersion);
             NLOG("[RED] %s", t); g_vk_custom = 0; vkdrv_not_loaded(t); { extern void nr_quirk_stock(void); nr_quirk_stock(); } } }
     if (two_q) nrv.vkGetDeviceQueue(N.dev, N.qf, 1, &N.qpres);
+    if (N.vrs && !(g_vrs_fn = (PFN_vkCmdSetFragmentShadingRateKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdSetFragmentShadingRateKHR"))) N.vrs = 0;
+    if (N.vrs) nr_mt_fsr_fn(g_vrs_fn);
+    NLOG("shading rate: %s", N.vrs ? "per pass (VK_KHR_fragment_shading_rate: the game's pipelines take it as dynamic state; DM_GR_VRS=0 leaves it out)" : vrs_ext ? "[RED] the extension without its pipeline rate: every pixel shaded" : "every pixel shaded (no VK_KHR_fragment_shading_rate, Mali, DM_NR_MT or DM_GR_VRS=0)");
     NLOG("presents: %s", N.qpres != N.q ? "a queue of their own" : qp[N.qf].queueCount < 2 ? "the one queue (the family has one)" : mali_q ? "the one queue (not Adreno: Mali and Xclipse fail presents on a second queue, #439, Arceus #199; DM_NR_PRESENT_QUEUE=1: two)" : "the one queue (DM_NR_PRESENT_QUEUE=0)");
     if (N.maxpush && !nrv.vkGetPhysicalDeviceProperties2) N.maxpush = 0;   // (no properties 2: its limit can not be read, so no push descriptors)
     if (N.maxpush) { VkPhysicalDevicePushDescriptorPropertiesKHR pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
@@ -673,9 +704,10 @@ static void fence_time_push(uint64_t frame) {
     FT.frame[k] = frame; FT.sub_ns[k] = t; FT.head = (k + 1) % FT_N; FT.n++; pthread_cond_signal(&FT.cv);
     pthread_mutex_unlock(&FT.mu);
 }
-// ---------- DM_NR_PASSGPU=1: each pass's GPU time, summed by its place in the submission; every 300 submissions the costliest passes ----------
+// ---------- DM_NR_PASSGPU=1: the GPU time of each pass and each compute dispatch of the game, a frame; every 300 frames the costliest. A pass is known by what it is
+//   (size, formats, and which of that kind in the frame: "#2"), not by its place in a submission: a frame goes out in several (DM_NR_SPLIT) ----------
 static int passgpu_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PASSGPU"); v = e && strcmp(e, "0") && N.props.limits.timestampPeriod > 0; } return v; }
-static struct { double sum; uint32_t n, w, h, cf, df, draws; } g_pt[256]; static int g_pt_subs;
+static struct { double sum; uint32_t n, w, h, cf, df, draws, comp, nth; } g_pt[256]; static int g_pt_n, g_pt_frames, g_pt_left; static uint64_t g_pt_frame = UINT64_MAX; static uint32_t g_pt_seen[256];
 // ---------- A lost device (VK_ERROR_DEVICE_LOST, the GPU hung or faulted): the run ends here, as the older engine's does (nvn_vk.c VDIE), with the last passes
 //   recorded in the log and "crashed" for the next start (android_main.c boot_state: the safe-start offers, the crash report). Carrying on with a lost device left
 //   a frozen or black game and nothing in the report (26 open reports, 11-24 .. 12-09). The last 32 passes begun are kept (a few stores each pass) ----------
@@ -803,27 +835,47 @@ void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, u
     if (!s->pq) { VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 512 }; if (nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->pq)) return; }
     if (s->npq == 0) nrv.vkCmdResetQueryPool(cb, s->pq, 0, 512);
     if (s->npq >= 256) return;
-    s->pl[s->npq].w = w; s->pl[s->npq].h = h; s->pl[s->npq].cf = cf; s->pl[s->npq].df = df;
+    s->pl[s->npq].w = w; s->pl[s->npq].h = h; s->pl[s->npq].cf = cf; s->pl[s->npq].df = df; s->pl[s->npq].comp = 0;
     nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2); s->pq_open = 1;
 }
 void nr_pass_ts_end(VkCommandBuffer cb, uint32_t draws) {
     nr_sub *s = g_nr_sub; if (!s || !s->pq || !s->pq_open || s->npq >= 256) return;
     nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2 + 1); s->pl[s->npq].draws = draws; s->npq++; s->pq_open = 0;
 }
+// A compute dispatch between full barriers (gr_vk_dispatch): from the end of all work before it to its own end. One recorded while a pass is held open
+// (DM_GR_HOIST) runs before that pass and is inside its time already: 0, no end to write
+int nr_comp_ts_begin(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z, uint32_t prog) {
+    nr_sub *s = g_nr_sub; if (!s || !passgpu_on() || s->pq_open) return 0;
+    if (!s->pq) { VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 512 }; if (nrv.vkCreateQueryPool(N.dev, &qi, NULL, &s->pq)) return 0; }
+    if (s->npq == 0) nrv.vkCmdResetQueryPool(cb, s->pq, 0, 512);
+    if (s->npq >= 256) return 0;
+    s->pl[s->npq].w = x; s->pl[s->npq].h = y; s->pl[s->npq].cf = prog; s->pl[s->npq].df = z; s->pl[s->npq].comp = 1;
+    nrv.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->pq, (uint32_t)s->npq * 2); s->pq_open = 1; return 1;
+}
 static int ptcmp(const void *a, const void *b) { double x = g_pt[*(const int *)a].sum, y = g_pt[*(const int *)b].sum; return x < y ? 1 : x > y ? -1 : 0; }
+static void pass_report(void) {
+    int idx[256], m = g_pt_n; double all = 0, comp = 0; for (int i = 0; i < m; i++) { idx[i] = i; all += g_pt[i].sum; if (g_pt[i].comp) comp += g_pt[i].sum; }
+    double fr = g_pt_frames; qsort(idx, (size_t)m, sizeof *idx, ptcmp);
+    NLOG("pass GPU times over %d frames: %d kinds, %.2f ms a frame (%.2f of it compute)%s; the costliest:", g_pt_frames, m, all / fr, comp / fr, g_pt_left ? ", some left out" : "");
+    for (int k = 0; k < m && k < 24; k++) { int i = idx[k]; double ms = g_pt[i].sum / fr, per = g_pt[i].n / fr;
+        if (g_pt[i].comp) NLOG("   %.2f ms: compute %08x #%u (%ux%ux%u groups, in %.2f of the frames)", ms, g_pt[i].cf, g_pt[i].nth + 1, g_pt[i].w, g_pt[i].h, g_pt[i].df, per);
+        else NLOG("   %.2f ms: pass %ux%u colour %u depth %u #%u (%.0f draws, in %.2f of the frames)", ms, g_pt[i].w, g_pt[i].h, g_pt[i].cf, g_pt[i].df, g_pt[i].nth + 1, (double)g_pt[i].draws / g_pt[i].n, per); }
+    memset(g_pt, 0, sizeof g_pt); g_pt_n = g_pt_frames = g_pt_left = 0;
+}
 static void pass_time(nr_sub *s) {
     if (!s->pq || !s->npq) return;
-    uint64_t t[512]; int n = s->npq; s->npq = 0;
+    uint64_t t[512]; int n = s->npq; s->npq = 0; s->pq_open = 0;
     if (nrv.vkGetQueryPoolResults(N.dev, s->pq, 0, (uint32_t)n * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) return;
-    for (int i = 0; i < n; i++) { double ms = (double)(t[2 * i + 1] - t[2 * i]) * N.props.limits.timestampPeriod / 1e6; if (ms < 0 || ms > 1000) continue;
-        g_pt[i].sum += ms; g_pt[i].n++; g_pt[i].w = s->pl[i].w; g_pt[i].h = s->pl[i].h; g_pt[i].cf = s->pl[i].cf; g_pt[i].df = s->pl[i].df; g_pt[i].draws = s->pl[i].draws; }
-    if (++g_pt_subs < 300) return;
-    int idx[256], m = 0; double all = 0; for (int i = 0; i < 256; i++) if (g_pt[i].n) { idx[m++] = i; all += g_pt[i].sum / g_pt_subs; }
-    qsort(idx, (size_t)m, sizeof *idx, ptcmp);
-    NLOG("pass GPU times over %d submissions: %d passes, %.2f ms a submission in passes; the costliest:", g_pt_subs, m, all);
-    for (int k = 0; k < m && k < 12; k++) { int i = idx[k];
-        NLOG("   pass %3d: %.2f ms (%ux%u colour %u depth %u, %u draws)", i, g_pt[i].sum / g_pt_subs, g_pt[i].w, g_pt[i].h, g_pt[i].cf, g_pt[i].df, g_pt[i].draws); }
-    memset(g_pt, 0, sizeof g_pt); g_pt_subs = 0;
+    if (s->frame != g_pt_frame) { if (g_pt_frames >= 300) pass_report(); g_pt_frame = s->frame; g_pt_frames++; memset(g_pt_seen, 0, sizeof g_pt_seen); }
+    for (int i = 0; i < n; i++) { double ms = (double)(t[2 * i + 1] - t[2 * i]) * N.props.limits.timestampPeriod / 1e6;
+        #define PT_IS(e) (g_pt[e].comp == s->pl[i].comp && g_pt[e].w == s->pl[i].w && g_pt[e].h == s->pl[i].h && g_pt[e].cf == s->pl[i].cf && g_pt[e].df == s->pl[i].df)
+        // (the first entry of a kind counts how many of it this frame has had; the nth has its own entry)
+        int first = -1, e = -1; uint32_t nth = 0;
+        for (int k = 0; k < g_pt_n; k++) if (PT_IS(k)) { if (first < 0) { first = k; nth = g_pt_seen[k]++; } if (g_pt[k].nth == nth) { e = k; break; } }
+        if (e < 0) { if (g_pt_n >= 256) { g_pt_left = 1; continue; } e = g_pt_n++; g_pt[e].w = s->pl[i].w; g_pt[e].h = s->pl[i].h; g_pt[e].cf = s->pl[i].cf; g_pt[e].df = s->pl[i].df; g_pt[e].comp = s->pl[i].comp; g_pt[e].nth = nth; g_pt_seen[e] = first < 0; }
+        #undef PT_IS
+        if (ms < 0 || ms > 1000) continue;
+        g_pt[e].sum += ms; g_pt[e].n++; g_pt[e].draws += s->pl[i].comp ? 0 : s->pl[i].draws; }
 }
 // ---------- Counter reports with the GPU's own time, as the older engine writes them (nvn_vk.c report_ts_*): Game Freak's engines time their GPU work by the reports
 // around it and lower their own 3D render scale when it runs long (Legends: Arceus up to 0.8 x 0.7, Sword / Shield 0.8). A report's time is the submission's completion
@@ -915,9 +967,15 @@ VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l) {
         s->ndp++;
     }
 }
+void nr_vrs_set(VkCommandBuffer cb, uint32_t px) {
+    if (!N.vrs || !cb || !g_vrs_fn) return;
+    if (nr_mt_fsr(cb, px)) return;   // (DM_NR_MT's stand-in: recorded, made by the worker)
+    VkExtent2D e = { px, px }; VkFragmentShadingRateCombinerOpKHR ops[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+    g_vrs_fn(cb, &e, ops);
+}
 VkCommandBuffer nr_pre_cb(void) {
     nr_sub *s = g_nr_sub; if (!s) return VK_NULL_HANDLE;
-    if (!s->pre_used) { VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(s->pre, &bi); s->pre_used = 1; }
+    if (!s->pre_used) { VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(s->pre, &bi); s->pre_used = 1; nr_vrs_set(s->pre, 1); }
     return s->pre;
 }
 void nr_barrier_all(VkCommandBuffer cb) {
@@ -976,7 +1034,7 @@ void nr_sub_begin(void) {
     if (g_nr_mt) { nr_mt_slot_begin((int)(s - g_subs)); s->cb = nr_mt_vcb(); }   // (DM_NR_MT: a stand-in, its commands recorded by the workers, nr_mt.c)
     for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    nrv.vkBeginCommandBuffer(s->cb, &bi);
+    nrv.vkBeginCommandBuffer(s->cb, &bi); if (!g_nr_mt) nr_vrs_set(s->cb, 1);   // (a dynamic state of the game's pipelines (N.vrs): set before their first draw)
     s->frame = nr_cur_frame(); nr_frame_gpu_pending(s->frame, 1);
     if (s->rq) { nrv.vkCmdResetQueryPool(s->cb, s->rq, 0, RQ_PER); s->nrq = s->rq_pend = 0; }
     if (s->qp) { nrv.vkCmdResetQueryPool(s->cb, s->qp, 0, 128); nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, 0); s->nq = 0; }
@@ -1004,7 +1062,7 @@ void nr_sub_split(void) {
     if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("a part's submission", r);
     s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++; g_pre_up = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    nrv.vkBeginCommandBuffer(s->cb, &bi); g_nr_cbgen++;
+    nrv.vkBeginCommandBuffer(s->cb, &bi); g_nr_cbgen++; if (!g_nr_mt) nr_vrs_set(s->cb, 1);
     if (ts) nrv.vkCmdWriteTimestamp(s->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qp, (uint32_t)s->nq * 2);
 }
 uint64_t nr_sub_splits(void) { return g_splits; }
@@ -1072,6 +1130,7 @@ VkCommandBuffer nr_once_begin(void) {
     VkCommandBuffer cb; VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_once_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
     nrv.vkAllocateCommandBuffers(N.dev, &ai, &cb);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; nrv.vkBeginCommandBuffer(cb, &bi);
+    nr_vrs_set(cb, 1);
     return cb;
 }
 void nr_once_end(VkCommandBuffer cb) {

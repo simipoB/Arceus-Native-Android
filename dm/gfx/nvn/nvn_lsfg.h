@@ -63,6 +63,8 @@ typedef struct {
     // HUD-free (ls_hud, our own pass): hud the frame as shown, o the picture with its HUD back; hbase: the pipeline is there (else no HUD-free, nothing else lost)
     // work size (ls_setup_work): w x h is what the chain runs at, ow x oh the frame's own size (o, hud and sfull, the scene at the frame's size for the HUD rule)
     ls_img hud, o, sfull; uint32_t ow, oh; VkDescriptorSetLayout hdsl; VkPipelineLayout hpl; VkPipeline hpipe, hvar[4]; VkDescriptorPool hdp; VkDescriptorSet hds[2][LS_MAXGEN]; int hbase;
+    // ZeroFG (DM_ZEROFG, ls_zero_use): its engine instead of the 25 shaders; zseq / zs[]: the frames' sequence numbers (c[0], c[1]); zrec: records so far (its frame contexts)
+    int zon, zeco, zbad; void *zf; VkInstance zinst; PFN_vkGetInstanceProcAddr zgipa; uint32_t zapi, zrec; uint64_t zseq, zs[2];
 } lsfg;
 static int ls_fail(lsfg *g, const char *why) { g->failed = 1; g->why = why; return 0; }
 
@@ -289,7 +291,7 @@ static int ls_base(lsfg *g) {
     VkDevice dev = g->dev;
     for (int ix = 0; ix < LS_NSH; ix++) if (!g->spv[ix]) { g->why = "the Lossless Scaling shaders are not imported"; return 0; }
     { const char *lack = ls_group_lacks(g, g->pd); if (lack) return ls_fail(g, lack); }
-    for (int s = 0; s < 3; s++) { VkSamplerAddressMode am = s == LS_S_EDGE ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    for (int s = 0, mk = !g->samp[0]; s < 3 && mk; s++) { VkSamplerAddressMode am = s == LS_S_EDGE ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
             .addressModeU = am, .addressModeV = am, .addressModeW = am, .maxLod = VK_LOD_CLAMP_NONE, .borderColor = s == LS_S_WHITE ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
         if (vkCreateSampler(dev, &sci, NULL, &g->samp[s])) return ls_fail(g, "no sampler"); }
@@ -328,7 +330,7 @@ static int ls_base(lsfg *g) {
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = rq.size, .memoryTypeIndex = t }; void *m = NULL;
     if (t == mp.memoryTypeCount || vkAllocateMemory(dev, &mai, NULL, &g->umem) || vkBindBufferMemory(dev, g->ubo, g->umem, 0) || vkMapMemory(dev, g->umem, 0, VK_WHOLE_SIZE, 0, &m))
         return ls_fail(g, "no memory for its constants");
-    g->umap = m; g->base = 1; g->hbase = ls_hud_base(g); return 1;
+    g->umap = m; g->base = 1; if (!g->hdsl) g->hbase = ls_hud_base(g); return 1;
 }
 // The HUD pass's sets for the images of this size: set [i][k] = picture k, the newest frame's scene (c[i]), the frame as shown → o
 static void ls_hud_write(lsfg *g) {
@@ -340,6 +342,106 @@ static void ls_hud_write(lsfg *g) {
             .descriptorType = j < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii[j] };
         vkUpdateDescriptorSets(g->dev, 4, w, 0, NULL); }
 }
+// ---- ZeroFG (DM_FRAMEGEN=zerofg): the same frames in (c[p]), the same pictures out (m[gen], then the HUD pass as before), made by ZeroFG's engine
+//   (dm/third_party/zerofg, 1.3.0, Apache-2.0 OR GPL-2.0-or-later) instead of the 25 Lossless Scaling shaders, so no Lossless.dll. Only c[], m[] and the HUD pass's
+//   images are made here; ZeroFG keeps its own work images. Each record takes the next of its LS_ZF_CTX frame contexts (its 1.3 engine goes round them whatever
+//   index it is given), so at most LS_ZF_CTX pictures may still be on the GPU when one is recorded: the caller waits for an older submission before more
+#ifdef DM_ZEROFG
+#include "zerofg/zerofg_c.h"
+#define LS_ZF_CTX 8
+static void ls_zero_use(lsfg *g, VkInstance inst, PFN_vkGetInstanceProcAddr gipa, uint32_t api, int economy) { g->zon = 1; g->zinst = inst; g->zgipa = gipa; g->zapi = api; g->zeco = economy; }
+// What this device lacks for ZeroFG (NULL: nothing). Both renderers enable every feature the device reports, so what it reports is what is on
+static const char *ls_zero_lacks(VkPhysicalDevice pd, uint32_t api) {
+    if (api < VK_API_VERSION_1_3) return "Vulkan 1.3";
+    VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13 };
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    return !f13.synchronization2 ? "synchronization2" : !f2.features.shaderStorageImageExtendedFormats ? "storage images of extended formats" : NULL;
+}
+static int ls_zero_create(lsfg *g) {
+    VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13 };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12 };
+    vkGetPhysicalDeviceFeatures2(g->pd, &f2);
+    VkPhysicalDeviceVulkan13Properties p13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
+    VkPhysicalDeviceVulkan11Properties p11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = &p13 };
+    VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11 };
+    vkGetPhysicalDeviceProperties2(g->pd, &p2);
+    zfg_config c = { .instance = g->zinst, .physical_device = g->pd, .device = g->dev, .get_instance_proc_addr = g->zgipa, .api_version = g->zapi,
+        .synchronization2 = f13.synchronization2 != 0, .extended_formats = f2.features.shaderStorageImageExtendedFormats != 0, .shader_float16 = f12.shaderFloat16 != 0,
+        .subgroup_size = p11.subgroupSize, .subgroup_min_size = f13.subgroupSizeControl ? p13.minSubgroupSize : p11.subgroupSize,
+        .subgroup_max_size = f13.subgroupSizeControl ? p13.maxSubgroupSize : p11.subgroupSize, .subgroup_stages = p11.subgroupSupportedStages,
+        .subgroup_operations = p11.subgroupSupportedOperations, .frame_contexts = LS_ZF_CTX, .economy = g->zeco };
+    int st = 0; g->zf = zfg_create(&c, &st);
+    if (!g->zf) { static char why[64]; snprintf(why, sizeof why, "ZeroFG could not be made (status %d)", st); return ls_fail(g, why); }
+    return 1;
+}
+// A picture: an image of the UNORM format, so ZeroFG's own copy into it (from its 10-bit result, when the format is not that) moves the values as they are, with no
+//   second sRGB encoding; the caller reads it in the frame's format (pview) or copies its bytes into one
+static int ls_zero_pic(lsfg *g, ls_img *i, VkFormat u, uint32_t w, uint32_t h, VkFormat fmt) {
+    if (g->nall >= LS_NIMG) return 0;
+    g->all[g->nall++] = i;
+    VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = fmt != u ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = VK_IMAGE_TYPE_2D, .format = u,
+        .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT };
+    if (vkCreateImage(g->dev, &ci, NULL, &i->img)) { i->img = VK_NULL_HANDLE; return 0; }
+    if (!fg_mem_get(g->dev, g->pd, i->img, &i->mem)) return 0;
+    i->has = 1;
+    VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = u, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    if (vkCreateImageView(g->dev, &vci, NULL, &i->view)) { i->view = VK_NULL_HANDLE; return 0; }
+    i->pview = i->view;
+    if (fmt != u) { VkImageViewUsageCreateInfo uu = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT }; vci.pNext = &uu; vci.format = fmt;
+        if (vkCreateImageView(g->dev, &vci, NULL, &i->pview)) { i->pview = VK_NULL_HANDLE; return 0; } }
+    i->w = w; i->h = h; return 1;
+}
+static int ls_zero_setup(lsfg *g, VkFormat fmt, uint32_t w, uint32_t h, float flow, uint32_t ow, uint32_t oh) {
+    VkDevice dev = g->dev;
+    for (int s = 0, mk = !g->samp[0]; s < 3 && mk; s++) { VkSamplerAddressMode am = s == LS_S_EDGE ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;   // (the HUD pass's)
+        VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+            .addressModeU = am, .addressModeV = am, .addressModeW = am, .maxLod = VK_LOD_CLAMP_NONE, .borderColor = s == LS_S_WHITE ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+        if (vkCreateSampler(dev, &sci, NULL, &g->samp[s])) { g->samp[s] = VK_NULL_HANDLE; return ls_fail(g, "no sampler"); } }
+    if (!g->hdsl) g->hbase = ls_hud_base(g);
+    if (w < 64 || h < 64) { g->why = "the frame is too small"; return 0; }
+    const VkFormat u = ls_unorm(fmt);
+    { VkFormatProperties2 f2 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 }; vkGetPhysicalDeviceFormatProperties2(g->pd, u, &f2);
+      const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+      if ((f2.formatProperties.optimalTilingFeatures & need) != need) { static char why[112]; snprintf(why, sizeof why, "the graphics driver cannot filter, store and blit the frame's format (%d) for ZeroFG", (int)u); return ls_fail(g, why); } }
+    ls_images_free(g);
+    int ok = 1;
+    for (int k = 0; k < LS_MAXGEN; k++) ok = ok && ls_zero_pic(g, &g->m[k], u, w, h, fmt);
+    ok = ok && ls_img_make(g, &g->c[0], u, w, h, fmt) && ls_img_make(g, &g->c[1], u, w, h, fmt);
+    g->hpipe = g->hbase ? ls_hud_pipe(g, u) : VK_NULL_HANDLE;
+    if (ok && g->hpipe) ok = ls_img_make(g, &g->hud, u, ow, oh, fmt) && ls_img_make(g, &g->o, u, ow, oh, fmt) && (ow == w && oh == h ? 1 : ls_img_make(g, &g->sfull, u, ow, oh, fmt));
+    if (!ok) { ls_images_free(g); return ls_fail(g, "no memory for its images"); }
+    if (!g->zf && !ls_zero_create(g)) { ls_images_free(g); return 0; }
+    int st = zfg_resize((zfg *)g->zf, w, h, u, u);   // (the device is idle: the caller waited before changing the size)
+    if (st) { ls_images_free(g); static char why[96]; snprintf(why, sizeof why, "ZeroFG cannot work at %ux%u in format %d (status %d)", w, h, (int)u, st); return ls_fail(g, why); }
+    if (g->hpipe) ls_hud_write(g);
+    g->w = w; g->h = h; g->fw = (w + 1) / 2; g->fh = (h + 1) / 2; g->fmt = fmt; g->ufmt = u; g->flow = flow; g->fresh = 1; g->n = 0; g->ow = ow; g->oh = oh; g->zs[0] = g->zs[1] = 0;
+    return 1;
+}
+// The frame the caller copied into c[p]: only its sequence number here (ZeroFG reuses the work of a pair that continues the last one)
+static void ls_zero_ingest(lsfg *g, VkCommandBuffer cb, int p) {
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    g->zs[p] = ++g->zseq; g->p = p; g->hist = 0; g->n++;
+}
+// Picture gen of count between c[p ^ 1] and c[p] at (gen + 1) / (count + 1) → m[gen]; 0, or ZeroFG's status (nothing recorded for that picture: g->zbad keeps it)
+static int ls_zero_generate(lsfg *g, VkCommandBuffer cb, int count, int gen) {
+    if (count < 1) count = 1;
+    if (count > LS_MAXGEN) count = LS_MAXGEN;
+    if (gen < 0 || gen >= count) gen = 0;
+    const VkImageUsageFlags us = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    int p = g->p, q = p ^ 1;
+    zfg_image prev = { g->c[q].img, g->c[q].view, VK_IMAGE_LAYOUT_GENERAL, g->ufmt, g->w, g->h, us, g->zs[q] }, cur = { g->c[p].img, g->c[p].view, VK_IMAGE_LAYOUT_GENERAL, g->ufmt, g->w, g->h, us, g->zs[p] },
+              out = { g->m[gen].img, g->m[gen].view, VK_IMAGE_LAYOUT_GENERAL, g->ufmt, g->w, g->h, us, 0 };
+    int r = zfg_interpolate((zfg *)g->zf, cb, g->zrec++ % LS_ZF_CTX, &prev, &cur, (float)(gen + 1) / (float)(count + 1), &out);
+    if (r) g->zbad = r;
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    return r;
+}
+#endif
 // Ready for frames of this format and size, the motion search at `flow` of the frame's size (0.25..1): 1, or 0 with g->why (g->failed: it cannot run at all, stop asking).
 // A new size, format or flow scale destroys the images: the device must be idle.
 // ls_setup_work: the chain at w x h, smaller than the frame's ow x oh (the 3D render size: the caller fills c[p] with the frame scaled down, and sfull with the scene at
@@ -350,6 +452,9 @@ static int ls_setup_work(lsfg *g, VkDevice dev, VkPhysicalDevice pd, VkFormat fm
     if (ow < w || oh < h) { ow = w; oh = h; }
     if (g->w == w && g->h == h && g->fmt == fmt && g->flow == flow && g->ow == ow && g->oh == oh) return 1;
     g->dev = dev; g->pd = pd;
+#ifdef DM_ZEROFG
+    if (g->zon) return ls_zero_setup(g, fmt, w, h, flow, ow, oh);
+#endif
     if (!g->base) {
         const char *lack = ls_device_lacks(pd, 0); if (lack) { static char why[96]; snprintf(why, sizeof why, "the graphics driver lacks %s", lack); return ls_fail(g, why); }
         g->stripped = ls_device_lacks(pd, 1) != NULL;   // (no float controls: the shaders go without theirs, ls_spv_strip_float_controls)
@@ -453,6 +558,9 @@ static void ls_run(lsfg *g, VkCommandBuffer cb, int id, VkDescriptorSet ds, cons
 }
 // The frame the caller has just copied into c[p] (p swaps every frame): everything that depends on one frame alone or on the frames so far
 static void ls_ingest(lsfg *g, VkCommandBuffer cb, int p) {
+#ifdef DM_ZEROFG
+    if (g->zon) { ls_zero_ingest(g, cb, p); return; }
+#endif
     int h = (int)(g->n % 3); ls_img fl = { .w = g->fw, .h = g->fh };
     g_ls_block = 0; ls_run(g, cb, 255, g->ds_mip[p], &fl, 64);
     for (int s = 0; s < 4; s++) { ls_bar(cb); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipe[LS_IX(290 + s)]);
@@ -465,6 +573,9 @@ static void ls_ingest(lsfg *g, VkCommandBuffer cb, int p) {
 // Picture gen of count between the last two ingested frames (time (gen + 1) / (count + 1) from the older) → m[gen], then readable by a fragment shader or a copy.
 // g->n says how many frames it has seen since its images were new
 static void ls_generate(lsfg *g, VkCommandBuffer cb, int count, int gen) {
+#ifdef DM_ZEROFG
+    if (g->zon) { ls_zero_generate(g, cb, count, gen); return; }
+#endif
     int h = g->hist;
     if (count < 1) count = 1;
     if (count > LS_MAXGEN) count = LS_MAXGEN;

@@ -55,6 +55,9 @@ __attribute__((weak)) void gr_vk_bounce_finish(void);   // after such a draw, th
 __attribute__((weak)) int  gr_vk_ds_sampled(void);   // 1: a draw of the open pass sampled its depth / stencil target (gr_vk_hazard kept it open)
 __attribute__((weak)) int  gr_vk_guard(const gr_draw_state *st, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);   // tile levers: 1 = the draw / clear breaks what the open pass began with: end it first (it begins again at its place)
 __attribute__((weak)) void gr_vk_next_op(const gr_draw_state *st, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);   // the draw / clear about to begin a pass (read by that begin only)
+__attribute__((weak)) int  gr_vk_memo(const p_set_rt *rt, const gr_draw_state *st, const gr_bindings *b, const p_draw *dw, const p_draw_idx *di);   // the draw memo: 1 = the draw would write what its target holds: left out, no pass
+__attribute__((weak)) void gr_vk_memo_drawn(int ok);   // that draw recorded (its pass open)
+__attribute__((weak)) void gr_vk_memo_touch(void);     // something else recorded into the open pass
 __attribute__((weak)) int  gr_vk_barrier_keeps(void);
 __attribute__((weak)) int  gr_vk_copy_fwd(uint64_t dst, uint64_t src, uint64_t n);   // DM_GR_CBFWD: 1 = a small buffer copy while the pass is open is taken (later draws read its source; done at the pass's end)
 __attribute__((weak)) int  gr_vk_layer_next(const p_set_rt *rt);   // DM_GR_LAYERED: 1 = the open layered pass takes these targets (another layer of its image, same level): it stays open

@@ -15,6 +15,7 @@
 #include "vk_quirks.h"   // (Q_PIPE_KEEP: nr_pso_evict)
 #include "vk_driver_open.h"   // (vkdrv_mark: the crash markers per driver kind)
 #include <stdatomic.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -547,12 +548,15 @@ typedef struct { uint64_t s[6]; nr_prog *p; int set; } prog_memo;
 enum { PM_N = 8192 };
 static __thread prog_memo *t_pm;
 nr_prog *nr_prog_get(const prog_t *const bst[6]) {
-    uint64_t s[6], h = 0x9e3779b97f4a7c15ull;
-    for (int i = 0; i < 6; i++) { s[i] = bst[i] ? bst[i]->serial : 0; h = (h ^ s[i]) * 0x100000001b3ull; h ^= h >> 31; }
+    static __thread uint64_t t_ls[6]; static __thread nr_prog *t_lp;   // (the last combination asked for: gr asks up to six times a draw, and draws come in runs of one program)
+    uint64_t s[6], h = 0x9e3779b97f4a7c15ull, df = 0;
+    for (int i = 0; i < 6; i++) { s[i] = bst[i] ? bst[i]->serial : 0; df |= s[i] ^ t_ls[i]; }
+    if (!df && t_lp) return t_lp;
+    for (int i = 0; i < 6; i++) { h = (h ^ s[i]) * 0x100000001b3ull; h ^= h >> 31; }
     if (!t_pm && !(t_pm = calloc(PM_N, sizeof *t_pm))) return prog_make(bst);
     prog_memo *a = &t_pm[h & (PM_N - 1)], *b = &t_pm[(h & (PM_N - 1)) ^ 1];
-    if (a->set && !memcmp(a->s, s, sizeof s)) return a->p;
-    if (b->set && !memcmp(b->s, s, sizeof s)) return b->p;
+    if (a->set && !memcmp(a->s, s, sizeof s)) { memcpy(t_ls, s, sizeof s); return t_lp = a->p; }
+    if (b->set && !memcmp(b->s, s, sizeof s)) { memcpy(t_ls, s, sizeof s); return t_lp = b->p; }
     nr_prog *p = prog_make(bst);
     prog_memo *m = !a->set ? a : !b->set ? b : (h >> 40 & 1) ? b : a;
     memcpy(m->s, s, sizeof s); m->p = p; m->set = 1;
@@ -617,7 +621,7 @@ static nr_prog *prog_for(nr_shader *const shin[6]) {
 // Read at the first pipeline made, written when the app goes to the background (nr_cache_save) if it grew. A file whose header is not this GPU's and driver's
 // (vendor, device, pipelineCacheUUID) is left out: the driver starts empty and the next save replaces it.
 static VkPipelineCache g_pcache; static pthread_once_t g_pc_once = PTHREAD_ONCE_INIT; static size_t g_pc_disk; static pthread_mutex_t g_pc_mu = PTHREAD_MUTEX_INITIALIZER;
-static void prewarm_start(void);
+static void prewarm_start(void); static void area_start(void);
 static int pcache_path(char *out, size_t n) {
     const char *e = getenv("DM_NR_PCACHE"); if (e) { if (!*e || !strcmp(e, "0")) return 0; snprintf(out, n, "%s", e); return 1; }
     const char *v = getenv("DM_VK_PCACHE"); if (!v) return 0;
@@ -729,7 +733,7 @@ static void pcache_open(void) {
     if (mk >= 0) remove(mark);
     g_pc_disk = n && !legacy ? have : 0;   // (a file without our header counts as not saved: the first save writes it with the header, even when the cache did not grow)
     if (n) NLOG("pipeline cache read: %.1f MB", n / 1048576.0);
-    prewarm_start();
+    prewarm_start(); area_start();
 }
 void nr_cache_save(void) {   // (the app going to the background: rsel_select.c's nvn_vk_cache_save)
     char path[1100]; if (!g_pcache || !N.dev || !pcache_path(path, sizeof path)) return;
@@ -901,8 +905,8 @@ static VkPipeline pso_make(const nr_pkey *k) {
     if (!N.ind_blend && ncb > 1) { uint32_t f0 = 0; while (f0 < ncb && !cf[f0]) f0++; if (f0 == ncb) f0 = 0; for (uint32_t i = 0; i < ncb; i++) if (i != f0) cb[i] = cb[f0]; }
     VkPipelineColorBlendStateCreateInfo bs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .logicOpEnable = k->logic_en && N.logic_op, .logicOp = (VkLogicOp)k->logic_op, .attachmentCount = ncb, .pAttachments = cb };
     VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
-    VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 7, .pDynamicStates = dyn };
+                             VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR };
+    VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = N.vrs ? 8 : 7, .pDynamicStates = dyn };   // (N.vrs: the shading rate too, set at each command buffer's start and per pass, gr_vk.c)
     VkPipelineShaderStageCreateInfo st[5]; uint32_t nst = 0; uint64_t written = vs->out_mask;
     int af = nr_alpha_test_on() && k->pad_[2] >= 1 && k->pad_[2] <= 7 ? k->pad_[2] : 0; uint32_t aref = k->aref; VkSpecializationMapEntry ame = { NR_ALPHA_SPEC, 0, 4 }; VkSpecializationInfo asi = { 1, &ame, 4, &aref };   // (the alpha test's reference)
     uint32_t lval = k->pad_[1] ? (uint32_t)k->pad_[1] - 1 : 0; VkSpecializationMapEntry lme = { NR_LAYER_SPEC, 0, 4 }; VkSpecializationInfo lsi = { 1, &lme, 4, &lval };   // (DM_GR_LAYERED)
@@ -976,6 +980,7 @@ static __thread nr_pkey t_lastk; static __thread VkPipeline t_lastp; static __th
 // draws left out on a drawing thread for want of a pipeline (still being made): the stores-left-out learning (nr_exec.c st_warm) holds while they happen
 static uint64_t g_pso_absent;
 uint64_t nr_pso_absent(void) { return __atomic_load_n(&g_pso_absent, __ATOMIC_RELAXED); }
+uint32_t nr_pso_gen(void) { return atomic_load_explicit(&g_pso_evgen, memory_order_acquire); }
 VkPipeline nr_pso_get(const nr_pkey *k) {
     uint32_t gen = atomic_load_explicit(&g_pso_evgen, memory_order_acquire);
     if (t_last_ok && t_last_gen == gen && !memcmp(&t_lastk, k, sizeof *k)) return t_lastp;
@@ -1024,19 +1029,32 @@ static void plist_add(const nr_pkey *k) {
         if (g_plf) { fwrite(&r, sizeof r, 1, g_plf); fflush(g_plf); } }
     pthread_mutex_unlock(&g_plmu);
 }
+// Compute pipelines in the same lists: a record with the compute stage alone and no state. A compute pipeline was only ever made at its first dispatch, on the
+//   drawing thread: 53 ms in one frame at the first dash in Legends: Arceus (Galaxy S26+, 12-24). The shipped list names every compute shader of the game's
+//   shader pack (tools/compute_seed.py; Arceus 83, Sword / Shield 72), and one it does not have goes into this phone's own list. DM_NR_PREWARM_COMPUTE=0: off
+enum { PLIST_CS = 1u << 5 };
+static void plist_add_cs(nr_shader *cs) { nr_prog p = { 0 }; nr_pkey k; p.sh[5] = cs; memset(&k, 0, sizeof k); k.prog = &p; plist_add(&k); }
+static int prewarm_cs_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PREWARM_COMPUTE"); v = !(e && !strcmp(e, "0")); } return v; }
+static unsigned g_cs_made;
 static VkPipeline nr_pso_find(const nr_pkey *k);
 static int g_prewarm_live;   // (pre-build threads still running)
+static int pso_cap(void); static int async_waiting(void);
 static void *prewarm_main(void *a) {
     (void)a; t_prewarm = 1;
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS, (id_t)gettid(), 10);   // (below the game's and the render thread's)
 #endif
     DM_CPU_ROLE(DM_ROLE_BG, 0);
-    static uint64_t t0; static size_t next; static unsigned made, live; if (!t0) __atomic_store_n(&t0, pso_clock(), __ATOMIC_RELAXED);
-    for (;;) { size_t i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED); if (i >= g_npl) break;   // (the list shared by the pre-build threads)
+    static uint64_t t0; static size_t next; static unsigned made; static int full; if (!t0) __atomic_store_n(&t0, pso_clock(), __ATOMIC_RELAXED);
+    int room = pso_cap(); room -= room / 10;   // (a phone with a cap on kept pipelines: the pre-build stops at 90 % of it, the rest is for what the draws ask for)
+    for (;;) {
+        while (async_waiting()) usleep(2000);   // (a pipeline a draw is waiting for goes first: the driver's compiler is not shared with the pre-build then)
+        if (room > 0 && __atomic_load_n(&g_npso, __ATOMIC_RELAXED) >= (uint64_t)room) { __atomic_store_n(&full, 1, __ATOMIC_RELAXED); break; }
+        size_t i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED); if (i >= g_npl) break;   // (the list shared by the pre-build threads)
         plist_rec r = g_pl[i]; nr_shader *sh[6] = {0}; int ok = 1;
         for (int st = 0; st < 6; st++) if (r.has >> st & 1) { sh[st] = shader_get(r.sk[st]); if (!sh[st] || sh[st]->stage != st) ok = 0; }
         if (!ok) continue;
+        if (r.has == PLIST_CS) { nr_prog *pr = prewarm_cs_on() ? prog_for(sh) : NULL; if (pr && nr_cpso_get(pr)) __atomic_add_fetch(&g_cs_made, 1, __ATOMIC_RELAXED); continue; }
         if (N.props.limits.maxVertexInputBindings <= 16) {   // (a list made where constant attributes sit at binding 16: here, the first free stream, as the draw picks it, nr_exec.c const_bind)
             uint32_t used = 0; int cst = 0; for (int l = 0; l < 32; l++) if (r.k.attr[l].used) { if (r.k.attr[l].bind == 16) cst = 1; else used |= 1u << r.k.attr[l].bind; }
             uint32_t b = 0; while (b < N.props.limits.maxVertexInputBindings && (used >> b & 1)) b++;
@@ -1047,16 +1065,24 @@ static void *prewarm_main(void *a) {
         if (__atomic_load_n(&g_npso, __ATOMIC_RELAXED) != before) __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
     }
     if (__atomic_sub_fetch(&g_prewarm_live, 1, __ATOMIC_ACQ_REL) == 0) {   // (the last thread out: the record, the list freed)
-        NLOG("pipelines pre-built: %u made of %zu listed (the rest the draws made first), %.0f ms", made, g_npl, (pso_clock() - t0) / 1e6);
+        NLOG("pipelines pre-built: %u made (and %u compute) of %zu listed (%s), %.0f ms", made, __atomic_load_n(&g_cs_made, __ATOMIC_RELAXED), g_npl, full ? "stopped at 90 % of this phone's cap" : "the rest the draws made first", (pso_clock() - t0) / 1e6);
         free(g_pl); g_pl = NULL; g_npl = 0; }
-    (void)live;
     return NULL;
 }
 // a list file's records into g_pl (new ones only: the set, plset_add). -1: another build's records, else how many taken
-static long plist_load(const char *p, size_t *n, size_t *cap, size_t *dup) {
+//   A shipped list comes from another GPU: its 24-bit depth is this one's 32-bit where 24 bits are not rendered to (AMD's architecture, so Exynos's Xclipse),
+//   as the format table picks it for the game's own depth buffers (nvn_fmt_vk.c)
+static uint32_t seed_dfmt(uint32_t dfmt) {
+    static int no24 = -1;
+    if (no24 < 0) { VkFormatProperties p; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_D24_UNORM_S8_UINT, &p); no24 = !(p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        const char *e = getenv("DM_NR_SEED_NO24"); if (e) no24 = atoi(e) > 0; }   // (DM_NR_SEED_NO24=1: tests)
+    return no24 && dfmt == VK_FORMAT_D24_UNORM_S8_UINT ? VK_FORMAT_D32_SFLOAT_S8_UINT : dfmt;
+}
+static long plist_load(const char *p, size_t *n, size_t *cap, size_t *dup, int seed) {
     FILE *f = fopen(p, "rb"); if (!f) return 0; plist_rec r; long got = 0;
     while (fread(&r, sizeof r, 1, f) == 1) {
         if (r.magic != PLIST_MAGIC || r.ver != sizeof(nr_pkey)) { fclose(f); return -1; }
+        if (seed) r.k.dfmt = seed_dfmt(r.k.dfmt);
         pthread_mutex_lock(&g_plmu); int fresh = plset_add(rec_hash(&r)); pthread_mutex_unlock(&g_plmu);
         if (!fresh) { (*dup)++; continue; }
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 1024; plist_rec *nl = realloc(g_pl, *cap * sizeof *nl); if (!nl) break; g_pl = nl; }
@@ -1073,10 +1099,25 @@ static int seed_path(char *out, size_t n) {
 }
 static void prewarm_start(void) {   // (from pcache_open: the cache is read first, so the pre-build finds what it holds)
     char p[1200]; if (!plist_path(p, sizeof p)) { g_pl_off = 1; return; }
-    size_t n = 0, cap = 0, dup = 0; long own = plist_load(p, &n, &cap, &dup), seed = 0;
+    size_t n = 0, cap = 0, dup = 0; long own = plist_load(p, &n, &cap, &dup, 0), seed = 0;
     if (own < 0) { NLOG("pipeline list %s is another build's: started again", p); pthread_mutex_lock(&g_plmu); g_plf = fopen(p, "wb"); if (!g_plf) g_pl_off = 1; pthread_mutex_unlock(&g_plmu); }
-    char sp[1200]; if (seed_path(sp, sizeof sp)) { seed = plist_load(sp, &n, &cap, &dup);
+    char sp[1200]; if (seed_path(sp, sizeof sp)) { seed = plist_load(sp, &n, &cap, &dup, 1);
         if (seed < 0) NLOG("[RED] shipped pipeline list %s is another build's (key layout): not used", sp); else if (seed) NLOG("shipped pipeline list %s: %ld pipelines", sp, seed); }
+    // a phone with a cap: no more than fits below it. This phone's own come first; more of those than fit: the first quarter (the start of the game, needed every time)
+    //   and the newest three (where the player is now). The shipped ones left out go from the set again, so one a draw needs is written to this phone's own list
+    { size_t lim = (size_t)pso_cap(), o = own > 0 ? (size_t)own : 0; lim -= lim / 10;
+      if (lim && n > lim) {
+          size_t was = n;
+          if (o > lim) { size_t q = lim / 4; memmove(g_pl + q, g_pl + o - (lim - q), (lim - q) * sizeof *g_pl); }
+          n = lim; seed = o < lim ? (long)(lim - o) : 0;
+          pthread_mutex_lock(&g_plmu);
+          if (g_plcap) memset(g_plset, 0, g_plcap * sizeof *g_plset); g_plused = 0;
+          pthread_mutex_unlock(&g_plmu);
+          size_t n2 = 0, c2 = 0, d2 = 0; plist_rec *keep = g_pl; g_pl = NULL;
+          if (own > 0) plist_load(p, &n2, &c2, &d2, 0);   // (the own file's records all count as written)
+          free(g_pl); g_pl = keep;
+          pthread_mutex_lock(&g_plmu); for (size_t i = 0; i < n; i++) plset_add(rec_hash(&g_pl[i])); pthread_mutex_unlock(&g_plmu);
+          NLOG("pipeline list: %zu listed, %zu fit below this phone's cap of %d", was, n, pso_cap()); } }
     g_npl = n;
     if (n) NLOG("pipeline list: %zu pipelines to pre-build (%ld this device's, %ld shipped)%s", n, own > 0 ? own : 0L, seed > 0 ? seed : 0L, dup ? " (repeats left out)" : "");
     if (!n) return;
@@ -1101,16 +1142,17 @@ static int async_on(void) { static int v = -1; if (v < 0) { const char *e = gete
 static pthread_mutex_t g_aq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_aq_cv = PTHREAD_COND_INITIALIZER;
 static nr_pkey *g_aq; static unsigned g_aq_head, g_aq_tail; enum { AQN = 1024 };
 static uint64_t g_async_made, g_async_skipped;
+static int async_waiting(void) { return __atomic_load_n(&g_aq_head, __ATOMIC_RELAXED) != __atomic_load_n(&g_aq_tail, __ATOMIC_RELAXED); }
 static void pso_publish(uint32_t h, const nr_pkey *k, VkPipeline p);
 static void *async_main(void *a) {
     (void)a; t_prewarm = 2;   // (2: not the pre-build, but its pipelines are not the frame's either: pso_count leaves them out)
 #ifdef __ANDROID__
-    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 4);   // (a piece of the picture is missing until it is done: above the pre-build and the other helpers (10), below the frame's threads)
 #endif
     DM_CPU_ROLE(DM_ROLE_ASSIST, 1);
     for (;;) {
         pthread_mutex_lock(&g_aq_mu); while (g_aq_head == g_aq_tail) pthread_cond_wait(&g_aq_cv, &g_aq_mu);
-        nr_pkey k = g_aq[g_aq_head % AQN]; g_aq_head++; pthread_mutex_unlock(&g_aq_mu);
+        nr_pkey k = g_aq[g_aq_head % AQN]; __atomic_store_n(&g_aq_head, g_aq_head + 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_aq_mu);
         VkPipeline p = pso_make(&k);
         pso_publish(key_hash(&k) % PHASH, &k, p);
         __atomic_add_fetch(&g_async_made, 1, __ATOMIC_RELAXED);
@@ -1121,10 +1163,13 @@ static void *async_main(void *a) {
 static int async_push(const nr_pkey *k) {   // 1: queued (0: the queue is full or no worker: made here)
     static int started; static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&smu);
-    if (!started) { started = 1; g_aq = calloc(AQN, sizeof *g_aq); pthread_t t; if (!g_aq || pthread_create(&t, NULL, async_main, NULL)) { free(g_aq); g_aq = NULL; } else pthread_detach(t); }
+    if (!started) { started = 1; g_aq = calloc(AQN, sizeof *g_aq); pthread_t t; if (!g_aq || pthread_create(&t, NULL, async_main, NULL)) { free(g_aq); g_aq = NULL; } else pthread_detach(t);
+        // (a second worker where the phone has the memory for it: an area's burst of new pipelines is there in about half the time. DM_NR_ASYNC_THREADS=1..4)
+        const char *e = getenv("DM_NR_ASYNC_THREADS"); int nt = e && atoi(e) > 0 && atoi(e) <= 4 ? atoi(e) : pso_cap() ? 1 : 2;
+        for (int i = 1; i < nt && g_aq; i++) if (!pthread_create(&t, NULL, async_main, NULL)) pthread_detach(t); }
     pthread_mutex_unlock(&smu);
     if (!g_aq) return 0;
-    pthread_mutex_lock(&g_aq_mu); int ok = g_aq_tail - g_aq_head < AQN; if (ok) { g_aq[g_aq_tail % AQN] = *k; g_aq_tail++; pthread_cond_signal(&g_aq_cv); } pthread_mutex_unlock(&g_aq_mu);
+    pthread_mutex_lock(&g_aq_mu); int ok = g_aq_tail - g_aq_head < AQN; if (ok) { g_aq[g_aq_tail % AQN] = *k; __atomic_store_n(&g_aq_tail, g_aq_tail + 1, __ATOMIC_RELAXED); pthread_cond_signal(&g_aq_cv); } pthread_mutex_unlock(&g_aq_mu);
     return ok;
 }
 static void async_report(void) {
@@ -1143,15 +1188,39 @@ static void pso_publish(uint32_t h, const nr_pkey *k, VkPipeline p) {
     pent *e = calloc(1, sizeof *e); e->k = *k; e->p = p; e->last = pso_now1(); e->next = g_ps[h]; g_ps[h] = e; g_npso++;   // (a pipeline counts as used when it is built: pso_lru.h)
     pthread_mutex_unlock(&g_shmu);
 }
+// Mali: a pipeline the cap destroyed (nr_pso_evict: unused for 30 s) that a draw needs again is made on the drawing thread from the pipeline cache (~2.6 ms on a
+//   Mali-G615) instead of queued with its draws left out until the worker gets to it: Sword / Shield keep ~810-850 in use against the cap's 800, and on area
+//   changes the ones destroyed come back (Galar #469: 1218 made in the background in 14 min, 15819 draws left out, patches of the scene missing). At most
+//   DM_NR_PSO_REBUILD_SYNC a present (default 4 on Arm's Mali, 2 on any other phone with a cap, 0 without one), the rest through the worker as before. DM_NR_PSO_REBUILD_SYNC=0: as 1.1.12
+static uint8_t g_pso_gone[PHASH];   // (a bit per key hash: destroyed by the cap once; a collision only makes one more here, within the allowance)
+static uint64_t g_rb_at, g_rb_sync; static int g_rb_n;   // (under g_shmu)
+static int rebuild_sync_max(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_PSO_REBUILD_SYNC"); v = e && *e ? atoi(e) : N.props.vendorID == 0x13B5 ? 4 : pso_cap() ? 2 : 0;
+    if (v < 0) v = 0; if (v) NLOG("pipelines the cap destroyed: up to %d a frame made again at once, their draws not left out (DM_NR_PSO_REBUILD_SYNC)", v); } return v; }
+static int rebuild_now(uint32_t kh) {   // (under g_shmu) 1: one the cap destroyed, made here within this present's allowance
+    if (!(g_pso_gone[(kh >> 3) % PHASH] >> (kh & 7) & 1) || !rebuild_sync_max()) return 0;
+    uint64_t now = pso_now1(); if (now != g_rb_at) { g_rb_at = now; g_rb_n = 0; }
+    if (g_rb_n >= rebuild_sync_max()) return 0;
+    g_rb_n++; g_rb_sync++; return 1;
+}
+// A missing pipeline of a pass over the whole picture (colour, no depth buffer, nothing blended: the lighting's composition, tone mapping, the copies between them) is
+//   made at once too: left out, the whole screen is wrong for those frames (a white or black flash), worse than one long frame. At most DM_NR_PSO_PASS_SYNC a present
+//   (default 2; 0: left out as any other)
+static int pass_now(const nr_pkey *k) {   // (under g_shmu)
+    static int mx = -1; if (mx < 0) { const char *e = getenv("DM_NR_PSO_PASS_SYNC"); mx = e && *e ? atoi(e) : 2; if (mx < 0) mx = 0; }
+    if (!mx || k->dfmt || k->blend_en || !k->cfmt[0]) return 0;
+    static uint64_t at; static int n; uint64_t now = pso_now1(); if (now != at) { at = now; n = 0; }
+    if (n >= mx) return 0;
+    n++; return 1;
+}
 static VkPipeline nr_pso_find(const nr_pkey *k) {
-    uint32_t h = key_hash(k) % PHASH;
+    uint32_t kh = key_hash(k), h = kh % PHASH;
     pthread_mutex_lock(&g_shmu);
     for (pent *e = g_ps[h]; e; e = e->next) if (!memcmp(&e->k, k, sizeof *k)) {
         e->last = pso_now1();   // (the cap: its last use)
         int pend = __atomic_load_n(&e->pending, __ATOMIC_ACQUIRE); VkPipeline p = __atomic_load_n(&e->p, __ATOMIC_ACQUIRE); pthread_mutex_unlock(&g_shmu);
         if (pend && !t_prewarm) { __atomic_add_fetch(&g_async_skipped, 1, __ATOMIC_RELAXED); async_report(); }
         return pend ? VK_NULL_HANDLE : p; }
-    if (!t_prewarm && !k->tfcap && async_on()) {   // a miss on a drawing thread: the worker makes it, this draw is left out
+    if (!t_prewarm && !k->tfcap && async_on() && !rebuild_now(kh) && !pass_now(k)) {   // a miss on a drawing thread: the worker makes it, this draw is left out (one the cap destroyed: made here)
         pent *e = calloc(1, sizeof *e); e->k = *k; e->pending = 1; e->next = g_ps[h]; g_ps[h] = e; g_npso++;
         pthread_mutex_unlock(&g_shmu);
         if (async_push(k)) { __atomic_add_fetch(&g_async_skipped, 1, __ATOMIC_RELAXED); async_report(); return VK_NULL_HANDLE; }
@@ -1188,6 +1257,172 @@ static int pso_cap(void) {
     if (cap > 0) NLOG("pipelines kept: at most %d (the least recently used ones destroyed when unused for 30 s)", cap); else cap = 0;
     return cap;
 }
+// ---------- The areas' pipelines (Sword / Shield: nr_area_pipelines.bin, gfx/tools/area_pipelines.py) ----------
+// The lists above hold what someone played. A place nobody recorded (the Isle of Armor, the Crown Tundra) built each pipeline when it came into view, its draws left
+// out meanwhile. This list is made offline from the game's own models, for every field area; when the game opens an area's shader archive (hle_fs.c OpenFile: well
+// before the area is shown) two threads make that area's pipelines, most of it behind the door's black screen. A pipeline a draw waits for still goes first, and with
+// a cap they stop at 90 % of it. Not written to this phone's list (they come back with the area; the driver's cache keeps them). DM_NR_AREA=0: off;
+// DM_NR_AREA_CHECK=1 (tests): every area's keys against the listed pipelines, nothing built; DM_NR_AREA_TEST=<group>: that one at the start.
+// The places its doors, roads and battles lead to follow, when nothing else is asked for (their files read ahead too; DM_NR_AREA_NEXT=0: not).
+// Also the characters and Pokemon ("common", at the start: few pipelines for 2,100 archives), each cutscene, object and camp archive (named by its path below archive/) and each particle file
+typedef struct { uint8_t vs[8], ps[8], pass, cull, dt, dw, cmp, blend, pos, lay; } area_rec;
+typedef struct { char name[92]; uint32_t first, n, lfirst, ln; } area_ent;
+#pragma pack(push, 1)
+typedef struct { uint32_t stride; struct { uint16_t off, fmt; } a[16]; } area_lay;
+typedef struct { uint32_t cf[5], df, chmask; uint8_t st, clamp, a2c, dev, sop[2][4]; } area_pass;   // (dev: bit 0 clockwise front faces, bit 1 depth 0 to 1, as the game sets its device)
+typedef struct { uint64_t b[2]; uint32_t en, spare; } area_blend;
+#pragma pack(pop)
+static struct { uint8_t *buf; const area_ent *ar; const area_rec *rec; const uint32_t *idx, *link; const area_lay *lay; const area_pass *pass; const area_blend *blend; uint32_t nar, nrec, nidx, nlay; int state; } g_ar;   // (state: 0 not read, 1 there, -1 none)
+static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ar_cv = PTHREAD_COND_INITIALIZER;
+enum { ARQ = 128 };   // (an area opens dozens of object archives at once)
+static struct { uint32_t area, next, made, live, low; uint64_t t0; } g_arq[ARQ]; static uint32_t g_ar_head, g_ar_tail;   // (groups asked for, oldest first, made newest first; next: the next of its pipelines to make)
+static uint8_t g_ar_done[4096];   // (areas made already: without a cap they stay)
+static int area_open(void) {   // (under g_ar_mu)
+    if (g_ar.state) return g_ar.state > 0;
+    g_ar.state = -1; const char *e = getenv("DM_NR_AREA"), *pk = getenv("DM_SPV_PAK"); if ((e && !strcmp(e, "0")) || !pk) return 0;
+    char p[1200]; snprintf(p, sizeof p, "%s", pk); char *sl = strrchr(p, '/'); size_t at = sl ? (size_t)(sl + 1 - p) : 0; snprintf(p + at, sizeof p - at, "nr_area_pipelines.bin");
+    { const char *l = getenv("DM_NR_AREA_LIST"); if (l && *l) snprintf(p, sizeof p, "%s", l); }   // (android_main.c seed_asset: where the app unpacked it)
+    FILE *f = fopen(p, "rb"); if (!f) { NLOG("areas' pipeline list: none at %s", p); return 0; }
+    fseek(f, 0, SEEK_END); long l = ftell(f); rewind(f); uint32_t h[9]; uint8_t *b = l > 36 ? malloc((size_t)l) : NULL; int ok = b && fread(b, 1, (size_t)l, f) == (size_t)l; fclose(f);
+    if (ok) { memcpy(h, b, 36); ok = !memcmp(b, "NRAR", 4) && h[1] == 6 && h[2] <= sizeof g_ar_done && h[5] < 256 && h[3] < 1u << 20 && h[4] < 1u << 22 && h[6] < 1u << 20 && h[7] < 256 && h[8] < 256
+        && (uint64_t)l == 36 + (uint64_t)h[5] * sizeof(area_lay) + h[7] * sizeof(area_pass) + h[8] * sizeof(area_blend) + (uint64_t)h[2] * sizeof(area_ent) + ((uint64_t)h[4] + h[6]) * 4 + (uint64_t)h[3] * sizeof(area_rec); }
+    if (ok) { uint8_t *q = b + 36; g_ar.nar = h[2]; g_ar.nrec = h[3]; g_ar.nidx = h[4]; g_ar.nlay = h[5]; g_ar.lay = (const area_lay *)q; q += h[5] * sizeof(area_lay); g_ar.pass = (const area_pass *)q; q += h[7] * sizeof(area_pass); g_ar.blend = (const area_blend *)q; q += h[8] * sizeof(area_blend);
+        g_ar.ar = (const area_ent *)q; q += h[2] * sizeof(area_ent); g_ar.idx = (const uint32_t *)q; q += (size_t)h[4] * 4; g_ar.link = (const uint32_t *)q; q += (size_t)h[6] * 4; g_ar.rec = (const area_rec *)q;
+        for (uint32_t i = 0; ok && i < h[2]; i++) ok = (uint64_t)g_ar.ar[i].first + g_ar.ar[i].n <= h[4] && (uint64_t)g_ar.ar[i].lfirst + g_ar.ar[i].ln <= h[6] && !g_ar.ar[i].name[91];
+        for (uint32_t i = 0; ok && i < h[4]; i++) ok = g_ar.idx[i] < h[3];
+        for (uint32_t i = 0; ok && i < h[6]; i++) ok = g_ar.link[i] < h[2];
+        for (uint32_t i = 0; ok && i < h[3]; i++) ok = g_ar.rec[i].lay < h[5] && g_ar.rec[i].pass < h[7] && g_ar.rec[i].blend < h[8] && g_ar.rec[i].pos <= 5; }
+    if (!ok) { NLOG("[RED] areas' pipeline list %s: not this version's, not used", p); free(b); return 0; }
+    g_ar.buf = b; g_ar.state = 1; NLOG("areas' pipeline list: %u areas, %u pipelines", g_ar.nar, g_ar.nrec); return 1;
+}
+// The key a draw of it asks for (gr_vk.c fills the same from the draw's state). 0: a shader is missing
+static int area_key(const area_rec *r, nr_pkey *k) {
+    static const uint8_t none[8]; nr_shader *sh[6] = { 0 }; const area_pass *pa = &g_ar.pass[r->pass];
+    sh[0] = shader_get(r->vs); if (!sh[0] || sh[0]->stage != 0) return 0;
+    if (memcmp(r->ps, none, 8)) { sh[1] = shader_get(r->ps); if (!sh[1] || sh[1]->stage != 1) return 0; }
+    memset(k, 0, sizeof *k); k->prog = prog_for(sh); if (!k->prog) return 0;
+    for (int i = 0; i < 5; i++) k->cfmt[i] = pa->cf[i];
+    k->dfmt = seed_dfmt((VkFormat)pa->df);
+    k->samples = 1; k->topo = r->pos == 2 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; k->cull = r->cull; k->front = (uint8_t)(pa->dev & 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    k->depth_zero = pa->dev >> 1 & 1; k->a2c = pa->a2c; k->chmask = pa->chmask; k->clamp = pa->clamp; k->st = pa->st; memcpy(k->sop, pa->sop, sizeof k->sop);
+    k->logic_op = 3;   // (NVN_LOGIC_OP_COPY: the draws' key holds it with the logic operation off too)
+    k->dt = r->dt; k->dw = r->dw; k->dcmp = r->cmp;
+    k->blend_en = (uint8_t)g_ar.blend[r->blend].en; k->blend[0] = g_ar.blend[r->blend].b[0]; k->blend[1] = g_ar.blend[r->blend].b[1];
+    const area_lay *l = &g_ar.lay[r->lay]; int cst = 0; uint32_t inst0 = r->pos < 2 || r->pos == 5 ? 32 : r->pos == 2 ? 0 : r->pos == 3 ? 2 : 4, b0 = r->pos == 2 ? 0 : 1;   // (particles: from this input on, one vec4 per instance, a stream each)
+    for (int i = 0; i < sh[0]->nin; i++) { uint32_t loc = sh[0]->in[i].location; int cls = sh[0]->in[i].sclass; if (loc >= 32) continue;
+        k->attr[loc].used = 1;
+        if (loc >= inst0 && loc - inst0 + b0 < 16) { uint32_t b = loc - inst0 + b0; k->attr[loc].bind = (uint8_t)b; k->attr[loc].inst = 1; k->attr[loc].div = 1;
+            k->attr[loc].fmt = vfmt_class(VK_FORMAT_R32G32B32A32_SFLOAT, cls); k->stride[b] = 16; continue; }
+        if (r->pos == 5 && loc < 16 && l->a[loc].fmt) {   // (skinned ahead by a compute or capture pass: position, normal, tangent each on its own; the rest from the mesh)
+            int b = loc == 0 ? 0 : loc == 1 ? 1 : loc == 3 ? 2 : 3; k->attr[loc].bind = (uint8_t)b; k->attr[loc].off = b == 3 ? l->a[loc].off : 0; k->stride[b] = b == 3 ? l->stride : b ? 4 : 12;
+            k->attr[loc].fmt = vfmt_class(b == 3 ? (VkFormat)l->a[loc].fmt : b ? VK_FORMAT_A2B10G10R10_SNORM_PACK32 : VK_FORMAT_R32G32B32_SFLOAT, cls); continue; }
+        if (loc < 16 && l->a[loc].fmt && (r->pos != 1 || !loc)) { k->attr[loc].fmt = vfmt_class((VkFormat)l->a[loc].fmt, cls); k->attr[loc].off = l->a[loc].off; k->stride[0] = l->stride; }
+        else { k->attr[loc].fmt = cls == 1 ? VK_FORMAT_R32G32B32A32_UINT : cls == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k->attr[loc].bind = 16; cst = 1; } }
+    if (cst && N.props.limits.maxVertexInputBindings <= 16) for (int i = 0; i < 32; i++) if (k->attr[i].bind == 16) k->attr[i].bind = 1;   // (the first free stream, as the draw picks it: the mesh is stream 0)
+    return 1;
+}
+static char g_ar_root[900];   // (under g_ar_mu: the game's folder with archive/ and field/, from the area file it opened)
+static void area_ahead(const char *root, const char *nm) {   // a neighbour's own files into the page cache (the kernel reads on its own; nothing waits for it)
+#ifdef __linux__
+    const char *a = strrchr(nm, '/'); if (!*root || !a) return; a++; char p[1200]; static const char *const K[3] = { "shader", "texture", "other" };
+    for (int i = 0; i < 3; i++) { snprintf(p, sizeof p, "%s/archive/field/area/%s/%s.gfpak", root, K[i], a); int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED); close(fd); } }
+    snprintf(p, sizeof p, "%s/field/model/%s", root, a); DIR *d = opendir(p); struct dirent *e;
+    while (d && (e = readdir(d))) { if (e->d_name[0] == '.') continue; char q[1500]; snprintf(q, sizeof q, "%s/%s", p, e->d_name); int fd = open(q, O_RDONLY | O_CLOEXEC);   /* (by its path: inside the APKs there is no openat) */ if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED); close(fd); } }
+    if (d) closedir(d);
+#else
+    (void)root; (void)nm;
+#endif
+}
+static int area_room(void) {   // (by the phone's memory. 2,500 for all, until 12-23: this phone's own list and "common" came to 1,500, where the places next door stop, so none was ever made)
+    long mb = sysconf(_SC_PHYS_PAGES) / 1024 * (sysconf(_SC_PAGESIZE) / 1024); int n = mb > 9500 ? 6000 : mb > 7000 ? 4000 : 2500;
+    static int said; if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) NLOG("areas' pipelines: up to %d kept in all, %d with the places next door (%ld MB of memory; DM_NR_AREA_MAX)", n, n * 6 / 10, mb);
+    return n;
+}
+static void *area_main(void *a) {
+    (void)a; t_prewarm = 1;
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 8);   // (below the frame's threads and the worker a draw waits for, above the start-up pre-build)
+#endif
+    DM_CPU_ROLE(DM_ROLE_ASSIST, 2);
+    // (no cap: 2,500 pipelines in all, DM_NR_AREA_MAX; past that the draws ask for their own, or a long tour of the whole region would keep gigabytes of them)
+    int cap = pso_cap(), room = cap - cap / 10; if (!cap) { const char *e = getenv("DM_NR_AREA_MAX"); room = e && atoi(e) > 0 ? atoi(e) : area_room(); }
+    for (;;) {
+        pthread_mutex_lock(&g_ar_mu);
+        uint32_t s; for (;;) { int got = 0;   // the newest first (it is on the screen soonest); then the places the doors lead to, in their order
+            for (s = g_ar_tail; !got && s != g_ar_head; ) { s--; got = !g_arq[s % ARQ].low && g_arq[s % ARQ].next < g_ar.ar[g_arq[s % ARQ].area].n; }
+            if (!got) for (s = g_ar_head; s != g_ar_tail; s++) if (g_arq[s % ARQ].next < g_ar.ar[g_arq[s % ARQ].area].n) { got = 1; break; }
+            if (got) break; pthread_cond_wait(&g_ar_cv, &g_ar_mu); }
+        s %= ARQ; const area_ent *e = &g_ar.ar[g_arq[s].area]; uint32_t i = g_arq[s].next++; if (!g_arq[s].t0) g_arq[s].t0 = pso_clock(); g_arq[s].live++;
+        int low = (int)g_arq[s].low; char root[sizeof g_ar_root]; root[0] = 0; if (low && !i) memcpy(root, g_ar_root, sizeof root);
+        pthread_mutex_unlock(&g_ar_mu);
+        if (*root) area_ahead(root, e->name);
+        while (async_waiting()) usleep(2000);
+        // (what moves and appears on the screen keeps some room when the places have used theirs; the places next door stop earlier)
+        nr_pkey k; int full = room > 0 && __atomic_load_n(&g_npso, __ATOMIC_RELAXED) >= (uint64_t)(cap ? (strcmp(e->name, "common") ? room : cap / 2) : strncmp(e->name, "field/area/", 11) ? room + 1000 : room) * (low ? 6u : 10u) / 10; uint64_t before = __atomic_load_n(&g_npso, __ATOMIC_RELAXED);
+        if (!full && area_key(&g_ar.rec[g_ar.idx[e->first + i]], &k)) nr_pso_find(&k);
+        pthread_mutex_lock(&g_ar_mu);
+        if (__atomic_load_n(&g_npso, __ATOMIC_RELAXED) != before) g_arq[s].made++;
+        if (full) g_arq[s].next = e->n;
+        if (!--g_arq[s].live && g_arq[s].next >= e->n) { if (!cap && !full) g_ar_done[g_arq[s].area] = 1;
+            NLOG("area %s%s: %u of its %u pipelines made ahead in %.0f ms%s", low ? "next door " : "", e->name, g_arq[s].made, e->n, (pso_clock() - g_arq[s].t0) / 1e6, full ? " (stopped: enough pipelines kept)" : "");
+            while (g_ar_head != g_ar_tail && !g_arq[g_ar_head % ARQ].live && g_arq[g_ar_head % ARQ].next >= g_ar.ar[g_arq[g_ar_head % ARQ].area].n) g_ar_head++; }
+        pthread_mutex_unlock(&g_ar_mu);
+    }
+    return NULL;
+}
+static int area_put(uint32_t i, uint32_t low) {   // (under g_ar_mu) 0: no room
+    if (g_ar_done[i]) return 1;
+    for (uint32_t s = g_ar_head; s != g_ar_tail; s++) if (g_arq[s % ARQ].area == i) {
+        if (!low) g_arq[s % ARQ].low = 0;
+        if (g_arq[s % ARQ].next >= g_ar.ar[i].n && !g_arq[s % ARQ].live && !g_arq[s % ARQ].made) { g_arq[s % ARQ].next = 0; g_arq[s % ARQ].t0 = 0; pthread_cond_broadcast(&g_ar_cv); }   // (let go before)
+        return 1; }
+    if (g_ar_tail - g_ar_head >= ARQ) return 0;
+    static int started; if (!started) { started = 1; for (int t = pso_cap() ? 1 : 2; t > 0; t--) { pthread_t th; if (!pthread_create(&th, NULL, area_main, NULL)) pthread_detach(th); } }
+    memset(&g_arq[g_ar_tail % ARQ], 0, sizeof g_arq[0]); g_arq[g_ar_tail % ARQ].area = i; g_arq[g_ar_tail % ARQ].low = low; g_ar_tail++; pthread_cond_broadcast(&g_ar_cv); return 1;
+}
+static void area_ask(const char *root, size_t nr, const char *nm, size_t n) {
+    static int near_ = -1; if (near_ < 0) { const char *e = getenv("DM_NR_AREA_NEXT"); near_ = !e || atoi(e) != 0; }
+    pthread_mutex_lock(&g_ar_mu);
+    if (n && n < sizeof g_ar.ar[0].name && area_open()) {
+        uint32_t i = 0; while (i < g_ar.nar && (strncmp(g_ar.ar[i].name, nm, n) || g_ar.ar[i].name[n])) i++;
+        if (i < g_ar.nar) { const area_ent *e = &g_ar.ar[i]; area_put(i, 0);
+            if (near_ && e->ln) {   // the place's neighbours, once nothing else is asked for; those of the place before that were not started are let go
+                if (nr && nr < sizeof g_ar_root) { memcpy(g_ar_root, root, nr); g_ar_root[nr] = 0; }
+                for (uint32_t s = g_ar_head; s != g_ar_tail; s++) if (g_arq[s % ARQ].low && !g_arq[s % ARQ].next) g_arq[s % ARQ].next = g_ar.ar[g_arq[s % ARQ].area].n;
+                while (g_ar_head != g_ar_tail && !g_arq[g_ar_head % ARQ].live && g_arq[g_ar_head % ARQ].next >= g_ar.ar[g_arq[g_ar_head % ARQ].area].n) g_ar_head++;
+                for (uint32_t j = 0; j < e->ln; j++) if (!area_put(g_ar.link[e->lfirst + j], 1)) break; } }
+    }
+    pthread_mutex_unlock(&g_ar_mu);
+}
+static int g_ar_ready;   // (the device is there: pcache_open ran; an area asked for before is left to the draws)
+void nr_area_file(const char *path) {   // (hle_fs.c h_fs_OpenFile, the game's thread: a look at the name, no work here)
+    if (!path || !__atomic_load_n(&g_ar_ready, __ATOMIC_ACQUIRE)) return;
+    const char *p = strstr(path, "/archive/"), *e;
+    if (!p) { if ((e = strstr(path, ".ptcl")) && (p = strstr(path, "/bin/"))) area_ask(NULL, 0, p + 5, (size_t)(e - p - 5)); return; }   // (a particle file by its path below bin/)
+    size_t nr = (size_t)(p - path); p += 9; if (strncmp(p, "field/", 6) && strncmp(p, "demo/", 5) && strncmp(p, "app/", 4) && strncmp(p, "battle/", 7)) return;   // (Pokemon and characters: "common", made at the start)
+    if ((e = strstr(p, ".gfpak"))) area_ask(path, nr, p, (size_t)(e - p));
+}
+static void area_check(void) {   // DM_NR_AREA_CHECK: the listed pipelines whose vertex shader is an area's: how many of them the areas' list makes exactly
+    plist_rec *g = NULL; size_t ng = 0, cap = 0; char sp[1200]; FILE *f = seed_path(sp, sizeof sp) ? fopen(sp, "rb") : NULL; plist_rec r; unsigned hit = 0, near_ = 0, bad = 0;
+    pthread_mutex_lock(&g_ar_mu); int on = area_open(); pthread_mutex_unlock(&g_ar_mu);
+    for (uint32_t i = 0; on && i < g_ar.nrec; i++) { nr_pkey k; if (!area_key(&g_ar.rec[i], &k)) { bad++; continue; }
+        if (ng == cap) { cap = cap ? cap * 2 : 4096; g = realloc(g, cap * sizeof *g); } rec_of(&g[ng++], &k); }
+    unsigned diff[sizeof(plist_rec)] = { 0 };   // (not exact: where the closest one differs, by byte)
+    while (f && fread(&r, sizeof r, 1, f) == 1) { size_t best = 0, bd = sizeof r + 1; int vs = 0; const uint8_t *q = (const uint8_t *)&r;
+        for (size_t i = 0; i < ng && bd; i++) if (!memcmp(g[i].sk[0], r.sk[0], 8)) { vs = 1; const uint8_t *w = (const uint8_t *)&g[i]; size_t d = 0; for (size_t j = 0; j < sizeof r; j++) d += w[j] != q[j]; if (d < bd) { bd = d; best = i; } }
+        near_ += (unsigned)vs; hit += (unsigned)(vs && !bd);
+        if (vs && bd) { const uint8_t *w = (const uint8_t *)&g[best]; for (size_t j = 0; j < sizeof r; j++) diff[j] += w[j] != q[j]; } }
+    for (size_t j = 0; j < sizeof r; j++) if (diff[j] > 1) NLOG("areas' pipelines check: byte %zu of the record differs in %u", j, diff[j]);
+    if (f) fclose(f); free(g);
+    NLOG("areas' pipelines check: %u of the %u listed ones with an area's vertex shader come out exactly; %u of the areas' without their shaders", hit, near_, bad);
+}
+static void area_start(void) {   // (from pcache_open)
+    pthread_mutex_lock(&g_ar_mu); int on = area_open(); pthread_mutex_unlock(&g_ar_mu); if (!on) return;   // (read here, not on the game's thread)
+    __atomic_store_n(&g_ar_ready, 1, __ATOMIC_RELEASE);
+    const char *e = getenv("DM_NR_AREA_CHECK"); if (e && atoi(e) > 0) area_check();
+    area_ask(NULL, 0, "common", 6);
+    e = getenv("DM_NR_AREA_TEST"); if (e && *e) { const char *t = getenv("DM_NR_AREA_ROOT"); area_ask(t, t ? strlen(t) : 0, e, strlen(e)); };
+}
 typedef struct { VkPipeline p; uint64_t at; } pso_dead;
 static pso_dead *g_pdead; static int g_npdead, g_cpdead; static uint64_t g_pso_evicted;
 void gr_pipes_gone(void) __attribute__((weak));   // (gr_exec.c: its kept secondaries go at the next submission)
@@ -1212,6 +1447,8 @@ void nr_pso_evict(void) {   // nr_exec.c nr_exec_frame_end, at each present
     for (uint32_t i = 0; i < drop; i++) { pent *e = P[L[i].id]; e->pending = 2; }   // (marked: unlinked below)
     uint32_t gone = 0;
     for (int h = 0; h < PHASH; h++) { pent **pp = &g_ps[h]; while (*pp) { pent *e = *pp; if (e->pending == 2) { *pp = e->next;
+        { uint32_t kh = key_hash(&e->k); g_pso_gone[(kh >> 3) % PHASH] |= (uint8_t)(1u << (kh & 7)); }   // (rebuild_now)
+       
         if (g_npdead == g_cpdead) { g_cpdead = g_cpdead ? 2 * g_cpdead : 256; g_pdead = realloc(g_pdead, g_cpdead * sizeof *g_pdead); }
         g_pdead[g_npdead++] = (pso_dead){ e->p, now }; free(e); g_npso--; gone++; } else pp = &e->next; } }
     if (gone) atomic_fetch_add_explicit(&g_pso_evgen, 1, memory_order_release);
@@ -1221,17 +1458,22 @@ void nr_pso_evict(void) {   // nr_exec.c nr_exec_frame_end, at each present
         NLOG("pipelines kept: %u of %u left (%u destroyed, %llu so far)", live - gone, live, gone, (unsigned long long)g_pso_evicted); }
 }
 VkPipeline nr_cpso_get(nr_prog *pr) {
-    if (pr->cpipe || !pr->sh[5]) return pr->cpipe;
+    VkPipeline have = __atomic_load_n(&pr->cpipe, __ATOMIC_ACQUIRE), made = VK_NULL_HANDLE;
+    if (have || !pr->sh[5]) return have;
     VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pr->pl,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = pr->sh[5]->mod, .pName = "main" } };
     pthread_once(&g_pc_once, pcache_open);
     uint64_t t0 = pso_clock();
     if (g_nbad && bad_pipe(pr->sh[5]->hex, NULL)) { pso_count(t0); return VK_NULL_HANDLE; }
     t_bv = pr->sh[5]->hex; t_bf = NULL; int busy = busy_enter(t_bv, NULL);
-    if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &pr->cpipe)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); pr->cpipe = VK_NULL_HANDLE; }
+    if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &made)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); made = VK_NULL_HANDLE; }
     t_bv = NULL; busy_leave(busy);
     pso_count(t0);
-    return pr->cpipe;
+    if (!made) return VK_NULL_HANDLE;
+    // (the pre-build and the drawing thread may make the same one at once: the first is kept)
+    if (!__atomic_compare_exchange_n(&pr->cpipe, &have, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { nrv.vkDestroyPipeline(N.dev, made, NULL); return have; }
+    pcache_note_new(); plist_add_cs(pr->sh[5]);
+    return made;
 }
 // ---------- Captures as compute (nr_tfc.c): the capture variant of a program's vertex shader as a compute shader reading the vertex streams in f (spv_tf_compute), made
 // once per program layout and fetch list (a capture's formats rarely change: Arceus's field recording has one); a failure is remembered too, and that capture goes

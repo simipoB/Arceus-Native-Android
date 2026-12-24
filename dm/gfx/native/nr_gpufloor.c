@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdatomic.h>
 
 // msm_kgsl.h (uapi), the parts used here
 struct nr_kgsl_drawctxt_create { unsigned int flags, drawctxt_id; };
@@ -64,7 +65,56 @@ fail:
     close(g_fd); g_fd = -1;   // (closing the descriptor destroys its context and frees its memory)
     return -1;
 }
+// The GPU clock floor through Qualcomm's own driver (VK_QCOM_queue_perf_hint; after peanuts-native's vka_dev.c vka_gpu_floor / floor_auto, MIT as above): on by default
+//   where the driver has it (DM_NR_GPU_HINT=0: off; =<1-100>: a fixed floor at that % of the highest clock). The GPU's governor follows its busy time; at a capped
+//   30 / 40 the GPU idles part of every frame, so it clocks down and the same frame takes longer (peanuts-native measured 26-40 ms a frame at the governor's clocks
+//   against 10-13 ms with the floor, Adreno 840, 2026-11-05): the frame's GPU end then decides the frame rate, not its work. The floor follows the need, in steps
+//   of 25 %: every 30 frames the GPU's average time against the frame's period (the live target, capped by DM_FPS_CAP) and the frame rate those frames got: the GPU
+//   over 92 % of the period (80 until 12-23: on-time frames at 80 % need no more clock), or frames short of the target with the GPU over half of it, raise it a step; the full rate with the GPU under half the period for 60
+//   frames since the last change lowers it a step (each step down that is soon short again doubles that wait, up to 1800 frames). Heat (android_main.c dm_heat_level: 1 hot) holds its top at 50 %; battery saver (2) turns it off. A hint is
+//   the queue's state until changed; the kernel takes the highest of all queues' floors. Not phone-tested yet (12-22)
+typedef struct { VkStructureType sType; const void *pNext; uint32_t type, scale; } nr_perf_hint;   // (VkPerfHintInfoQCOM: 0 the driver's default, 2 the highest clock, 3 scaled)
+static VkResult (*g_hint_fn)(VkQueue, const nr_perf_hint *);
+static int g_hint_cur = -1, g_hint_fixed = -1;
+extern double dm_gpu_avg_ms(int n) __attribute__((weak));
+extern int dm_fps_live __attribute__((weak));
+extern _Atomic int dm_heat_level __attribute__((weak));
+void nr_gpu_hint_init(void *fn, int ext, int feat) {
+    const char *e = getenv("DM_NR_GPU_HINT"); g_hint_fixed = e && atoi(e) > 0 ? (atoi(e) > 100 ? 100 : atoi(e)) : -1;
+    g_hint_fn = (VkResult (*)(VkQueue, const nr_perf_hint *))fn;
+    NLOG("GPU clock floor (VK_QCOM_queue_perf_hint): %s", g_hint_fn ? (g_hint_fixed > 0 ? "on, fixed (DM_NR_GPU_HINT)" : "on, following the frame's need (DM_NR_GPU_HINT=0: off)")
+         : ext ? (feat ? "[RED] the driver gave no vkQueueSetPerfHintQCOM" : "the extension without the feature") : "not on this device");
+}
+static void hint_set(int s) {
+    if (!g_hint_fn || s == g_hint_cur) return;
+    nr_perf_hint h = { (VkStructureType)1000302000, NULL, s >= 100 ? 2u : s > 0 ? 3u : 0u, s > 0 && s < 100 ? (uint32_t)s : 0u };
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = g_hint_fn(N.q, &h); pthread_mutex_unlock(&g_nr_qmu);
+    static int said; if (g_hint_cur < 0 || said < 40) { said++; NLOG("GPU clock floor: %d %% (%s): %d", s, s >= 100 ? "highest" : s ? "scaled" : "the driver's governor", (int)r); }
+    if (r < 0) { NLOG("[RED] GPU clock floor refused (%d): off", (int)r); g_hint_fn = NULL; }
+    g_hint_cur = s;
+}
+static void hint_frame(void) {
+    if (!g_hint_fn) return;
+    int heat = &dm_heat_level ? atomic_load(&dm_heat_level) : 0, top = heat >= 2 ? 0 : heat == 1 ? 50 : 100;
+    if (g_hint_fixed > 0) { hint_set(g_hint_fixed < top ? g_hint_fixed : top); return; }
+    static uint64_t fr, t0, last_down; static int lvl, since, down_wait = 60;   // (12-23: from 0, was 50: raised only for frames that need it, power first)
+    since++; fr++;
+    if (lvl > top || g_hint_cur < 0) hint_set(lvl < top ? lvl : top);
+    if (fr % 30) return;
+    uint64_t now = mono_ns(); double got = t0 && now > t0 ? 30e9 / (double)(now - t0) : -1; t0 = now;   // (the frame rate over these 30 presents)
+    double gpu = dm_gpu_avg_ms ? dm_gpu_avg_ms(30) : -1; if (gpu <= 0 || got <= 0) return;   // (no timestamps: the level as it is)
+    int fps = &dm_fps_live && dm_fps_live > 0 ? dm_fps_live : 30; { const char *c = getenv("DM_FPS_CAP"); int cap = c ? atoi(c) : 0; if (cap >= 20 && cap < fps) fps = cap; }
+    double period = 1000.0 / fps; int short_ = got < 0.95 * fps;
+    // up: the GPU near the period, or frames short with the GPU over half of it (its end late on a slow clock; a short rate with little GPU time is the CPU's or a load's)
+    if (lvl < top && (gpu > 0.92 * period || (short_ && gpu > 0.5 * period))) {
+        if (fr - last_down < 300 && down_wait < 1800) down_wait *= 2;   // (short again soon after a step down: wait longer before the next one)
+        lvl += 25; since = 0;
+    } else if (lvl > 0 && !short_ && gpu < 0.5 * period && since >= down_wait) { lvl -= 25; since = 0; last_down = fr; }
+    if (lvl > top) lvl = top;
+    hint_set(lvl);
+}
 void nr_gpu_floor_beat(void) {
+    hint_frame();
     if (g_state < 0) return;
     uint64_t now = mono_ns();
     if (g_state && now - g_last_ns < (uint64_t)g_every_ms * 1000000ull) return;
@@ -82,4 +132,5 @@ void nr_gpu_floor_beat(void) {
 }
 #else
 void nr_gpu_floor_beat(void) {}
+void nr_gpu_hint_init(void *fn, int ext, int feat) { (void)fn; (void)ext; (void)feat; }
 #endif

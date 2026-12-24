@@ -181,15 +181,19 @@ static int tx_upload(VkCommandBuffer cb) {
     TX.ready = 1; return 1;
 }
 // The controls drawn over img (ext, fmt), which is in TRANSFER_DST layout and stays so. 0: nothing to draw
-int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
+// The controls in two halves (12-22): nr_ovl_prep outside any pass (the label atlas and the performance line uploaded, what to draw taken), then their draws either
+//   in a pass of their own (nr_ovl_draw) or in the present's upscaler pass (nr_ovl_draw_in, from nr_scale.c: the swapchain image then loaded and stored once a frame,
+//   not twice; dynamic rendering only, the pipelines are made for it there)
+static struct { dm_ovl_item it[128]; int n, rot, ok; VkPipeline p, tp; VkRenderPass rp; float tw, th; } OV;
+int nr_ovl_prep(VkCommandBuffer cb, VkFormat fmt, VkExtent2D ext) {
+    OV.ok = 0;
     if (!front_overlay || O.failed) return 0;
     int rot = nr_sc_rot(); float tw = (float)(rot & 1 ? ext.height : ext.width), th = (float)(rot & 1 ? ext.width : ext.height);   // (the controls laid out in the window's unturned size; the shader turns them)
-    dm_ovl_item it[128]; int n = front_overlay(it, 128, (int)tw, (int)th); if (n < 0) n = 0;
+    int n = front_overlay(OV.it, 128, (int)tw, (int)th); if (n < 0) n = 0;
     if (!n && !(TX.gen && TX.w)) return 0;
     if (!ovl_base()) { O.failed = 1; NRED_ONCE(131, "touch overlay: its atlas or layout not made"); return 0; }
-    VkPipeline p = ovl_pipe(fmt); VkImageView view = ovl_view(img, fmt); if (!p || !view) return 0;
+    VkPipeline p = ovl_pipe(fmt); if (!p) return 0;
     VkRenderPass rp = VK_NULL_HANDLE; for (int i = 0; i < O.npipe; i++) if (O.fmt[i] == fmt) rp = O.rp[i];
-    VkFramebuffer fbuf = rp ? ovl_fb(view, rp, ext) : VK_NULL_HANDLE; if (rp && !fbuf) return 0;
     if (!O.font_ready) {   // the label atlas, once, in this same command buffer
         VkImageMemoryBarrier fb = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = O.font, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -202,6 +206,36 @@ int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
     }
     int text = tx_upload(cb); VkPipeline tp = text ? tx_pipe(fmt, rp) : VK_NULL_HANDLE;
     if (!n && !tp) return 0;
+    OV.n = n; OV.rot = rot; OV.p = p; OV.tp = tp; OV.rp = rp; OV.tw = tw; OV.th = th; OV.ok = 1;
+    return 1;
+}
+static void ovl_rec(VkCommandBuffer cb, VkExtent2D ext) {
+    VkViewport v = { 0, 0, (float)ext.width, (float)ext.height, 0, 1 }; VkRect2D sc = { { 0, 0 }, ext };
+    nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
+    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, OV.p);
+    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, O.pl, 0, 1, &O.ds, 0, NULL);
+    for (int i = 0; i < OV.n; i++) {
+        const dm_ovl_item *q = &OV.it[i];
+        ovl_pc pc = { { q->x, q->y, q->w, q->h }, { q->r, q->g, q->b, q->a }, { (float)q->shape, q->ring, q->radius, q->h > 0 ? q->w / q->h : 1 },
+                      { (float)q->glyph, q->gscale > 0 ? q->gscale : 0.5f, q->galpha, q->gdark }, { OV.tw, OV.th }, (float)OV.rot };
+        nrv.vkCmdPushConstants(cb, O.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        nrv.vkCmdDraw(cb, 6, 1, 0, 0);
+    }
+    if (OV.tp) {   // the performance line, 1:1 at its place
+        nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, OV.tp);
+        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, TX.pl, 0, 1, &TX.ds, 0, NULL);
+        ovl_pc pc = { { (float)TX.x, (float)TX.y, (float)TX.up_w, (float)TX.up_h }, { 1, 1, 1, 1 }, { 0 }, { (float)TX.up_w / TX_W, (float)TX.up_h / TX_H, 0, 0 }, { OV.tw, OV.th }, (float)OV.rot };
+        nrv.vkCmdPushConstants(cb, TX.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        nrv.vkCmdDraw(cb, 6, 1, 0, 0);
+        __atomic_store_n(&TX.drawn_ns, tx_now(), __ATOMIC_RELAXED);
+    }
+    OV.ok = 0;
+}
+int nr_ovl_draw_in(VkCommandBuffer cb, VkExtent2D ext) { if (!OV.ok || OV.rp || !N.dynren) return 0; ovl_rec(cb, ext); return 1; }   // (inside the caller's pass, after nr_ovl_prep)
+int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
+    if (!nr_ovl_prep(cb, fmt, ext)) return 0;
+    VkImageView view = ovl_view(img, fmt); if (!view) { OV.ok = 0; return 0; }
+    VkRenderPass rp = OV.rp; VkFramebuffer fbuf = rp ? ovl_fb(view, rp, ext) : VK_NULL_HANDLE; if (rp && !fbuf) { OV.ok = 0; return 0; }
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -212,25 +246,7 @@ int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext) {
     if (rp) { VkRenderPassBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fbuf, .renderArea = { { 0, 0 }, ext } };
               nrv.vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE); }
     else nrv.vkCmdBeginRendering(cb, &ri);
-    VkViewport v = { 0, 0, (float)ext.width, (float)ext.height, 0, 1 }; VkRect2D sc = { { 0, 0 }, ext };
-    nrv.vkCmdSetViewport(cb, 0, 1, &v); nrv.vkCmdSetScissor(cb, 0, 1, &sc);
-    nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, O.pl, 0, 1, &O.ds, 0, NULL);
-    for (int i = 0; i < n; i++) {
-        const dm_ovl_item *q = &it[i];
-        ovl_pc pc = { { q->x, q->y, q->w, q->h }, { q->r, q->g, q->b, q->a }, { (float)q->shape, q->ring, q->radius, q->h > 0 ? q->w / q->h : 1 },
-                      { (float)q->glyph, q->gscale > 0 ? q->gscale : 0.5f, q->galpha, q->gdark }, { tw, th }, (float)rot };
-        nrv.vkCmdPushConstants(cb, O.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        nrv.vkCmdDraw(cb, 6, 1, 0, 0);
-    }
-    if (tp) {   // the performance line, 1:1 at its place
-        nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
-        nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, TX.pl, 0, 1, &TX.ds, 0, NULL);
-        ovl_pc pc = { { (float)TX.x, (float)TX.y, (float)TX.up_w, (float)TX.up_h }, { 1, 1, 1, 1 }, { 0 }, { (float)TX.up_w / TX_W, (float)TX.up_h / TX_H, 0, 0 }, { tw, th }, (float)rot };
-        nrv.vkCmdPushConstants(cb, TX.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        nrv.vkCmdDraw(cb, 6, 1, 0, 0);
-        __atomic_store_n(&TX.drawn_ns, tx_now(), __ATOMIC_RELAXED);
-    }
+    ovl_rec(cb, ext);
     if (rp) nrv.vkCmdEndRenderPass(cb); else nrv.vkCmdEndRendering(cb);
     ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ib.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);

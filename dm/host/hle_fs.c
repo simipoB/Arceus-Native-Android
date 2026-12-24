@@ -426,6 +426,25 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; save data 
 }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
+// The new save reaches the storage before it takes the committed one's name, and the swap itself after it: a phone that runs out of battery or is switched off hard
+//   right after a save keeps either the old save or the new one, never a new one with empty files. DM_SAVE_SYNC=0: left to the system, as before
+static int save_sync_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_SAVE_SYNC"); v = !(e && !strcmp(e, "0")); } return v; }
+static int sync_path(const char *p, int dir) {   // 0, or the errno
+    int fd = open(p, O_RDONLY | O_CLOEXEC | (dir ? O_DIRECTORY : 0)); if (fd < 0) return errno ? errno : EIO;
+    int e = fsync(fd) ? errno : 0; close(fd); return e == EINVAL || e == ENOTSUP ? 0 : e;   // (a file system with nothing to sync there)
+}
+static int sync_tree(const char *p) {   // 0, or the first errno
+    DIR *d = opendir(p); if (!d) return errno ? errno : EIO;
+    struct dirent *e; int r = 0, k;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char f[1600]; struct stat st; if (snprintf(f, sizeof f, "%s/%s", p, e->d_name) >= (int)sizeof f) { if (!r) r = ENAMETOOLONG; continue; }
+        if (lstat(f, &st)) { if (!r) r = errno; continue; }
+        k = S_ISDIR(st.st_mode) ? sync_tree(f) : S_ISREG(st.st_mode) ? sync_path(f, 0) : 0; if (!r) r = k;
+    }
+    closedir(d); k = sync_path(p, 1); return r ? r : k;
+}
+static void sync_parent(const char *p) { char d[1100]; snprintf(d, sizeof d, "%s", p); char *s = strrchr(d, '/'); if (!s || s == d) return; *s = 0; int e = sync_path(d, 1); if (e) LOG("save commit: the folder of %s could not be synced (errno=%d)", p, e); }
 HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv; transactional save: the whole work directory tree is cloned, then swapped atomically with the committed directory (renamex_np RENAME_SWAP)", Result, h_fs_Commit, const char *name) {
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int i = 0; while (i < g_nmnt && strcmp(g_mnt[i].name, name)) i++;
@@ -458,11 +477,12 @@ HLE_FORCE("_ZN2nn2fs6CommitEPKc", "fsp-srv; transactional save: the whole work d
         return RES_FAIL;
     }
     char neu[1100]; snprintf(neu, sizeof neu, "%s.new", g_mnt[i].commit);
-    Result r = RES_OK;
+    Result r = RES_OK; int serr = 0;
     if (!access(neu, F_OK)) rm_tree(neu);
     if (clonefile(g_mnt[i].dir, neu, 0)) { LOG("[RED] save commit: clonefile %s failed errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
+    else if (save_sync_on() && (serr = sync_tree(neu)) && (serr == EIO || serr == ENOSPC || serr == EDQUOT)) { LOG("[RED] save commit: the new save could not be written to the storage errno=%d (committed version unchanged)", serr); rm_tree(neu); r = RES_FAIL; }
     else if (renamex_np(neu, g_mnt[i].commit, RENAME_SWAP)) { LOG("[RED] save commit: atomic swap failed errno=%d (committed version unchanged)", errno); rm_tree(neu); r = RES_FAIL; }
-    else rm_tree(neu);                                                  // the old version that was swapped out
+    else { if (save_sync_on()) sync_parent(g_mnt[i].commit); rm_tree(neu); }   // the old version that was swapped out
     // Timing readouts (integer microseconds, no floating point): how long the clone + atomic swap took; how long in total from this transaction's first save write to the end of the commit (the game writing files + the commit; 0 = no save write in this transaction)
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
@@ -501,6 +521,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (g_fslog && fd < 4096) { pthread_mutex_lock(&g_fslog_lock); free(g_fdpath[fd]); g_fdpath[fd] = strdup(path); pthread_mutex_unlock(&g_fslog_lock); }
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     { extern void dm_fps_scene_file(const char *path); dm_fps_scene_file(path); }   // (loader.c: Sword / Shield's stadium crowd holds 30 fps)
+    { extern void nr_area_file(const char *path) __attribute__((weak)); if (nr_area_file) nr_area_file(hp); }   // (nr_shader.c: a field area's pipelines made ahead)
     return RES_OK;
 }
 _Atomic uint64_t dm_fs_read_bytes;   // bytes the game has read from its files (android_main.c: a burst of reads is a load)

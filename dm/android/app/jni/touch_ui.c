@@ -35,13 +35,21 @@ enum { C_STICK, C_CAM, C_RSTICK, C_A, C_B, C_X, C_Y, C_L, C_R, C_ZL, C_ZR, C_PLU
 typedef struct { float cx, cy, r; int glyph, shown; uint64_t btn; } ctl;
 static ctl g_c[NCTL];
 static float g_w, g_h;
-static struct { int32_t id; int target; float x0, y0, x, y, lx, ly; double lt, t0; int thr, lp, aim, pm, held_log; } g_ptr[10];   // (aim: this finger landed while aiming: its lift throws)
+static struct { int32_t id; int target; float x0, y0, x, y, lx, ly; double lt, t0; int thr, lp, aim, pm, held_log, lk; float qx, qy; } g_ptr[10];   // (lk: 1 the finger has begun to turn the camera, look_on; 2 it went too far to be a press and hold; qx, qy: where the look was last taken from)
+//   // (aim: this finger landed while aiming: its lift throws)
 // (pm: this finger was down before the open menu opened: it does nothing in the menu until it lifts; held_log: its long hold was logged)
 static int g_aim;   // aiming after a tap on the throw button: ZR held until the throw   // (thr: this finger's swipe became a throw)   // (t0: when the finger landed)   // fingers down: id, what they hold, where, last move (camera)
 static uint64_t g_btn; static int32_t g_lx, g_ly, g_rx, g_ry;
 static double g_held_until[NCTL];                   // the 80 ms minimum press
 static float g_cam_vx, g_cam_vy; static double g_cam_t;   // the camera finger's speed (pixels / s) and when it last moved
 static float g_stick_x, g_stick_y, g_knob_x, g_knob_y; static int g_stick_on;
+// The controls are laid out in the size they are drawn at (front_overlay: the swapchain's). On a 1440p panel the swapchain is smaller than the window
+//   (DM_NR_SC_LIMIT=1080: 2340x1080 on a 3120x1440 window, the display scales it up), while Android's fingers come in window pixels. The two sizes took turns
+//   laying the controls out, so a finger was measured against a ring 3/4 its drawn size: full tilt short of the ring and the edge-run Dash firing inside it (the
+//   S26+, 12-18: "moving around weird"). Fingers are scaled into the drawn size (g_isx / g_isy), and touch_ui_event lays out in it too
+static float g_dw, g_dh, g_isx = 1.0f, g_isy = 1.0f;
+#define EV_X(e, k) (AMotionEvent_getX((e), (k)) * g_isx)
+#define EV_Y(e, k) (AMotionEvent_getY((e), (k)) * g_isy)
 static float g_rknob_x, g_rknob_y; static int g_rstick_on;
 static double g_inner_t;   // the last touch of the D-pad or the right stick   // the right stick: its base stays put, the knob follows the thumb
 static int g_visible = 1;
@@ -194,6 +202,13 @@ static void back_place_locked(void) {
 //   lands is the centre, and held away from it the camera keeps turning, faster the further), and whether the right stick is drawn (DM_TOUCH_RSTICK=off hides it)
 static int g_cam_pct = -1, g_cam_stick = -1, g_rs_off = -1;
 static int cam_pct(void) { if (g_cam_pct < 0) { const char *e = getenv("DM_TOUCH_CAM_SENS"); int v = e ? atoi(e) : 100; g_cam_pct = v < 25 || v > 300 ? 100 : v; } return g_cam_pct; }
+// Direct look (Legends: Arceus, DM_TOUCH_CAMERA empty; "drag" = through the stick as before, "stick"): the finger's movement goes to the game's camera as it is
+//   (dm/host/arc_look.c). With it a quick swipe up looks up; it throws no more (the throw button does)
+extern int dm_look_ready(void) __attribute__((weak)); extern int dm_look_live(void) __attribute__((weak)); extern void dm_look_add(float x, float y) __attribute__((weak));
+static int g_cam_drag = -1;
+extern int dm_cam_aim_pct(void) __attribute__((weak)); extern int dm_cam_invert(void) __attribute__((weak));   // (hle_hid.c: the aiming speed and the inverted axes)
+static int look_on(void) { if (g_cam_drag < 0) { const char *e = getenv("DM_TOUCH_CAMERA"); g_cam_drag = e && *e; }
+    return !g_cam_drag && dm_look_ready && dm_look_live && dm_look_add && dm_look_ready(); }
 static int cam_stick(void) { if (g_cam_stick < 0) { const char *e = getenv("DM_TOUCH_CAMERA"); g_cam_stick = e && !strcmp(e, "stick"); } return g_cam_stick; }
 int rs_off(void) { if (g_rs_off < 0) { const char *e = getenv("DM_TOUCH_RSTICK"); g_rs_off = e && !strcmp(e, "off"); } return g_rs_off; }
 // The on-screen right stick tilts from where the thumb landed, as the left one does, not from its drawn centre: a thumb landing right of the centre turned the
@@ -391,7 +406,7 @@ static void recompute_locked(void) {
     if (g_aim && (menu || (GESTURES_ON && touch_menu_cutscene()))) g_aim = 0;   // a menu opened or a cutscene began: no aiming
     if (g_aim) b |= DM_BTN_ZR | (aim_lock() ? DM_BTN_ZL : 0);   // aiming: the throw held, and the lock-on (aim_lock)
     if (t < g_lock_until && aim_lock()) b |= DM_BTN_ZL;
-    for (int i = 0; i < 10; i++) if (GESTURES_ON && !cam_stick() && g_ptr[i].id >= 0 && g_ptr[i].target == C_CAM && !g_ptr[i].thr && !g_ptr[i].aim && !touch_menu_active() && t - g_ptr[i].t0 > 0.32 &&
+    for (int i = 0; i < 10; i++) if (GESTURES_ON && !cam_stick() && g_ptr[i].id >= 0 && g_ptr[i].target == C_CAM && !g_ptr[i].thr && !g_ptr[i].aim && !(g_ptr[i].lk > 1 && look_on()) && !touch_menu_active() && t - g_ptr[i].t0 > 0.32 &&
                                      fabsf(g_ptr[i].x - g_ptr[i].x0) < g_h * 0.04f && fabsf(g_ptr[i].y - g_ptr[i].y0) < g_h * 0.04f) { if (!g_ptr[i].lp) fprintf(stderr, "[touch] lock on\n"); g_ptr[i].lp = 1; b |= DM_BTN_ZL; }   // press and hold: ZL (lock on)
     for (int i = 0; i < 10; i++) if (g_ptr[i].id >= 0 && g_ptr[i].lp) b |= DM_BTN_ZL;   // a throw swipe holds ZR (aim) until the finger lifts (throw)
     if (rstick || (b & (DM_BTN_UP | DM_BTN_DOWN | DM_BTN_LEFT | DM_BTN_RIGHT))) g_inner_t = t;   // held: stays clear
@@ -433,6 +448,7 @@ static void recompute_locked(void) {
         if (g_aim) { sx *= AIM_FINE_PCT / 100.0f; sy *= AIM_FINE_PCT / 100.0f; }
         g_rx = ax(sx); g_ry = ax(sy); }
     else if (!GESTURES_ON) { g_rx = ax(g_cam_vx / vmax); g_ry = ax(-g_cam_vy / vmax); }   // Sword / Shield, Scarlet / Violet: the finger's speed straight to the stick, as released
+    else if (look_on() && dm_look_live()) g_rx = g_ry = 0;   // the camera takes the movement itself (the MOVE event): no stick
     else { static float ex, ey; static double et; double dt = et > 0 ? t - et : 0; et = t;   // Legends: Arceus: the finger's speed followed over 70 ms
         float k = dt > 0 ? 1.0f - expf(-(float)dt / 0.07f) : 1.0f, tx = g_cam_vx / vmax, ty = -g_cam_vy / vmax;
         ex += (tx - ex) * k; ey += (ty - ey) * k; if (fabsf(ex) < 0.01f && tx == 0) ex = 0; if (fabsf(ey) < 0.01f && ty == 0) ey = 0;
@@ -463,7 +479,7 @@ static void edit_event(const AInputEvent *e) {
     size_t idx = (size_t)((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
     if (act == AMOTION_EVENT_ACTION_CANCEL) { for (int i = 0; i < 10; i++) g_ep[i].id = -1; g_pinch.active = 0; return; }
     if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-        size_t k = act == AMOTION_EVENT_ACTION_DOWN ? 0 : idx; float x = AMotionEvent_getX(e, k), y = AMotionEvent_getY(e, k);
+        size_t k = act == AMOTION_EVENT_ACTION_DOWN ? 0 : idx; float x = EV_X(e, k), y = EV_Y(e, k);
         if (act == AMOTION_EVENT_ACTION_DOWN) { for (int i = 0; i < 10; i++) g_ep[i].id = -1; g_pinch.active = 0; }
         int c = edit_hit(x, y);
         if (!g_pinch.active) for (int i = 0; i < 10; i++) if (g_ep[i].id >= 0) {   // a second finger, anywhere: pinch the first finger's control, else the one last touched
@@ -475,7 +491,7 @@ static void edit_event(const AInputEvent *e) {
             g_ep[i].ox = c >= 0 ? g_c[c].cx - x : 0; g_ep[i].oy = c >= 0 ? g_c[c].cy - y : 0; break; }
     } else if (act == AMOTION_EVENT_ACTION_MOVE) {
         float px[10], py[10]; int n = 0;
-        for (size_t k = 0; k < AMotionEvent_getPointerCount(e); k++) { int32_t id = AMotionEvent_getPointerId(e, k); float x = AMotionEvent_getX(e, k), y = AMotionEvent_getY(e, k);
+        for (size_t k = 0; k < AMotionEvent_getPointerCount(e); k++) { int32_t id = AMotionEvent_getPointerId(e, k); float x = EV_X(e, k), y = EV_Y(e, k);
             for (int i = 0; i < 10; i++) if (g_ep[i].id == id) { g_ep[i].x = x; g_ep[i].y = y; }
             for (int i = 0; i < 10; i++) if (g_ep[i].id == id && g_ep[i].c >= 0) {
                 if (fabsf(x - g_ep[i].x0) > g_h * 0.03f || fabsf(y - g_ep[i].y0) > g_h * 0.03f) g_ep[i].mv = 1;
@@ -486,7 +502,7 @@ static void edit_event(const AInputEvent *e) {
     } else if (act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_POINTER_UP) {
         int32_t id = AMotionEvent_getPointerId(e, act == AMOTION_EVENT_ACTION_UP ? 0 : idx); double t = now_s();
         for (int i = 0; i < 10; i++) if (g_ep[i].id == id) { int c = g_ep[i].c;
-            float mx = AMotionEvent_getX(e, act == AMOTION_EVENT_ACTION_UP ? 0 : idx) - g_ep[i].x0, my = AMotionEvent_getY(e, act == AMOTION_EVENT_ACTION_UP ? 0 : idx) - g_ep[i].y0;
+            float mx = EV_X(e, act == AMOTION_EVENT_ACTION_UP ? 0 : idx) - g_ep[i].x0, my = EV_Y(e, act == AMOTION_EVENT_ACTION_UP ? 0 : idx) - g_ep[i].y0;
             if (c >= 0 && t - g_ep[i].t0 < 0.3 && mx * mx + my * my < g_h * g_h * 0.0004f) {   // a tap: a double tap toggles the control
                 if (g_last_tap_c == c && t - g_last_tap_t < 0.4 && c != C_PLUS && c != C_MINUS && c != C_MENU) { g_c[c].shown = !g_c[c].shown; edit_store(c); g_last_tap_c = -1; click_locked(); }
                 else { g_last_tap_c = c; g_last_tap_t = t; } }
@@ -524,6 +540,8 @@ static void edit_holds_locked(void) {
 void touch_ui_event(const AInputEvent *e, float w, float h, uint64_t *btn, int32_t s[4]) {
     touch_menu_discover_start();   // (once; nothing unless DM_TOUCH_DISCOVER=1)
     pthread_mutex_lock(&g_mu);
+    g_isx = g_isy = 1.0f;   // (the drawn size once known and of the window's shape: fingers scaled into it)
+    if (g_dw > 0 && g_dh > 0 && w > 0 && h > 0 && fabsf(g_dw / g_dh - w / h) < 0.02f * (w / h)) { g_isx = g_dw / w; g_isy = g_dh / h; w = g_dw; h = g_dh; }
     layout(w, h); back_place_locked(); g_visible = 1; g_touch_t = now_s();
     if (g_edit) { edit_event(e); *btn = 0; s[0] = s[1] = s[2] = s[3] = 0; pthread_mutex_unlock(&g_mu); return; }
     int32_t act = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
@@ -531,12 +549,12 @@ void touch_ui_event(const AInputEvent *e, float w, float h, uint64_t *btn, int32
     uint64_t before = g_btn;
     if (act == AMOTION_EVENT_ACTION_CANCEL) for (int i = 0; i < 10; i++) g_ptr[i].id = -1;
     else if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-        size_t k = act == AMOTION_EVENT_ACTION_DOWN ? 0 : idx; float x = AMotionEvent_getX(e, k), y = AMotionEvent_getY(e, k);
+        size_t k = act == AMOTION_EVENT_ACTION_DOWN ? 0 : idx; float x = EV_X(e, k), y = EV_Y(e, k);
         if (act == AMOTION_EVENT_ACTION_DOWN) for (int i = 0; i < 10; i++) g_ptr[i].id = -1;
         int t = target_at(x, y);
         if (t >= 0) for (int i = 0; i < 10; i++) if (g_ptr[i].id < 0) {
             if (t == C_STICK || t == C_CAM) for (int j = 0; j < 10; j++) if (g_ptr[j].id >= 0 && (g_ptr[j].target == C_STICK || g_ptr[j].target == C_CAM) && now_s() - g_ptr[j].t0 < 0.25) g_two_t = now_s();
-            g_ptr[i].thr = g_ptr[i].lp = g_ptr[i].pm = g_ptr[i].held_log = 0; g_ptr[i].aim = g_aim && (t == C_RSTICK || t == C_CAM); g_ptr[i].id = AMotionEvent_getPointerId(e, k); g_ptr[i].target = t; g_ptr[i].x0 = g_ptr[i].x = g_ptr[i].lx = x; g_ptr[i].y0 = g_ptr[i].y = g_ptr[i].ly = y; g_ptr[i].lt = g_ptr[i].t0 = now_s();
+            g_ptr[i].thr = g_ptr[i].lp = g_ptr[i].pm = g_ptr[i].held_log = g_ptr[i].lk = 0; g_ptr[i].aim = g_aim && (t == C_RSTICK || t == C_CAM); g_ptr[i].id = AMotionEvent_getPointerId(e, k); g_ptr[i].target = t; g_ptr[i].x0 = g_ptr[i].x = g_ptr[i].lx = x; g_ptr[i].y0 = g_ptr[i].y = g_ptr[i].ly = y; g_ptr[i].lt = g_ptr[i].t0 = now_s();
             if (t >= C_A && t != C_THROW && t != C_LOCK && !(t == C_PLUS && ride_swipe())) g_held_until[t] = now_s() + 0.08;
             if (t == C_LOCK) { g_lockon = !g_lockon; fprintf(stderr, "[touch] lock-on %s\n", g_lockon ? "on" : "off"); }
             if (t == C_RSTICK || (t >= C_UP && t <= C_RIGHT)) g_inner_t = now_s();
@@ -620,12 +638,22 @@ void touch_ui_event(const AInputEvent *e, float w, float h, uint64_t *btn, int32
         for (size_t k = 0; k < AMotionEvent_getPointerCount(e); k++) {
             int32_t id = AMotionEvent_getPointerId(e, k);
             for (int i = 0; i < 10; i++) if (g_ptr[i].id == id) {
-                g_ptr[i].x = AMotionEvent_getX(e, k); g_ptr[i].y = AMotionEvent_getY(e, k);
-                if (g_ptr[i].target == C_CAM && !g_ptr[i].thr && act == AMOTION_EVENT_ACTION_MOVE && GESTURES && field_gest() && now_s() - g_ptr[i].t0 < 0.3 && !touch_menu_active() && !touch_menu_blocked()) {   // a quick swipe up: a throw
+                g_ptr[i].x = EV_X(e, k); g_ptr[i].y = EV_Y(e, k);
+                if (g_ptr[i].target == C_CAM && !g_ptr[i].thr && act == AMOTION_EVENT_ACTION_MOVE && GESTURES && field_gest() && !look_on() && now_s() - g_ptr[i].t0 < 0.3 && !touch_menu_active() && !touch_menu_blocked()) {   // a quick swipe up: a throw
                     float up = g_ptr[i].y0 - g_ptr[i].y; if (up > g_h * 0.10f && fabsf(g_ptr[i].x - g_ptr[i].x0) < up * 0.5f) { g_ptr[i].thr = 1; g_cam_vx = g_cam_vy = 0; click_locked(); }
                 }
                 if ((g_ptr[i].target == C_CAM || g_ptr[i].target == C_THROW) && !g_ptr[i].thr && act == AMOTION_EVENT_ACTION_MOVE) {   // the finger's speed, smoothed (the throw button's finger aims)
                     double t = now_s(), dt = t - g_ptr[i].lt;
+                    if (g_ptr[i].lk < 2 && look_on()) { float far = hypotf(g_ptr[i].x - g_ptr[i].x0, g_ptr[i].y - g_ptr[i].y0);   // (a tap's tremble turns nothing; the turn starts from here, without a jump)
+                        if (far > g_h * 0.02f) { if (!g_ptr[i].lk) { g_ptr[i].qx = g_ptr[i].x; g_ptr[i].qy = g_ptr[i].y; } g_ptr[i].lk = 2; }
+                        else if (far > g_h * 0.008f && !g_ptr[i].lk) { g_ptr[i].lk = 1; g_ptr[i].qx = g_ptr[i].x; g_ptr[i].qy = g_ptr[i].y; } }
+                    if (g_ptr[i].lk) { if (!g_edit && !touch_menu_active() && !touch_menu_map() && look_on()) {
+                        int fine = g_aim || g_ptr[i].lp || g_ptr[i].target == C_THROW; for (int j = 0; j < 10; j++) if (g_ptr[j].id >= 0 && (g_ptr[j].lp || g_ptr[j].target == C_THROW)) fine = 1;
+                        float k = (float)cam_pct() / 100.0f * (fine ? AIM_FINE_PCT / 100.0f : 1.0f) / g_h;
+                        if (fine && dm_cam_aim_pct) k *= (float)dm_cam_aim_pct() / 100.0f;
+                        int iv = dm_cam_invert ? dm_cam_invert() : 0;
+                        dm_look_add((g_ptr[i].x - g_ptr[i].qx) * (iv & 1 ? -k : k), (g_ptr[i].y - g_ptr[i].qy) * (iv & 2 ? k : -k)); }
+                        g_ptr[i].qx = g_ptr[i].x; g_ptr[i].qy = g_ptr[i].y; }
                     if (dt > 0.001) { float vx = (g_ptr[i].x - g_ptr[i].lx) / (float)dt, vy = (g_ptr[i].y - g_ptr[i].ly) / (float)dt;
                         g_cam_vx = g_cam_vx * 0.5f + vx * 0.5f; g_cam_vy = g_cam_vy * 0.5f + vy * 0.5f; g_cam_t = t;
                         g_ptr[i].lx = g_ptr[i].x; g_ptr[i].ly = g_ptr[i].y; g_ptr[i].lt = t; }
@@ -645,11 +673,11 @@ void touch_ui_hide(void) { pthread_mutex_lock(&g_mu); g_visible = 0; pthread_mut
 int touch_ui_probe(char *out, int n) {
     pthread_mutex_lock(&g_mu); int k = 0; out[0] = 0;
     if (g_w > 0) for (int c = 0; c < NCTL && k < n; c++) { if (c == C_CAM || c == C_SEL || (c == C_BACK && !g_c[c].shown)) continue;
-        k += snprintf(out + k, (size_t)(n - k), "%s %.0f %.0f %.0f %d\n", CTL_NAME[c], g_c[c].cx, g_c[c].cy, g_c[c].r, g_c[c].shown && !ctl_off(c)); }
+        k += snprintf(out + k, (size_t)(n - k), "%s %.0f %.0f %.0f %d\n", CTL_NAME[c], g_c[c].cx / g_isx, g_c[c].cy / g_isy, g_c[c].r / g_isy, g_c[c].shown && !ctl_off(c)); }   // (window pixels)
     pthread_mutex_unlock(&g_mu); return k < n ? k : n - 1;
 }
 const char *touch_ui_target_name(float x, float y) {
-    pthread_mutex_lock(&g_mu); int t = g_w > 0 ? target_at(x, y) : -2; pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_mu); int t = g_w > 0 ? target_at(x * g_isx, y * g_isy) : -2; pthread_mutex_unlock(&g_mu);
     return t == -2 ? "" : t < 0 ? "none" : CTL_NAME[t];
 }
 // The app lost focus or went to the background (android_main.c): every finger let go. Android does not always send the lift or a cancel for fingers down when a
@@ -779,7 +807,7 @@ void touch_ui_setting(const char *key, const char *value) {
     else if (!strcmp(key, "DM_TOUCH_ZLZR")) { g_zlzr = value && !strcmp(value, "on") ? 1 : value && !strcmp(value, "off") ? 0 : -1; g_w = g_h = 0; }
     else if (!strcmp(key, "DM_TOUCH_STICKS")) { g_float = value && !strcmp(value, "floating"); g_w = g_h = 0; }
     else if (!strcmp(key, "DM_TOUCH_CAM_SENS")) { int v = value ? atoi(value) : 100; g_cam_pct = v < 25 || v > 300 ? 100 : v; }
-    else if (!strcmp(key, "DM_TOUCH_CAMERA")) g_cam_stick = value && !strcmp(value, "stick");
+    else if (!strcmp(key, "DM_TOUCH_CAMERA")) { g_cam_stick = value && !strcmp(value, "stick"); g_cam_drag = value && *value; }
     else if (!strcmp(key, "DM_TOUCH_RSTICK")) { g_rs_off = value && !strcmp(value, "off"); g_w = g_h = 0; }
     else if (!strcmp(key, "DM_TOUCH_MENU")) touch_menu_mode(value);
 #ifdef __ANDROID__
@@ -803,6 +831,7 @@ static void prefs(void) {
 }
 int front_overlay(dm_ovl_item *it, int max, int width, int height) {
     pthread_mutex_lock(&g_mu); prefs();
+    g_dw = (float)width; g_dh = (float)height;   // (touch_ui_event lays out in this size too)
     layout((float)width, (float)height); back_place_locked();
     frame_input_locked();
     int n = 0;

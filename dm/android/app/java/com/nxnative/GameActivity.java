@@ -56,14 +56,15 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     // The lowest display mode of at least 60 Hz that the game's frames divide evenly: 60 Hz for a 30 fps game on a 120 Hz phone, which otherwise keeps its
     //   panel at 120 (more power, more heat, and a hot phone slows down) or drops it to 30 (a late frame then waits a whole 33 ms refresh). With frame
     //   generation on: 120 Hz, as android_main.c window_rate asks (each picture gets a timed slot). The engine reads the new rate within a second
-    void displayMode() {
+    void displayMode() { displayMode(GameSettings.get(this, "DM_FPS_TARGET"), GameSettings.get(this, "DM_FRAMEGEN")); }
+    void displayMode(String f, String fg) {   // (for these values: DeviceCheck tries each mode with its own)
         if (android.os.Build.VERSION.SDK_INT < 30) return;
         try {
             android.view.Display d = getDisplay(); if (d == null) return;
             int want = 0;
             if (!GameSettings.get(this, "DM_DISPLAY_RATE").equals("phone")) {
-                String fg = GameSettings.get(this, "DM_FRAMEGEN"); boolean gen = GameSettings.frameGenDev(this) && !fg.isEmpty() && !fg.equals("off");   // (locked off for now)
-                String f = GameSettings.get(this, "DM_FPS_TARGET"); int fps = f.equals("60") && GameSettings.has60(this) ? 60 : 30;
+                boolean gen = GameSettings.frameGenDev(this) && !fg.isEmpty() && !fg.equals("off");   // (locked off for now)
+                int fps = f.equals("60") && GameSettings.has60(this) ? 60 : 30;
                 if (GameSettings.galar(this) && !f.equals("30") && GameSettings.maxRefresh(this) >= 119) fps = 120;   // (Sword / Shield: 40 / 60 in 120 Hz slots, android_main.c)
                 android.view.Display.Mode cur = d.getMode(), best = null;
                 for (android.view.Display.Mode m : d.getSupportedModes()) {
@@ -131,16 +132,18 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     // ---------- rumble (hle_hid.c → touch_ui.c dm_rumble): the game's motor strength 0..1, about every 100 ms while it lasts, on the engine's haptic thread ----------
     // the controller's own motor when the one in use has one, else the phone's (DM_RUMBLE: "" both, "pad" controllers only, "off" none); each call is a 150 ms pulse
     private volatile android.os.Vibrator padVib; private android.os.Vibrator phoneVib; private String rumbleMode; private long rumbleRead;
+    private float rumbleK = 1;
     public void rumble(float amp) {
         long now = android.os.SystemClock.uptimeMillis();
-        if (rumbleMode == null || now - rumbleRead > 3000) { rumbleMode = GameSettings.get(this, "DM_RUMBLE"); rumbleRead = now; }
+        if (rumbleMode == null || now - rumbleRead > 3000) { rumbleMode = GameSettings.get(this, "DM_RUMBLE"); rumbleRead = now;
+            float k = 1; try { String l = GameSettings.get(this, "DM_RUMBLE_LEVEL"); if (!l.isEmpty()) k = Math.max(0.1f, Math.min(1, Integer.parseInt(l) / 100f)); } catch (NumberFormatException e) { } rumbleK = k; }
         if (rumbleMode.equals("off")) return;
         android.os.Vibrator v = padVib;
         if (v == null && !rumbleMode.equals("pad")) { if (phoneVib == null) phoneVib = getSystemService(android.os.Vibrator.class); v = phoneVib; }
         if (v == null || !v.hasVibrator()) return;
         if (amp < 0.03f) { v.cancel(); return; }
         if (!v.hasAmplitudeControl() && amp < 0.3f) return;   // (an on / off motor: only the stronger rumbles, or it buzzes all the time)
-        int a = v.hasAmplitudeControl() ? Math.max(1, Math.min(255, Math.round(amp * 255))) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+        int a = v.hasAmplitudeControl() ? Math.max(1, Math.min(255, Math.round(amp * rumbleK * 255))) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
         try { v.vibrate(android.os.VibrationEffect.createOneShot(150, a)); } catch (RuntimeException e) { }
     }
     @SuppressWarnings("deprecation")
@@ -249,7 +252,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         if (gpuName == null || gpuName.isEmpty()) { gpuName = ""; try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(GameSettings.dir(this), "gpu.txt")))) { String l = r.readLine(); if (l != null) gpuName = l.trim(); } catch (java.io.IOException e) { } }
         android.os.PowerManager pm = getSystemService(android.os.PowerManager.class); String heat = "";
         if (pm != null) { int s = pm.getCurrentThermalStatus(); heat = s >= android.os.PowerManager.THERMAL_STATUS_SEVERE ? " " + T.t(this, "hot") : s >= android.os.PowerManager.THERMAL_STATUS_MODERATE ? " " + T.t(this, "warm") : ""; }
-        return String.format(java.util.Locale.ROOT, "%s fps · %.0f °C%s · %s · %s %.1f GB · %d%%", fps, temp, heat, gpuName.isEmpty() ? "GPU" : gpuName, T.t(this, "free"), mi.availMem / 1e9, level);
+        return String.format(java.util.Locale.ROOT, "%s fps · %.0f °C%s · %s · %s %.1f GB · %d%%", fps, temp, heat, gpuName.isEmpty() ? "GPU" : gpuName, T.t(this, "free"), mi.availMem / 1e9, level) + power().line();
     }
     // Shaders the game saves while it runs (a mod's new effect, nvn_vk.c mtl_shader_seen): translated now in the background into the folder the engine watches
     // (setup_game.py --captures --live, nvn_vk.c live_check), so they draw a few seconds later instead of after a restart. Kept out of the game's way on every phone, nothing
@@ -306,7 +309,9 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         }, "live shaders");
         t.setPriority(Thread.MIN_PRIORITY); t.setDaemon(true); t.start();
     }
-    @Override protected void onResume() { super.onResume(); check(); displayMode(); gyro(); batteryOn(); osSaver(); calibTipArm(); }
+    @Override protected void onResume() { super.onResume(); check(); displayMode(); gyro(); batteryOn(); osSaver(); calibTipArm(); power().start(); }
+    // the battery's power and the menu's Play for goal (Power.java)
+    private Power power; Power power() { if (power == null) power = new Power(this); return power; }
     // the last screenshot to another app (Android's share sheet); the picture is the app's own MediaStore entry, read permission handed over with it
     void shareShot() {
         android.net.Uri u = lastShot; if (u == null) return;
@@ -381,10 +386,12 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         if (listen) callH.postDelayed(audioOthersR, 5000);   // (to see a minute go by)
         else if (g < 1) callH.postDelayed(audioOthersR, gainLow - now + 50);   // (back to full after the answer)
     }
-    @Override protected void onPause() { gyroOff(); batteryOff(); tipH.removeCallbacks(tipR); super.onPause(); }
+    @Override protected void onPause() { DeviceCheck.cancel(); gyroOff(); batteryOff(); tipH.removeCallbacks(tipR); if (power != null) power.stop(); super.onPause(); }
     // Low battery (once a session, off the charger): at 15 % a note to save soon, and battery-saver pacing for the rest of this session (as the menu's Power: Battery
     //   saver, not stored; Legends: Arceus, which has no Power setting: the note only). A player who chose Battery saver or plugs in sees nothing
-    private boolean lowSaid; private android.content.BroadcastReceiver batRx;
+    private boolean lowSaid; boolean lowSaver;   // lowSaver: that saver is on; the menu's Power setting ends it
+    String powerNow() { return lowSaver ? "saver" : GameSettings.get(this, "DM_POWER"); }   // DM_POWER as this session has it
+    private android.content.BroadcastReceiver batRx;
     private void batteryOn() {
         if (batRx != null || lowSaid) return;
         batRx = new android.content.BroadcastReceiver() { @Override public void onReceive(android.content.Context c, Intent i) {
@@ -392,7 +399,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
             boolean plugged = i.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0;
             if (lowSaid || plugged || lv < 0 || lv > 15) return;
             lowSaid = true; boolean saver = "saver".equals(GameSettings.get(GameActivity.this, "DM_POWER")) || GameSettings.arceus(GameActivity.this);   // (Legends: Arceus: no Power setting, none switched on)
-            if (!saver) GameMenu.live("DM_POWER", "saver");
+            if (!saver) { lowSaver = true; if (!DeviceCheck.running()) GameMenu.live("DM_POWER", "saver"); }   // (a test puts it on at its end)
             android.widget.Toast.makeText(GameActivity.this, saver ? T.t(GameActivity.this, "Battery at %d %%: save in the game soon", lv)
                 : T.t(GameActivity.this, "Battery at %d %%: save in the game soon. Battery saver is on until the game closes", lv), android.widget.Toast.LENGTH_LONG).show();
             batteryOff(); } };

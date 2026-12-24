@@ -4,7 +4,8 @@
 // and given to MediaCodec as its own csd-0 / csd-1. Pictures come out of MediaCodec in presentation order through its byte-buffer output, in one of the two standard layouts
 // (YUV420 semi-planar = NV12, or planar = I420) at the stride / slice height the output format names; each is copied as NV12 at its own size into a queue, and leaves it
 // cropped or padded to the size the game asks for (or as RGBA, BT.601 video range, in the native texture mode). End of stream (mavc_take with flush): MediaCodec gets the
-// end-of-stream flag and gives up what it still holds.
+// end-of-stream flag and gives up what it still holds; a decoder that fails or gives nothing for a second then counts as empty, so a movie always ends. A decoder Android
+// took away (the app in the background, another app's video) is opened again at the next packet.
 #include "hle_movie_avc.h"
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
@@ -17,7 +18,7 @@
 typedef struct { uint8_t *nv12; int w, h; int64_t pts; } pic;
 struct mavc {
     uint8_t sps[512], pps[512]; int nsps, npps, dirty;
-    AMediaCodec *mc; int eos_sent, eos_seen;
+    AMediaCodec *mc; int eos_sent, eos_seen, broken;   // (broken: MediaCodec answered with an error)
     int ow, oh, ostride, oslice, ofmt, cl, ct, cr, cb;   // the output format: size, stride, slice height, colour format, crop
     int qcom, qslice;   // a Qualcomm decoder (OMX.qcom / c2.qti), and the luma rows its semi-planar layout really has (read_format)
     pic q[QMAX]; int nq;
@@ -26,7 +27,7 @@ struct mavc {
 };
 
 mavc *mavc_new(void) { mavc *a = calloc(1, sizeof *a); if (!a) { fprintf(stderr, "[dm] movie: AVC decoder allocation failed\n"); abort(); } return a; }
-static void close_codec(mavc *a) { if (a->mc) { AMediaCodec_stop(a->mc); AMediaCodec_delete(a->mc); a->mc = NULL; } a->eos_sent = a->eos_seen = 0; }
+static void close_codec(mavc *a) { if (a->mc) { AMediaCodec_stop(a->mc); AMediaCodec_delete(a->mc); a->mc = NULL; } a->eos_sent = a->eos_seen = a->broken = 0; }
 void mavc_drop(mavc *a) {
     for (int i = 0; i < a->nq; i++) free(a->q[i].nv12);
     a->nq = 0;
@@ -130,7 +131,8 @@ static void drain(mavc *a, int64_t wait_us) {
         AMediaCodecBufferInfo info; ssize_t i = AMediaCodec_dequeueOutputBuffer(a->mc, &info, wait_us);
         if (i == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) { read_format(a); continue; }
         if (i == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
-        if (i < 0) return;
+        if (i == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return;
+        if (i < 0) { a->broken = 1; if (a->eos_sent) a->eos_seen = 1; LOGR("MediaCodec's output failed (%zd, first case)\n", i); return; }
         if (!a->ofmt) read_format(a);
         size_t sz = 0; uint8_t *b = AMediaCodec_getOutputBuffer(a->mc, (size_t)i, &sz);
         if (b && info.size > 0) keep_pic(a, b + info.offset, (size_t)info.size, info.presentationTimeUs);
@@ -149,7 +151,7 @@ static void au_add(void *ctx, const uint8_t *nal, size_t n) {   // the access un
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
     au_ctx c = {a, 0}; each_nal(p, (size_t)n, au_add, &c);
     if (!c.len) return 0;
-    if ((a->dirty || !a->mc) && !open_codec(a)) return -1;
+    if ((a->dirty || !a->mc || a->broken) && !open_codec(a)) return -1;
     for (int tries = 0; tries < 50; tries++) {   // an input buffer, taking pictures out meanwhile so the decoder never stalls on a full output
         ssize_t i = AMediaCodec_dequeueInputBuffer(a->mc, 2000);
         if (i >= 0) {
@@ -158,6 +160,7 @@ int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
             memcpy(b, a->au, c.len); AMediaCodec_queueInputBuffer(a->mc, (size_t)i, 0, c.len, (uint64_t)pts_us, 0);
             drain(a, 0); return 0;
         }
+        if (i != AMEDIACODEC_INFO_TRY_AGAIN_LATER) { a->broken = 1; LOGR("MediaCodec's input failed (%zd, first case): opened again at the next packet\n", i); return -1; }
         drain(a, 0);
     }
     LOGR("MediaCodec takes no more input (first case)\n");
@@ -177,10 +180,17 @@ static void nv12_rgba(const pic *s, uint8_t *dst, int w, int h) {
 int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
     if (a->mc) {
         if (flush && !a->eos_sent) {   // end of stream: MediaCodec gives up what it still holds
-            ssize_t i = AMediaCodec_dequeueInputBuffer(a->mc, 10000);
-            if (i >= 0) { AMediaCodec_queueInputBuffer(a->mc, (size_t)i, 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM); a->eos_sent = 1; }
+            for (int k = 0; k < 50 && !a->eos_sent && !a->broken; k++) {   // (a full decoder frees an input as its pictures are taken out)
+                ssize_t i = AMediaCodec_dequeueInputBuffer(a->mc, 10000);
+                if (i >= 0) { AMediaCodec_queueInputBuffer(a->mc, (size_t)i, 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM); a->eos_sent = 1; }
+                else if (i != AMEDIACODEC_INFO_TRY_AGAIN_LATER) a->broken = 1;
+                else if (a->nq < QMAX - 1) drain(a, 0); else break;   // (no room for more pictures: this one goes first, the next call goes on)
+            }
         }
-        drain(a, flush && !a->nq ? 20000 : 0);
+        // the end of the movie: a picture, or none left; a second without either and the decoder counts as empty (the caller waits for the end-of-stream flag)
+        if (flush && !a->nq && a->eos_sent) { for (int k = 0; k < 50 && !a->nq && !a->eos_seen; k++) drain(a, 20000);
+            if (!a->nq && !a->eos_seen) { a->eos_seen = 1; LOGR("MediaCodec never gave the end of the stream: the movie ends here\n"); } }
+        else drain(a, 0);
     }
     if (!a->nq) return 0;
     pic s = a->q[0]; memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);

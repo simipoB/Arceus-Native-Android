@@ -910,3 +910,71 @@ Photo mode is not available for this game yet	Le mode photo n'est pas encore dis
 A free camera: the world pauses and the HUD goes. Left stick: fly. Right stick: look. ZR / ZL: up / down. R / L: tilt. D-pad up / down: zoom; left / right: speed. A: pause or play the world. X: HUD. Y: screenshot. Stick click: back to the game's view. B: leave. − and B on a controller; touch: the on-screen controls do the same.	Une caméra libre : le monde se met en pause et l'interface disparaît. Stick gauche : voler. Stick droit : regarder. ZR / ZL : monter / descendre. R / L : incliner. Croix haut / bas : zoom ; gauche / droite : vitesse. A : mettre en pause ou relancer le monde. X : interface. Y : capture d'écran. Clic d'un stick : revenir à la vue du jeu. B : quitter. − et B sur une manette ; tactile : les commandes à l'écran font de même.
 Photo mode: sticks fly and look, A pauses or plays the world, Y takes a screenshot, B leaves	Mode photo : les sticks volent et regardent, A met en pause ou relance le monde, Y fait une capture, B quitte
 Photo mode: sticks fly and look, Y takes a screenshot, B leaves. The world keeps moving at fixed 60 fps: choose 30 or Dynamic to pause it	Mode photo : les sticks volent et regardent, Y fait une capture, B quitte. À 60 fps fixes le monde continue de bouger : choisissez 30 ou Dynamique pour le mettre en pause
+Measuring the phone's power…	Mesure de la consommation du téléphone…
+This phone does not report its battery's charge: no goal.	Ce téléphone n'indique pas la charge de sa batterie : pas d'objectif.
+This phone does not report its battery's current: no measurement.	Ce téléphone n'indique pas le courant de sa batterie : pas de mesure.
+Turn off the phone's battery saver first: it slows the phone.	Désactivez d'abord l'économiseur de batterie du téléphone : il le ralentit.
+%s left	encore %s
+30 fps after 2 minutes without a button or touch, your own frame rate again at the first input	30 i/s après 2 minutes sans bouton ni toucher, votre fréquence revient à la première action
+30 fps	30 i/s
+A copy of your save is made each time the game starts after you played, and every 20 minutes while you play once the game has saved. Put one back and the game uses it from the next start; your current save is kept as a backup too.	Une copie de votre sauvegarde est faite à chaque démarrage du jeu après une partie, et toutes les 20 minutes pendant que vous jouez, dès que le jeu a sauvegardé. Remettez-en une et le jeu l'utilise au prochain démarrage ; votre sauvegarde actuelle est aussi conservée.
+A steady 30 fps, the 3D a little softer, the phone cooler and the battery longer	30 i/s stables, la 3D un peu plus douce, un téléphone plus frais et plus d'autonomie
+A steady 40 fps, the 3D drawn a little softer. Uses more battery	40 i/s stables, la 3D un peu plus douce. Consomme plus de batterie
+About a minute and a half: runs each mode where you stand and measures the frame rate, late frames, power and heat, then says which one this phone holds. Walk around meanwhile. Your settings come back after it.	Environ une minute et demie : essaie chaque mode là où vous êtes et mesure la fréquence d'images, les images en retard, la consommation et la chaleur, puis indique celui que ce téléphone tient. Promenez-vous pendant ce temps. Vos réglages reviennent ensuite.
+Aiming sensitivity	Sensibilité de la visée
+Battery saver and a %d %% 3D scale	Économie de batterie et une échelle 3D de %d %%
+Battery saver on	Économie de batterie activée
+Both	Les deux
+Custom	Personnalisé
+Frame generation pictures	Images générées
+Full 1080p always, at a steady 30 fps, with Smooth motion so it moves like 60	Toujours en 1080p complet, à 30 i/s stables, avec Mouvement fluide pour bouger comme à 60
+Goal: %s more; %s.	Objectif : encore %s ; %s.
+Graphics was tested without its full picture, which needs a restart. For a full test: choose Graphics, restart the game, test again.	Graphismes a été testé sans son image complète, qui demande un redémarrage. Pour un test complet : choisissez Graphismes, redémarrez le jeu, puis refaites le test.
+Gyro sensitivity	Sensibilité du gyroscope
+Holds steady	Reste stable
+How should the game run?	Comment le jeu doit-il tourner ?
+How the game runs	Comment le jeu tourne
+Invert camera	Inverser la caméra
+Keep my settings	Garder mes réglages
+Keeps the battery going for 2 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Fait tenir la batterie 2 heures à partir de maintenant : Économie de batterie, puis une échelle 3D plus basse, seulement si nécessaire ; remonte quand il y a de la marge
+Keeps the battery going for 3 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Fait tenir la batterie 3 heures à partir de maintenant : Économie de batterie, puis une échelle 3D plus basse, seulement si nécessaire ; remonte quand il y a de la marge
+Keeps the battery going for 4 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Fait tenir la batterie 4 heures à partir de maintenant : Économie de batterie, puis une échelle 3D plus basse, seulement si nécessaire ; remonte quand il y a de la marge
+Keeps the battery going for an hour from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	Fait tenir la batterie une heure à partir de maintenant : Économie de batterie, puis une échelle 3D plus basse, seulement si nécessaire ; remonte quand il y a de la marge
+Left / right	Gauche / droite
+Left / right: push left to look right	Gauche / droite : poussez à gauche pour regarder à droite
+Look	Regarder
+Look: drag anywhere and the view turns with your finger, exactly as far as it moves. Throw with the throw button	Regarder : glissez n'importe où et la vue tourne avec votre doigt, exactement de la même distance. Lancez avec le bouton de lancer
+Measured here: %s of %s fps, %s %% late	Mesuré ici : %s sur %s i/s, %s %% en retard
+No change	Aucun changement
+No change: always your own frame rate	Aucun changement : toujours votre fréquence d'images
+Not measured: loading screens came in between	Non mesuré : des écrans de chargement sont survenus
+Not possible with the older engine	Impossible avec l'ancien moteur
+Not steady	Instable
+Nothing changes	Rien ne change
+Now %.1f W	Actuellement %.1f W
+Off: your own Power and 3D render scale, always	Désactivé : toujours vos propres réglages Énergie et échelle du rendu 3D
+On the charger: the goal waits, nothing is held back.	En charge : l'objectif attend, rien n'est limité.
+Part of it applies from the next start: restart the game	Une partie s'applique au prochain démarrage : redémarrez le jeu
+Play for %s: %s to last	Jouer pendant %s : doit tenir %s
+Play for %s: room to spare, %s	Jouer pendant %s : il y a de la marge, %s
+Play for	Jouer pendant
+Play for: the time is up, your own settings are back	Jouer pendant : le temps est écoulé, vos réglages sont de retour
+Recommended for this phone: %s	Recommandé pour ce téléphone : %s
+Steady, but without the full picture	Stable, mais sans l'image complète
+Test this phone	Tester ce téléphone
+Testing this phone: %s, %s of %s. Keep walking around	Test de ce téléphone : %s, %s sur %s. Continuez à marcher
+The best picture this phone holds, at a steady 30 fps	La meilleure image que ce téléphone tient, à 30 i/s stables
+The phone was warm during this test. Cool, it may hold more: test again later.	Le téléphone était chaud pendant ce test. Froid, il tiendra peut-être plus : refaites le test plus tard.
+This cannot be measured on this phone: it does not report when a frame is shown. Your settings are unchanged.	Impossible à mesurer sur ce téléphone : il n'indique pas quand une image s'affiche. Vos réglages n'ont pas changé.
+This phone, measured	Ce téléphone, mesuré
+Up / down	Haut / bas
+Up / down: push up to look down	Haut / bas : poussez vers le haut pour regarder en bas
+Up to 60 fps, the 3D drawn a little softer. Uses the most battery	Jusqu'à 60 i/s, la 3D un peu plus douce. Consomme le plus de batterie
+Use %s	Utiliser %s
+Vibration strength	Intensité des vibrations
+When nobody plays	Quand personne ne joue
+Your own mix of the settings below	Votre propre mélange des réglages ci-dessous
+ZeroFG: frame generation that comes with the app (no Lossless.dll needed); Vulkan 1.3 GPUs	ZeroFG : génération d'images fournie avec l'app (sans Lossless.dll) ; GPU Vulkan 1.3
+about %s left	environ %s restantes
+charging	en charge
+your own settings	vos propres réglages

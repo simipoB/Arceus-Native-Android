@@ -41,6 +41,7 @@ static struct {
 } P;
 static gr_vk_cb *g_transient[4096]; static int g_ntransient;   // this frame's one-time secondaries, freed at frame end
 static void sec_flush(void) { if (!P.sec) return; gr_vk_secondary_end(P.sec); gr_vk_execute(P.sec); if (g_ntransient < 4096) g_transient[g_ntransient++] = P.sec; else gr_vk_secondary_free(P.sec); P.sec = NULL; P.sec_draws = 0; }
+static uint64_t g_sdraws;   // (draws of the scene: with a depth buffer bound; gr_scene_draws_total)
 static uint64_t g_draws, g_pdraws0;   // (g_draws: declared again below with the other counters; g_pdraws0: g_draws when the open pass began, DM_NR_LOGPASS)
 // (DM_GR_STATS: a pass begun on the same targets as the pass that ended last, counted by the line that ended that one: the splits a merge could remove)
 static struct { int valid, line; p_set_rt rt; } g_lastend; static struct { int line; uint64_t n; } g_again[24];
@@ -191,6 +192,30 @@ static int shadow_skip(const p_set_rt *rt) {
     return g_sm[i].skip;
 }
 static uint64_t g_rt_merged, g_noout_skipped;
+// No window (the background, or the screen off: android_main.c keeps the game playing with its sound, bg_play): nobody sees its pictures, yet each frame still
+//   cost the GPU ~13 ms and gr ~2.6 ms (Shield, S26+ 12-19, hot, 24 fps with the screen off). Once the window has been gone 2 s, draws are left out: the pass work,
+//   descriptors and the GPU's. Kept: a transform feedback capture and a draw whose shaders write storage (what the game may read back), copies, clears, compute,
+//   counters. Left-out draws still count in g_draws (gr_draws_total: hle_nvn.c's loading detector must not take a hidden frame for a loading screen). The first frame
+//   with a window again is drawn whole. DM_GR_HIDDEN=0: drawn as before; DM_GR_HIDDEN_TEST=1 (PC replay): as if hidden from the start
+static _Atomic uint64_t g_hid_since;   // (CLOCK_MONOTONIC ns when the window went; 0 while there is one)
+static int g_hid_now; static uint64_t g_hid_skipped, g_hid_frames, g_hid_from;
+extern int gr_vk_writes_storage(const gr_draw_state *S) __attribute__((weak));
+void gr_window_gone(int gone);
+void gr_window_gone(int gone) {
+    if (!gone) { atomic_store(&g_hid_since, 0); return; }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    uint64_t z = 0; atomic_compare_exchange_strong(&g_hid_since, &z, now ? now : 1);
+}
+static void hidden_frame(void) {   // (each submission's start: whether this one's draws are left out)
+    static int on = -1, test; if (on < 0) { const char *e = getenv("DM_GR_HIDDEN"); on = !(e && !strcmp(e, "0")); e = getenv("DM_GR_HIDDEN_TEST"); test = e && !strcmp(e, "1"); }
+    int h = 0;
+    if (on && test) h = 1;
+    else if (on) { uint64_t s = atomic_load(&g_hid_since);
+        if (s) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; h = now - s >= 2000000000ull; } }
+    if (h && !g_hid_now) { g_hid_from = g_hid_skipped; g_hid_frames = 0; LOG("[gr] no window for 2 s: draws left out until it comes back (DM_GR_HIDDEN=0: drawn as before)"); }
+    if (!h && g_hid_now) LOG("[gr] window back: %llu draws left out over %llu frames while hidden", (unsigned long long)(g_hid_skipped - g_hid_from), (unsigned long long)g_hid_frames);
+    g_hid_now = h; if (h) g_hid_frames++;
+}
 // A pass begun for a draw or clear (tile levers, gr_vk.c): the begin sees that op, so what it chose holds for it, and the op is then counted as the pass's. If the op
 //   still breaks the begin's choices (DM_GR_TILE_TEST=2 makes it so: the begin leaves its first op out), the pass ends at once and begins again at its place
 static int begin_for(const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds) {
@@ -408,7 +433,12 @@ static void split_check(void) {
     if (g_ncache > CACHE_MAX) cache_evict();
     if (g_splits == 1 || !(g_splits & 63)) LOG("[gr] a submission sent in parts (%llu parts so far): too many secondaries in one", (unsigned long long)g_splits);
 }
+static int carried_into(const p_set_rt *rt) {   // (a clear carried for one of these targets' images)
+    for (int j = 0; j < g_ncr; j++) { const tex_t *c = CR[j].ds ? CR[j].rt.depth : CR[j].rt.color[0]; for (int i = 0; c && i < rt->n && i < 8; i++) if (rt->color[i] && rt->color[i]->mem == c->mem) return 1; }
+    return 0;
+}
 static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
+    if (P.rt_set && P.rt.depth) g_sdraws++;   // (left-out ones too: the loading detector's count)
     if (g_rt_skip && !into) return;   // (a shadow map skipped this frame: shadow_skip)
     if (S.rast_discard) {   // a transform feedback capture: on the primary, in an empty pass of its own (the open pass ends); without capturing, nothing to do
         if (!S.tf_on) return;
@@ -427,15 +457,18 @@ static void draw_in(gr_vk_cb *into, const p_draw *dw, const p_draw_idx *di) {
         if (!w && (S.tf_on || !gr_vk_writes_storage || gr_vk_writes_storage(&S))) w = 1;   // (a shader stage that writes storage, by its reflection: bindings stay
                                                                                            //   bound from earlier draws, so what is bound says nothing)
         if (!w) { g_noout_skipped++; return; } } }
+    if (g_hid_now && !S.tf_on && gr_vk_writes_storage && !gr_vk_writes_storage(&S)) { g_hid_skipped++; g_draws++; return; }   // (no window: hidden_frame)
+    int mm = !P.open && P.rt_set && !pend_any() && !carried_into(&P.rt) && gr_vk_memo && gr_vk_memo_drawn; if (mm && gr_vk_memo(&P.rt, &S, &B, dw, di)) { g_draws++; return; }   // (the draw memo, gr_vk.c: its target holds what it would write)
     if (gr_vk_sgsr && gr_vk_sgsr(&P.rt, &S, &B, 1)) { pass_end(); gr_vk_sgsr(&P.rt, &S, &B, 0); }   // (DM_NR_SGSR: the scaled images this draw samples upscaled first, outside the pass)
     if (P.open && gr_vk_hazard && gr_vk_hazard(&S, &B)) pass_end();
     if (gr_vk_narrow_check && gr_vk_narrow_check(&S, &B)) { pass_end(); gr_vk_want_full(); }   // (narrow barriers: its vertex side reads what a pass just drew)
     int nb = gr_vk_bounce_prepare ? gr_vk_bounce_prepare(&S, &B, 1) : 0; if (nb) { pass_end(); gr_vk_bounce_prepare(&S, &B, 0); }   // (misaligned writable storage: copied to aligned slots outside the pass first, nr_exec.c)   // (the draw samples a target of the open pass: it ends first and the next one loads what it stored, as nr_exec.c)
     if (P.open && gr_vk_guard && gr_vk_guard(&S, dw, di, NULL, NULL)) pass_end();   // (tile levers: the draw breaks what the pass began with: it begins again, gr_vk.c)
     if (!P.sec) split_check();
-    if (!P.open && !begin_for(dw, di, NULL, NULL)) return;
-    if (!P.sec && !(P.sec = gr_vk_secondary_begin())) return;
-    if (g_sub.on) { uint32_t keep = S.chmask.mask; for (int i = 0; i < 8; i++) if (!(g_sub.mask >> i & 1)) S.chmask.mask &= ~(0xfu << (4 * i));   // (DM_GR_SUBSET: the slots the game did not set)
+    if (!P.open && !begin_for(dw, di, NULL, NULL)) { if (mm) gr_vk_memo_drawn(0); return; }
+    if (!P.sec && !(P.sec = gr_vk_secondary_begin())) { if (mm) gr_vk_memo_drawn(0); return; }
+    if (mm) gr_vk_memo_drawn(gr_vk_draw(P.sec, &S, &B, dw, di));
+    else if (g_sub.on) { uint32_t keep = S.chmask.mask; for (int i = 0; i < 8; i++) if (!(g_sub.mask >> i & 1)) S.chmask.mask &= ~(0xfu << (4 * i));   // (DM_GR_SUBSET: the slots the game did not set)
         gr_vk_draw(P.sec, &S, &B, dw, di); S.chmask.mask = keep; g_sub.draws++; }
     else gr_vk_draw(P.sec, &S, &B, dw, di);
     g_draws++; P.sec_draws++;
@@ -447,6 +480,7 @@ typedef void (*walker_fn)(const void *key, int depth, gr_vk_cb *into, int state_
 static void walk(const gr_list *l, int depth, gr_vk_cb *into, int state_only);
 static void walk_gr_w(const void *key, int depth, gr_vk_cb *into, int state_only) { walk(key, depth, into, state_only); }
 static void cached_call(const void *key, uint64_t serial, int depth, walker_fn w) {
+    if (gr_vk_memo_touch) gr_vk_memo_touch();
     if (!P.sec) split_check();
     // (the pass is begun below only for a kept secondary: a list walked in begins it at its first draw (draw_in), so a nested list of state alone begins none.
     //   S25+ 11-30: Adreno's vkCmdBeginRendering maps a large block each time, 11 % of the render thread)
@@ -782,7 +816,7 @@ void gr_exec_submit(const gr_list *l) {
 }
 static void submit_locked(const gr_list *l, const uint8_t *nvn) {   // (a gr list, or an NVN command list: SiGfx's own, submitted through an nn::gfx object)
     static int init; if (!init++) state_reset();
-    gr_vk_frame_begin();
+    gr_vk_frame_begin(); hidden_frame();
     {   // a descriptor ID now holds something else (hle_nvn.c reg_note): the kept secondaries that bound it go (cache_drop_changed); a pool gone: all go
       static uint64_t pseen; int pool_went = g_pool_gen != pseen; pseen = g_pool_gen;
       { static uint64_t gseen; uint64_t g = atomic_load(&g_pipe_gen); if (g != gseen) { gseen = g; pool_went = 1; } }   // (a pool went: as a descriptor change)
@@ -806,7 +840,7 @@ void gr_exec_nvn_begin(void);
 static struct timespec g_nvn_t0;   // (the PC player's submissions: gr's own time for each, begin to the end of recording, logged every 60 as the phone's)
 void gr_exec_nvn_begin(void) {
     static int init; if (!init++) state_reset();
-    gr_vk_frame_begin(); P.open = 0; P.sec = NULL; P.sec_draws = 0; g_dirty = 1; PD.cn = PD.dson = 0; g_ncr = 0; g_lastend.valid = 0;
+    gr_vk_frame_begin(); hidden_frame(); P.open = 0; P.sec = NULL; P.sec_draws = 0; g_dirty = 1; PD.cn = PD.dson = 0; g_ncr = 0; g_lastend.valid = 0;
     clock_gettime(CLOCK_MONOTONIC, &g_nvn_t0);
 }
 void gr_exec_nvn(const uint8_t *handle);
@@ -844,3 +878,5 @@ void gr_exec_submit_nvn(const uint8_t *handle) {
 // the draws gr made so far (hle_nvn.c's load detector counts them with the renderer's: a frame of the game renderer is not a loading screen)
 uint64_t gr_draws_total(void);
 uint64_t gr_draws_total(void) { return g_draws; }
+uint64_t gr_scene_draws_total(void);
+uint64_t gr_scene_draws_total(void) { return g_sdraws; }

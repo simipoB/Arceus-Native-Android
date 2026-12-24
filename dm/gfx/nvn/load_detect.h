@@ -68,6 +68,9 @@ static inline int load_det_poll(load_det *d, uint64_t t, uint64_t b) {
 // The frame pacing of a load (L1, DM_LOAD_PACE): game = the game's own interval, as on the console (today's behaviour); display = one refresh of the display
 //   per frame; free = no hold. The hold the next acquire waits for, given the pacer's slot for this frame, the game's period and one refresh
 enum { LP_GAME = 0, LP_DISPLAY = 1, LP_FREE = 2 };
+// Where the scene's draws are counted, only a picture with fewer than this many is paced that way: a small room stays under LD_DRAWS too, and there a load is told
+//   until the reads were quiet for 3 s, so the game (which steps by frames) would run at double speed behind an opened door
+enum { LP_BARE = 8 };
 static inline uint64_t load_pace_period(int mode, int loading, uint64_t period, uint64_t refresh) {
     if (!loading || mode == LP_GAME || !period) return period;
     if (mode == LP_FREE) return 0;

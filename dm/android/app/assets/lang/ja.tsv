@@ -910,3 +910,71 @@ Photo mode is not available for this game yet	このゲームではまだフォ�
 A free camera: the world pauses and the HUD goes. Left stick: fly. Right stick: look. ZR / ZL: up / down. R / L: tilt. D-pad up / down: zoom; left / right: speed. A: pause or play the world. X: HUD. Y: screenshot. Stick click: back to the game's view. B: leave. − and B on a controller; touch: the on-screen controls do the same.	自由カメラ：世界が止まり、HUD が消えます。左スティック：移動。右スティック：視点。ZR / ZL：上 / 下。R / L：傾き。十字キー上 / 下：ズーム、左 / 右：速度。A：世界の停止 / 再開。X：HUD。Y：スクリーンショット。スティック押し込み：ゲームの視点に戻る。B：終了。コントローラーでは − と B、タッチでは画面のボタンで同じ操作ができます。
 Photo mode: sticks fly and look, A pauses or plays the world, Y takes a screenshot, B leaves	フォトモード：スティックで移動と視点、A で世界の停止 / 再開、Y でスクリーンショット、B で終了
 Photo mode: sticks fly and look, Y takes a screenshot, B leaves. The world keeps moving at fixed 60 fps: choose 30 or Dynamic to pause it	フォトモード：スティックで移動と視点、Y でスクリーンショット、B で終了。固定 60 fps では世界は動き続けます。止めるには 30 か ダイナミック を選んでください
+Measuring the phone's power…	端末の消費電力を測定中…
+This phone does not report its battery's charge: no goal.	この端末は電池残量を報告しないため、目標は使えません。
+This phone does not report its battery's current: no measurement.	この端末は電池の電流を報告しないため、測定できません。
+Turn off the phone's battery saver first: it slows the phone.	先に端末のバッテリーセーバーをオフにしてください。端末が遅くなります。
+%s left	残り%s
+30 fps after 2 minutes without a button or touch, your own frame rate again at the first input	2分間操作がないと30fps、最初の操作で元のフレームレートに戻ります
+30 fps	30fps
+A copy of your save is made each time the game starts after you played, and every 20 minutes while you play once the game has saved. Put one back and the game uses it from the next start; your current save is kept as a backup too.	プレイ後にゲームを起動するたび、またプレイ中もゲームがセーブしていれば20分ごとに、セーブデータのコピーを作ります。戻すと次の起動から使われます。今のセーブデータもバックアップとして残ります。
+A steady 30 fps, the 3D a little softer, the phone cooler and the battery longer	安定した30fps、3Dは少し柔らかめ、端末は涼しく電池も長持ち
+A steady 40 fps, the 3D drawn a little softer. Uses more battery	安定した40fps、3Dは少し柔らかめ。電池を多く使います
+About a minute and a half: runs each mode where you stand and measures the frame rate, late frames, power and heat, then says which one this phone holds. Walk around meanwhile. Your settings come back after it.	約1分半：今いる場所で各モードを動かし、フレームレート、遅れたフレーム、電力、熱を測り、この端末が保てるモードを示します。その間は歩き回ってください。終わると設定は元に戻ります。
+Aiming sensitivity	照準の感度
+Battery saver and a %d %% 3D scale	バッテリー節約と3Dスケール%d %%
+Battery saver on	バッテリー節約オン
+Both	両方
+Custom	カスタム
+Frame generation pictures	生成する画像の数
+Full 1080p always, at a steady 30 fps, with Smooth motion so it moves like 60	常に1080pで安定した30fps、なめらかな動きで60fpsのように動きます
+Goal: %s more; %s.	目標：あと%s、%s。
+Graphics was tested without its full picture, which needs a restart. For a full test: choose Graphics, restart the game, test again.	グラフィックは本来の画質になっていない状態で測定しました（再起動が必要です）。完全に測るには、グラフィックを選び、ゲームを再起動してからもう一度測ってください。
+Gyro sensitivity	ジャイロの感度
+Holds steady	安定しています
+How should the game run?	ゲームをどう動かしますか？
+How the game runs	ゲームの動かし方
+Invert camera	カメラ反転
+Keep my settings	今の設定のまま
+Keeps the battery going for 2 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	今から2時間電池を持たせます：必要なときだけバッテリー節約、次に3Dスケールを下げ、余裕ができると戻します
+Keeps the battery going for 3 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	今から3時間電池を持たせます：必要なときだけバッテリー節約、次に3Dスケールを下げ、余裕ができると戻します
+Keeps the battery going for 4 hours from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	今から4時間電池を持たせます：必要なときだけバッテリー節約、次に3Dスケールを下げ、余裕ができると戻します
+Keeps the battery going for an hour from now: Battery saver, then a lower 3D scale, only when needed; back up when there is room	今から1時間電池を持たせます：必要なときだけバッテリー節約、次に3Dスケールを下げ、余裕ができると戻します
+Left / right	左右
+Left / right: push left to look right	左右：左に倒すと右を向きます
+Look	視点
+Look: drag anywhere and the view turns with your finger, exactly as far as it moves. Throw with the throw button	視点：どこでもドラッグすると、指が動いた分だけ視点が動きます。投げるときは投げるボタンを使います
+Measured here: %s of %s fps, %s %% late	ここでの測定：%s / %s fps、遅れ%s %%
+No change	変更しない
+No change: always your own frame rate	変更しない：常に設定したフレームレート
+Not measured: loading screens came in between	測定できませんでした：途中でロード画面が入りました
+Not possible with the older engine	旧エンジンでは使えません
+Not steady	安定しません
+Nothing changes	何も変わりません
+Now %.1f W	現在 %.1f W
+Off: your own Power and 3D render scale, always	オフ：常に自分の電力と3D描画スケールの設定を使います
+On the charger: the goal waits, nothing is held back.	充電中：目標は待機し、何も抑えません。
+Part of it applies from the next start: restart the game	一部は次の起動から反映されます。ゲームを再起動してください
+Play for %s: %s to last	プレイ時間 %s：残り%s持たせます
+Play for %s: room to spare, %s	プレイ時間 %s：余裕があります、%s
+Play for	プレイ時間
+Play for: the time is up, your own settings are back	プレイ時間：時間になりました。設定を元に戻しました
+Recommended for this phone: %s	この端末へのおすすめ：%s
+Steady, but without the full picture	安定していますが、本来の画質ではありません
+Test this phone	この端末を測定
+Testing this phone: %s, %s of %s. Keep walking around	この端末を測定中：%s、%s / %s。歩き続けてください
+The best picture this phone holds, at a steady 30 fps	この端末が保てる最高の画質で、安定した30fps
+The phone was warm during this test. Cool, it may hold more: test again later.	測定中、端末が温まっていました。冷えていればもっと保てるかもしれません。後でもう一度測ってください。
+This cannot be measured on this phone: it does not report when a frame is shown. Your settings are unchanged.	この端末では測定できません。フレームが表示された時刻を報告しないためです。設定は変わっていません。
+This phone, measured	この端末の測定結果
+Up / down	上下
+Up / down: push up to look down	上下：上に倒すと下を向きます
+Up to 60 fps, the 3D drawn a little softer. Uses the most battery	最大60fps、3Dは少し柔らかめ。電池を最も多く使います
+Use %s	%sを使う
+Vibration strength	振動の強さ
+When nobody plays	操作していないとき
+Your own mix of the settings below	下の設定を自分で組み合わせたもの
+ZeroFG: frame generation that comes with the app (no Lossless.dll needed); Vulkan 1.3 GPUs	ZeroFG：アプリに付属のフレーム生成（Lossless.dll不要）。Vulkan 1.3対応GPU向け
+about %s left	残り約%s
+charging	充電中
+your own settings	自分の設定

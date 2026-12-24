@@ -10,6 +10,7 @@
 #include "../native/nr.h"
 #include "../tex/nvn_fmt_vk.h"
 #include "game_profile.h"
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -184,10 +185,12 @@ static void cpuw_flush(void) {
     pthread_mutex_unlock(&g_cpuw_mu);
     if (lost) NRED_ONCE(207, "DM_GR=2: more than 512 textures written by the CPU in a frame: some may show old content in kept secondaries");
 }
-void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); cpuw_flush(); }
+static void gsplit_frame(void); static void vrs_frame(void);
+void gr_vk_frame_begin(void) { if (!setup()) return; sweep_dead(); nr_sub_begin(); g_frame_fence = nr_next_fence(); cpuw_flush(); gsplit_frame(); vrs_frame(); }
 static void gbar_due_out(void); static int gnarrow_on(void); static uint64_t g_gnarrow, g_gbreak;
 static void tb_log(void);
-void gr_vk_frame_end(void) { if (g_nr_sub) { gbar_due_out(); nr_sub_commit(); } { static int st = -1; if (st < 0) st = getenv("DM_GR_STATS") != NULL; if (st) tb_log(); }
+static void ch_flush(void); static void mm_log(void);
+void gr_vk_frame_end(void) { if (g_nr_sub) { ch_flush(); mm_log(); gbar_due_out(); nr_sub_commit(); } { static int st = -1; if (st < 0) st = getenv("DM_GR_STATS") != NULL; if (st) tb_log(); }
     { static uint64_t f; if (gnarrow_on() && ++f % 1800 == 0) NLOG("[gr] barriers: %llu narrow, %llu passes ended for a vertex-side read", (unsigned long long)g_gnarrow, (unsigned long long)g_gbreak); } }
 void gr_vk_drain(void);
 void gr_vk_drain(void) { nr_finish(); sweep_dead(); }   // (the GPU done with everything submitted: what waited for it goes now)
@@ -196,7 +199,7 @@ int gr_vk_inline(void);   // (inline mode, below)
 
 // ---------- Passes (as nr_exec.c's pass_begin, its contents from secondaries) ----------
 static struct { int open, rp, pidx, stw, narrow, dsw, dsr; uint8_t skip[9]; uint32_t cfmt[8], dfmt; int ncolor, hd, hs; uint32_t w, h, layers, samples; nr_img *ax[9]; uint32_t aw[9], ah[9], al[9];
-                float scx, scy; int scaled; int anystw, shrunk; uint16_t none_m, wr_m; int32_t ar[4], u[4]; const void *rtmem[9]; int again; int defer, dsplit, hbad; int lay_on; uint32_t lay, lay_lvl; } P;   // (tile levers, below: slots begun with store NONE, slots written, the render area, the union drawn, a restart's second part)   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
+                float scx, scy; int scaled; int anystw, shrunk; uint16_t none_m, wr_m, ln_m; int32_t ar[4], u[4]; const void *rtmem[9]; int again; int defer, dsplit, hbad; int lay_on; uint32_t lay, lay_lvl; uint32_t vrs; int vrs_pri; } P;   // (tile levers, below: slots begun with store NONE, slots written (and TL_TEST), slots begun with load NONE, the render area, the union drawn, a restart's second part)   // (resolution scale, nr_exec.c's: the attachments' own size over the game's; viewports, scissors and clears are multiplied by it)   // (rp: begun as a render pass, nr_rp.c)
 // ---------- Loads left out (DM_GR_LOADSKIP, ld_cover below; before 12-09 learnt over 3 frames per place, with a wrong frame when a place changed)
 static uint64_t g_ld_skipped;
 static int ldskip_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_LOADSKIP"); v = e ? atoi(e) : 0; if (v) NLOG("[gr] loads left out (DM_GR_LOADSKIP=%d)%s", v, v == 2 ? ": as magenta, a test" : ""); } return v; }
@@ -264,6 +267,10 @@ static void cw_draw(nr_prog *pr, const gr_bindings *B) {
 //   - DM_GR_STORE_NONE (on where the device has store op NONE: Vulkan 1.3, VK_KHR / VK_EXT_load_store_op_none; VK_QCOM_render_pass_store_ops with render passes;
 //     =0 off): an attachment the pass loads and writes nothing into is not written back (STORE_OP_NONE: memory keeps what it held). Read-only depth under sky,
 //     fog, water, particles and transparents over a prepass (Scarlet ~35 passes a frame), the targets of an MRT set a pass leaves alone. Exact by the restart.
+//   - DM_GR_LOAD_NONE (Qualcomm where VK_KHR / VK_EXT_load_store_op_none is listed; =1 any GPU with it, =0 off): a store NONE target that the pass does not read
+//     either is not loaded (LOAD_OP_NONE; memory is not touched, inside the pass the target is undefined). A colour slot is read by a write (blending, a partial
+//     write) or by a draw that samples it, which ends the pass (gr_vk_hazard); depth / stencil also by a test, learnt per place (TL_TEST in the slots written)
+//     and guarded as a write is; a draw sampling the pass's own depth (P.dsr) counts as a test. Depth and stencil go together.
 //   - DM_GR_AREA (render area; on, =0 off): the pass begins over the union of what its draws and clears touched at that place before (scissor, and for filled triangles
 //     the viewport, a pixel wider), not the whole target, where smaller; its loads and stores then cover that rectangle only. Not for a pass that clears as it
 //     begins (a clear's load op covers the render area only; the game cleared the whole target).
@@ -271,6 +278,10 @@ static void cw_draw(nr_prog *pr, const gr_bindings *B) {
 //   - With kept secondaries (DM_GR_CACHE) a pass's draws are not seen one by one here: both off.
 static int store_none_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_STORE_NONE"); int dev = N.store_none == 1 || (N.store_none == 2 && nr_rp_on());
     v = !(e && !strcmp(e, "0")) && dev && gr_vk_inline(); NLOG("[gr] tile: store op NONE for attachments a pass writes nothing into: %s", v ? "on" : !dev ? "off (no store op NONE on this device)" : "off"); } return v; }
+static int hazard_mode(void) { static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; } return m; }
+static int load_none_on(void) { static int v = -1; if (v < 0) { v = N.load_none && store_none_on() && hazard_mode() == 2;
+    NLOG("[gr] tile: load op NONE for those a pass does not read either: %s", v ? "on (DM_GR_LOAD_NONE=0 off)" : !N.load_none ? "off (DM_GR_LOAD_NONE, or no load op NONE on this device)" : "off"); } return v; }
+enum { TL_TEST = 1 << 9 };   // (beside the slots written: depth / stencil read, by a test or sampled)
 // DM_GR_TILE_TEST=1 (PC test of the restart): every place taken as learnt, with nothing written and nothing drawn but the op beginning the pass, so nearly every
 //   later draw or clear restarts its pass; the pictures must come out the same as with the levers off
 //   =2: nor the op beginning the pass (its first draw or clear restarts it at once; the pass begun again is left to the real table, so it cannot loop)
@@ -280,7 +291,9 @@ enum { TL_P = 1024 };
 static struct { const void *mem[9]; uint32_t w, h; uint16_t seen, wrote; uint8_t viol, full, disp, dbad; int32_t u[4]; } g_tl[TL_P];   // (disp: ended by a compute dispatch, dbad: dispatches there that could not go before it)   // (per place: its targets, frames seen, slots ever written, area restarts, the union drawn)
 static struct { int on, pidx; const void *mem[9]; } g_again;   // (a restart: the next pass begun on the same targets takes this place again)
 static struct { const gr_draw_state *S; const p_draw *dw; const p_draw_idx *di; const p_clear_color *cc; const p_clear_ds *cds; } NX;   // (the op that begins the pass: gr_vk_next_op)
-static uint64_t g_tl_none, g_tl_area, g_tl_rw, g_tl_ra, g_tl_unsafe;
+static uint64_t g_tl_none, g_tl_area, g_tl_rw, g_tl_ra, g_tl_unsafe, g_tl_lnone, g_tl_rt;   // (g_tl_lnone: passes with a load NONE, g_tl_rt: ended for a read of one)
+static uint64_t g_sup_made, g_sup_kept;   // (gr_sup: support blocks written, bound again)
+static const gr_bindings *g_opB;   // (the bindings of the draw gr_exec.c is at: gr_vk_bounce_prepare, before any begin for it)
 static struct { uint64_t passes, ld, st, ldn, stn, px, pxfull; } TB;   // (this submission's attachment traffic, DM_GR_STATS: bytes as a tiler moves them, over the render area)
 void gr_vk_next_op(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds);
 void gr_vk_next_op(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, const p_clear_color *cc, const p_clear_ds *cds) { NX.S = S; NX.dw = dw; NX.di = di; NX.cc = cc; NX.cds = cds; }
@@ -295,12 +308,13 @@ static void op_effect(const gr_draw_state *S, const p_draw *dw, const p_draw_idx
     VkRect2D sc = scissor_rect(S); r[0] = sc.offset.x; r[1] = sc.offset.y; r[2] = sc.offset.x + (int32_t)sc.extent.width; r[3] = sc.offset.y + (int32_t)sc.extent.height; *wm = 0;
     if (cc) { if (cc->index >= 0 && cc->index < 8 && P.ax[cc->index]) *wm = (uint16_t)(1u << cc->index); return; }
     if (cds) { if (P.ax[8] && ((cds->depth_mask && P.hd) || (cds->stencil_mask && P.hs))) *wm = 1u << 8; return; }
-    if (!dw && !di) { *wm = 0x1ff; return; }
+    if (!dw && !di) { *wm = 0x1ff | TL_TEST; return; }
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); nr_shader *fs = pr ? pr->sh[1] : NULL;
     for (int i = 0; i < P.ncolor && i < 8; i++) { if (!P.ax[i]) continue;
         uint32_t m = S->chmask.mask >> (4 * i) & 0xf; if (fs && fs->color_known && !(fs->color_mask >> i & 1)) m = 0;
         if (!pr || (m & fmt_chans(P.cfmt[i]))) *wm |= (uint16_t)(1u << i); }
     if (P.ax[8] && (!pr || draw_writes_ds(S))) *wm |= 1u << 8;
+    if (P.ax[8] && (!pr || (P.hd && S->ds.dt) || (P.hs && S->ds.st))) *wm |= TL_TEST;
     if (pr && !vertex_side_extra(pr) && tri_prim(dw ? dw->prim : di->prim) && S->poly.mode == NVN_POLYGON_MODE_FILL && S->nvp > 0) {   // (filled triangles stay inside the viewport: one pixel more each side, for any rounding)
         float vx = S->vp[0][0], vy = S->vp[0][1], vw = S->vp[0][2], vh = S->vp[0][3]; if (P.scaled) { vx *= P.scx; vw *= P.scx; vy *= P.scy; vh *= P.scy; }
         float x0 = vw < 0 ? vx + vw : vx, x1 = vw < 0 ? vx : vx + vw, y0 = vh < 0 ? vy + vh : vy, y1 = vh < 0 ? vy : vy + vh;
@@ -321,9 +335,10 @@ int gr_vk_guard(const gr_draw_state *S, const p_draw *dw, const p_draw_idx *di, 
     uint16_t wm; int32_t r[4]; op_effect(S, dw, di, cc, cds, &wm, r);
     int bad = 0; __typeof__(g_tl[0]) *t = &g_tl[P.pidx];
     if (wm & P.none_m) { t->wrote |= wm; g_tl_rw++; bad = 1; }
+    else if ((P.ln_m >> 8 & 1) && (wm & TL_TEST)) { t->wrote |= wm; g_tl_rt++; bad = 1; }   // (it tests depth or stencil that was not loaded)
     if (P.shrunk && !rect_empty(r) && (r[0] < P.ar[0] || r[1] < P.ar[1] || r[2] > P.ar[2] || r[3] > P.ar[3])) { rect_join(t->u, r); if (++t->viol >= 4) t->full = 1; g_tl_ra++; bad = 1; }
     if (bad) { g_again.on = 1; g_again.pidx = P.pidx; memcpy(g_again.mem, P.rtmem, sizeof g_again.mem);
-        static uint64_t nl = 1; if (g_tl_rw + g_tl_ra >= nl) { NLOG("[gr] tile: passes begun again at their place: %llu for a write into a store NONE target, %llu for a draw outside the render area", (unsigned long long)g_tl_rw, (unsigned long long)g_tl_ra); nl *= 4; }
+        static uint64_t nl = 1; if (g_tl_rw + g_tl_ra + g_tl_rt >= nl) { NLOG("[gr] tile: passes begun again at their place: %llu for a write into a store NONE target, %llu for a draw outside the render area, %llu for a test of a load NONE target", (unsigned long long)g_tl_rw, (unsigned long long)g_tl_ra, (unsigned long long)g_tl_rt); nl *= 4; }
         return 1; }
     P.wr_m |= wm; rect_join(P.u, r);
     return 0;
@@ -450,12 +465,168 @@ static uint32_t fmt_bytes(uint32_t f) {   // (bytes per pixel of an attachment f
     switch (f) { case 2: case 3: case 4: case 5: case 6: case 7: case 8: return 2; case 122: case 123: return 4; case 124: return 2; case 125: case 126: return 4; case 127: return 1;
         case 128: return 3; case 129: return 4; case 130: return 5; default: return 4; }
 }
+uint64_t nr_present_count(void);   // (nr_api.c)
+// ---------- Small buffer copies held back (DM_GR_COPYHOLD=0: made at once, as before; 12-23). Sword / Shield copies 144 bytes of constants before each of ~108
+//   reflection-cube draws a frame, all into the same place, each copy between two full barriers. With no pass open such a copy waits here instead, and a newer one
+//   into the same bytes replaces it: nothing on the GPU ran in between, so nobody could have read the older one. Whatever records GPU work next (a pass, a dispatch,
+//   another kind of copy, the submission's end) has them made first, in one group, between one pair of barriers. The draw memo below reads a draw's constants here ----------
+static struct { uint64_t d, s, n; } g_ch[64]; static int g_nch; static uint64_t g_ch_taken, g_ch_made;
+static int copyhold_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_COPYHOLD"); v = !(e && !strcmp(e, "0")); } return v; }
+static int ovl(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return a < b + m && b < a + n; }
+// where the GPU's own buffer writes went lately: the CPU's view of those bytes may be old, so the memo does not trust it there
+enum { GW_N = 512, GW_LIVE = 8 }; static struct { uint64_t a, n, f; } g_gw[GW_N]; static int g_ngw; static uint64_t g_gw_lost;   // (f: the frame of the last write; trusted again GW_LIVE frames later; lost: a frame with more places than fit)
+static void gw_note(uint64_t a, uint64_t n) {
+    uint64_t f = nr_present_count() + 1; int spare = -1;
+    for (int i = 0; i < g_ngw; i++) { if (g_gw[i].a == a && g_gw[i].n == n) { g_gw[i].f = f; return; } if (f - g_gw[i].f > GW_LIVE) spare = i; }
+    if (spare < 0) { if (g_ngw >= GW_N) { g_gw_lost = f; return; } spare = g_ngw++; }
+    g_gw[spare].a = a; g_gw[spare].n = n; g_gw[spare].f = f;
+}
+static int gw_hit(uint64_t a, uint64_t n) {
+    uint64_t f = nr_present_count() + 1; if (g_gw_lost && f - g_gw_lost <= GW_LIVE) return 1;
+    for (int i = 0; i < g_ngw; i++) if (f - g_gw[i].f <= GW_LIVE && ovl(a, n, g_gw[i].a, g_gw[i].n)) return 1;
+    return 0;
+}
+static void ch_flush(void) {
+    if (!g_nch) return; VkCommandBuffer cb = PRI(); int m = g_nch; g_nch = 0; if (!cb) return;
+    nr_barrier_all(cb);
+    for (int k = 0; k < m; k++) { VkBuffer sb, db; VkDeviceSize so, dO, sl, dl; gw_note(g_ch[k].d, g_ch[k].n);
+        if (nr_pool_buf(g_ch[k].s, &sb, &so, &sl) && nr_pool_buf(g_ch[k].d, &db, &dO, &dl)) { VkBufferCopy c = { so, dO, g_ch[k].n }; nrv.vkCmdCopyBuffer(cb, sb, db, 1, &c); g_ch_made++; } }
+    nr_barrier_all(cb);
+}
+static int ch_take(uint64_t dst, uint64_t src, uint64_t n) {
+    if (!copyhold_on() || P.open || n > 65536 || ovl(dst, n, src, n)) return 0;
+    VkBuffer b; VkDeviceSize o, l; if (!nr_pool_buf(src, &b, &o, &l) || l < n || !nr_pool_buf(dst, &b, &o, &l) || l < n) return 0;
+    int at = -1;
+    for (int k = 0; k < g_nch; k++) {
+        if (g_ch[k].d == dst && g_ch[k].n == n) { at = k; continue; }
+        if (ovl(src, n, g_ch[k].d, g_ch[k].n) || ovl(dst, n, g_ch[k].s, g_ch[k].n) || ovl(dst, n, g_ch[k].d, g_ch[k].n)) return 0; }   // (order matters between them: made in order)
+    if (at >= 0 && (ovl(src, n, g_ch[at].d, g_ch[at].n) || ovl(dst, n, g_ch[at].s, g_ch[at].n))) return 0;
+    if (at < 0) { if (g_nch >= 64) return 0; at = g_nch++; }
+    g_ch[at].d = dst; g_ch[at].s = src; g_ch[at].n = n; g_ch_taken++; return 1;
+}
+
+// ---------- The draw memo (DM_GR_MEMO=0: off, =1: count only; 12-23). Sword / Shield re-blends its two reflection cubes from two of the game's cube files every
+//   frame: six faces by eight levels by two cubes, a pass, a full-screen draw and a copy each, 108 of its 162 passes (S26+), though the light they are blended for
+//   mostly stands still. The older engine left out the repeats (DM_VK_PASS_MEMO, S25+: 80-104 of 137, GPU 17.5 -> 16.0-16.7 ms); this is that for gr, exact:
+//   a draw into one colour subresource, alone in its pass, is remembered with every byte it depends on (compared whole, not hashed): program, state, constants, vertices
+//   and indices, samplers, and which content each texture holds (nr_img.wgen, nup). The same draw again, with nothing else having written that image since, would write
+//   the same pixels, so neither it nor its pass is recorded. Only draws whose every input is known: textures filled by the CPU, no storage, no blending, no
+//   resolution scale, no indirect counts. Where all of an image's draws changed for 4 frames in a row (a light that flickers), it is left alone for 8, 16, 32, then 64
+//   frames ----------
+enum { MM_N = 512, MM_BYTES = 1024, MM_IMGS = 16 };
+typedef struct { nr_img *x; uint64_t wgen; uint32_t lvl, lay, n; uint8_t ok, b[MM_BYTES]; } mm_ent;
+typedef struct { nr_img *x; uint64_t f, rest; uint32_t hit, miss; uint8_t bad, back; } mm_img;
+static mm_ent *g_mm; static mm_img g_mi[MM_IMGS]; static mm_ent g_mm_new;   // (g_mm_new: the draw being looked at)
+static mm_ent *g_mm_cur;     // the open pass's remembered draw
+static int g_mm_cand;        // the pass about to begin is a memo candidate's: 1 resting or not wanted, 2 its draw is to be remembered
+static uint64_t g_mm_hit, g_mm_miss, g_mm_rest, g_mm_no[12];
+static int memo_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_MEMO"); v = e && *e ? atoi(e) : 2; if (v == 1) NLOG("[gr] draw memo: counting only (DM_GR_MEMO=1)"); } return v; }
+void gr_vk_memo_touch(void);
+void gr_vk_memo_touch(void) { if (g_mm_cur) { g_mm_cur->ok = 0; g_mm_cur = NULL; } }   // (something else draws into the open pass)
+static int mm_put(const void *p, size_t n) { if (g_mm_new.n + n > MM_BYTES) return 0; memcpy(g_mm_new.b + g_mm_new.n, p, n); g_mm_new.n += (uint32_t)n; return 1; }
+// [a, a + n) as the draw will read it: a held copy's source where one covers it, else the game's memory where no GPU write went lately
+static int mm_mem(uint64_t a, uint64_t n) {
+    if (!a || g_mm_new.n + n > MM_BYTES) return 0; VkBuffer b; VkDeviceSize o, l; if (!nr_pool_buf(a, &b, &o, &l) || l < n) return 0;
+    uint64_t end = a + n;
+    while (a < end) { uint64_t e = end, s = a; int held = 0;
+        for (int k = 0; k < g_nch; k++) { if (a >= g_ch[k].d && a < g_ch[k].d + g_ch[k].n) { s = g_ch[k].s + (a - g_ch[k].d); if (g_ch[k].d + g_ch[k].n < e) e = g_ch[k].d + g_ch[k].n; held = 1; break; }
+            if (g_ch[k].d > a && g_ch[k].d < e) e = g_ch[k].d; }
+        if (gw_hit(s, e - a)) return 0;   // (a held copy whose source the GPU wrote, or memory it wrote)
+        (void)held; if (!mm_put((const void *)(uintptr_t)s, (size_t)(e - a))) return 0; a = e; }
+    return 1;
+}
+static mm_ent *mm_slot(nr_img *x, uint32_t lvl, uint32_t lay, int make) {
+    if (!g_mm) { if (!make || !(g_mm = calloc(MM_N, sizeof *g_mm))) return NULL; }
+    uint32_t h = (uint32_t)(((uintptr_t)x >> 4) * 2654435761u ^ (lvl * 97 + lay * 13)) % MM_N;
+    for (int i = 0; i < 16; i++) { mm_ent *e = &g_mm[(h + (uint32_t)i) % MM_N]; if (e->x == x && e->lvl == lvl && e->lay == lay) return e; }
+    if (!make) return NULL;
+    for (int i = 0; i < 16; i++) { mm_ent *e = &g_mm[(h + (uint32_t)i) % MM_N]; if (!e->x || !e->ok) { e->x = x; e->lvl = lvl; e->lay = lay; e->ok = 0; return e; } }
+    mm_ent *e = &g_mm[h]; e->x = x; e->lvl = lvl; e->lay = lay; e->ok = 0; return e;
+}
+static int mm_resting(nr_img *x, mm_img **out) {   // (and the image's count for the frame before closed)
+    uint64_t f = nr_present_count() + 1; mm_img *m = NULL, *old = &g_mi[0];
+    for (int i = 0; i < MM_IMGS; i++) { if (g_mi[i].x == x) { m = &g_mi[i]; break; } if (g_mi[i].f < old->f) old = &g_mi[i]; }
+    if (!m) { m = old; memset(m, 0, sizeof *m); m->x = x; m->f = f; }
+    if (m->f != f) { if (m->hit) m->bad = m->back = 0; else if (m->miss && ++m->bad >= 4) { m->bad = 2; /* 2, not 3: a rest forgets the draws, so the first frame back can only miss and the second can hit; with 3 that miss began the next rest, for good (t_memo_rest.c) */ if (m->back < 4) m->back++; m->rest = f + (4u << m->back); }
+        m->f = f; m->hit = m->miss = 0; }
+    *out = m; return f < m->rest;
+}
+static uint64_t mm_state(const gr_draw_state *S) {   // (every piece of fixed state a draw like these can depend on)
+    int ok = mm_put(S->bst, 5 * sizeof S->bst[0]) && mm_put(&S->blend[0], sizeof S->blend[0]) && mm_put(&S->color, sizeof S->color) && mm_put(&S->chmask, sizeof S->chmask) && mm_put(&S->ms, sizeof S->ms)
+        && mm_put(&S->poly, sizeof S->poly) && mm_put(&S->ds, sizeof S->ds) && mm_put(&S->nattr, 4) && mm_put(&S->nstream, 4) && mm_put(&S->depth_clamp, 4) && mm_put(&S->alpha_ref, 4)
+        && mm_put(S->vp[0], sizeof S->vp[0]) && mm_put(S->dr[0], sizeof S->dr[0]) && mm_put(S->sc[0], sizeof S->sc[0]) && mm_put(&S->nvp, 4) && mm_put(&S->nsc, 4) && mm_put(&S->po, sizeof S->po);
+    int na = S->nattr < 0 ? 0 : S->nattr > 16 ? 16 : S->nattr, ns = S->nstream < 0 ? 0 : S->nstream > 16 ? 16 : S->nstream;
+    return ok && mm_put(S->attr, (size_t)na * 4) && mm_put(S->stream, (size_t)ns * sizeof S->stream[0]);
+}
+// Before a draw's pass begins (no pass open, no clear waiting): 1 = left out, its target already holds what it would write
+int gr_vk_memo(const p_set_rt *rt, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di);
+int gr_vk_memo(const p_set_rt *rt, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {
+    g_mm_cand = 0; int mode = memo_mode(); if (!mode || P.open || g_nr_cap == 2 || rt->n < 1 || !rt->color[0] || rt->depth) return 0;
+    for (int i = 1; i < rt->n && i < 8; i++) if (rt->color[i]) return 0;
+    const tex_t *t = rt->color[0]; const view_t *v = rt->has_cview[0] ? &rt->cview[0] : NULL; if (t->d.width > 256 || t->d.height > 256) return 0;
+#define MNO(k) do { g_mm_no[k]++; return 0; } while (0)
+    nr_img *x = nr_img_for(t); if (!x || !x->img || x->is3d || x->samples > 1 || x->scaled || x->half || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) MNO(0);
+    uint32_t nl = v && v->set_layers ? (v->nlayers ? v->nlayers : 1) : x->layers, lvl = v && v->set_levels ? v->base_level : 0, lay = v && v->set_layers ? v->min_layer : 0; if (nl != 1 || lvl >= x->levels || lay >= x->layers) MNO(1);
+    if ((S->color.blend_en & 1) || S->color.logic_op != NVN_LOGIC_OP_COPY || S->tf_on || S->rast_discard) MNO(2);
+    int cnt = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances; if (cnt < 3 || cnt > 64 || inst > 1 || (dw ? dw->ind || dw->mdi_cnt : di->ind || di->mdi_cnt)) MNO(3);
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = nr_prog_get(g); if (!pr || !pr->sh[0] || !pr->sh[1] || pr->sh[2] || pr->sh[3] || pr->sh[4]) MNO(4);
+    for (int st = 0; st < 2; st++) for (int i = 0; i < pr->sh[st]->nres; i++) { const spv_res *r = &pr->sh[st]->res[i]; const nr_how *h = &pr->sh[st]->how[i];
+        if (r->kind == SPV_RES_UBO ? !(h->what == NW_SUPPORT || h->what == NW_C1 || (h->what == NW_CBUF && h->reg < 16)) : !(r->kind == SPV_RES_TEX && h->what == NW_TEX && h->skind != NS_UBO)) MNO(5); }
+    // from here on this kind of draw is a candidate: its pass takes no place in the stores-left-out table (a place that comes and goes would shift the others')
+    g_mm_cand = 1; mm_img *mi; if (mm_resting(x, &mi)) { g_mm_rest++; return 0; }
+    mm_ent *n = &g_mm_new; n->n = 0; mi->miss++;
+    uint32_t f = v && v->set_format ? v->format : t->d.format, cw[8] = { f, dw ? 0u : 1u, (uint32_t)(dw ? dw->prim : di->prim), (uint32_t)cnt, (uint32_t)(dw ? dw->first : di->base_vertex), (uint32_t)(dw ? dw->base_instance : di->base_instance), dw ? 0u : (uint32_t)di->itype, 0 };
+    if (!mm_put(cw, sizeof cw) || !mm_state(S)) MNO(6);
+    uint32_t lo = 0xffffffffu, hi = 0;
+    if (dw) { if (dw->first < 0) MNO(7); lo = (uint32_t)dw->first; hi = lo + (uint32_t)cnt - 1; }
+    else { uint32_t w = di->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1 : di->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4, at = n->n; if (!mm_mem(di->ibuf, (uint64_t)cnt * w)) MNO(7);
+           for (int i = 0; i < cnt; i++) { uint32_t q = 0; memcpy(&q, n->b + at + (uint32_t)i * w, w); if (q == (w == 1 ? 0xffu : w == 2 ? 0xffffu : 0xffffffffu)) continue; if (q < lo) lo = q; if (q > hi) hi = q; }
+           if (hi < lo || di->base_vertex < 0) MNO(7); lo += (uint32_t)di->base_vertex; hi += (uint32_t)di->base_vertex; }
+    uint32_t used = 0; for (int i = 0; i < S->nattr && i < 16; i++) { va_st a; memcpy(&a, &S->attr[i], 4); if (a.stream < 16) used |= 1u << a.stream; }
+    for (int q = 0; q < 16; q++) if (used >> q & 1) { uint32_t sd = q < S->nstream ? S->stream[q].stride : 0; if (sd > 256 || (q < S->nstream && S->stream[q].divisor)) MNO(7);
+        if (!mm_mem(B->vbuf[q] + (uint64_t)lo * sd, sd ? (uint64_t)(hi - lo + 1) * sd : 16)) MNO(7); }
+    for (int st = 0; st < 2; st++) for (int i = 0; i < pr->sh[st]->nres; i++) { const spv_res *r = &pr->sh[st]->res[i]; const nr_how *h = &pr->sh[st]->how[i];
+        if (r->kind == SPV_RES_UBO) { if (h->what != NW_CBUF) continue; uint64_t z = B->ubo[st][h->reg].size; if (!B->ubo[st][h->reg].addr) { if (!mm_put(&z, 8)) MNO(6); continue; }
+            if (!z || !mm_mem(B->ubo[st][h->reg].addr, z)) MNO(8); continue; }
+        uint64_t th = h->reg < GR_NTEX ? B->tex[st][h->reg] : 0; int tid = (int)(th & 0xfffff), sid = (int)(th >> 20 & 0xfff); if (h->skind == NS_SEP) sid = h->sreg < 128 ? (int)(B->samp[st][h->sreg] >> 20) : 0; else if (h->skind == NS_ID) sid = h->sreg;
+        VkSampler smp = VK_NULL_HANDLE; VkImageView vw = nr_tex_view(tid, r, 0, &smp, sid); nr_img *y = nr_tex_img(tid);   // (as the draw will: uploads what the CPU wrote since)
+        if (!y || !vw || y == x || y->gpu || !y->uploaded || y->scaled || y->pre) MNO(9);
+        samp_par sp; memset(&sp, 0, sizeof sp); if (!nr_samp_params(sid, &sp)) MNO(9);
+        uint64_t c[5] = { (uint64_t)(uintptr_t)y, y->wgen, y->nup, (uint64_t)vw, (uint64_t)smp }; if (!mm_put(c, sizeof c) || !mm_put(&sp, sizeof sp)) MNO(6); }
+#undef MNO
+    mm_ent *e = mm_slot(x, lvl, lay, 1); if (!e) return 0;
+    if (e->ok && e->wgen == x->wgen && e->n == n->n && !memcmp(e->b, n->b, n->n)) { g_mm_hit++; mi->hit++; mi->miss--; if (mode >= 2) { g_mm_cand = 0; return 1; } }
+    else g_mm_miss++;
+    g_mm_cand = 2; n->x = x; n->lvl = lvl; n->lay = lay; return 0;
+}
+void gr_vk_memo_drawn(int ok);
+void gr_vk_memo_drawn(int ok) {   // (that draw was recorded, in the pass begun for it: ok 0 = it was not, a pipeline still being made for one)
+    int c = g_mm_cand; g_mm_cand = 0; if (c != 2 || !P.open || P.lay_on || P.ax[0] != g_mm_new.x) return;
+    mm_ent *e = mm_slot(g_mm_new.x, g_mm_new.lvl, g_mm_new.lay, 1); if (!e) return;
+    e->ok = 0; if (!ok) return;
+    memcpy(e->b, g_mm_new.b, g_mm_new.n); e->n = g_mm_new.n; e->wgen = g_mm_new.x->wgen; e->ok = 1; g_mm_cur = e;
+}
+static void mm_att(nr_img *x, uint32_t lvl, uint32_t lay, uint32_t nl) {   // (an attachment of the pass beginning: a candidate's own subresource alone, or the whole image's records)
+    if (g_mm_cand && nl == 1) { x->gpu = x->uploaded = 1; mm_ent *e = mm_slot(x, lvl, lay, 0); if (e) e->ok = 0; }
+    else nr_img_gpu_write(x);
+}
+static void mm_log(void) {
+    static uint64_t last, f0, h0, m0, r0, t0, d0; static int said; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, f = nr_present_count();
+    static int st = -1; if (st < 0) st = getenv("DM_GR_STATS") != NULL;
+    if (!st && last && now - last < 10000000000ull) return;
+    if (last && f > f0 && (g_mm_hit + g_mm_miss + g_mm_rest) > (h0 + m0 + r0)) { double k = 1.0 / (double)(f - f0); const uint64_t *q = g_mm_no;
+        NLOG("[gr] draw memo: a frame %.1f draws left out with their passes, %.1f changed, %.1f resting; small copies %.1f, made %.1f (not taken so far: target %llu, view %llu, blend %llu, draw %llu, program %llu, inputs %llu, size %llu, vertices %llu, constants %llu, textures %llu)",
+             (double)(g_mm_hit - h0) * k, (double)(g_mm_miss - m0) * k, (double)(g_mm_rest - r0) * k, (double)(g_ch_taken - t0) * k, (double)(g_ch_made - d0) * k,
+             (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6], (unsigned long long)q[7], (unsigned long long)q[8], (unsigned long long)q[9]); said = 1; }
+    (void)said; last = now; f0 = f; h0 = g_mm_hit; m0 = g_mm_miss; r0 = g_mm_rest; t0 = g_ch_taken; d0 = g_ch_made;
+}
 static VkImageView att_view(const tex_t *t, const view_t *v, int has_v, nr_img **xo, uint32_t *w, uint32_t *h, uint32_t *layers, uint32_t *fmt) {
     nr_img *x = nr_img_for(t); *xo = x; if (!x || !x->img) return VK_NULL_HANDLE;
-    nr_img_ready(x, t); nr_img_gpu_write(x);
+    nr_img_ready(x, t);
     uint32_t lvl = has_v && v->set_levels ? v->base_level : 0, lay = has_v && v->set_layers ? v->min_layer : 0, nl = has_v && v->set_layers && v->nlayers ? v->nlayers : 1;
     if (x->is3d) { uint32_t dz = (x->depth >> lvl) ? x->depth >> lvl : 1; if (!(has_v && v->set_layers)) { lay = 0; nl = dz; } if (lay >= dz) lay = 0; if (lay + nl > dz) nl = dz - lay; }
     NR_LSPLIT_VIEW(lay, nl);   // (a layered pass drawn in groups: this group's layers, nr_layer_cap)   // (a 3D target: its slices as layers, all of them unless the view picks some, as nr_exec.c's att_view (ba082e55); before, one slice: Scarlet's 32x32x32 light volume got 1 of 32)
+    mm_att(x, lvl, lay, nl);
     VkFormat f = nr_vkfmt(has_v && v->set_format ? v->format : t->d.format, NULL); if (!f || (x->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) f = x->fmt;
     *w = x->w >> lvl; *h = x->h >> lvl; if (!*w) *w = 1; if (!*h) *h = 1; *layers = nl; *fmt = (uint32_t)f;
     return nr_view_get(x, (VkImageViewType)((nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) | (x->is3d ? NR_VT_SLICES : 0)), f, lvl, 1, lay, nl, NULL, x->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : x->aspect);
@@ -507,7 +678,8 @@ void gr_vk_want_full(void) { if (gnarrow_on()) g_gbar = 1; }   // (after gr_vk_n
 static void dc_forget(void);   // (the draw state cache, below gr_vk_draw)
 static uint64_t g_gr_draws, g_pass_draws0;   // (draws recorded, for the pass timings' counts)
 static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds);
-int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) { int r = pass_begin_(rt, clears, nclear, cds); memset(&NX, 0, sizeof NX); return r; }   // (the op hint is for this begin only)
+static void gsplit_run(void); static void gsplit_mark(void); static uint32_t vrs_pass(void);   // (DM_GR_SPLIT, DM_GR_VRS: below gr_vk_pass_end)
+int gr_vk_pass_begin(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) { gsplit_run(); if (!P.open) { ch_flush(); g_mm_cur = NULL; } int r = pass_begin_(rt, clears, nclear, cds); memset(&NX, 0, sizeof NX); return r; }   // (the op hint is for this begin only)
 static int half_drop_ds(void);   // (DM_GR_HALF, below)
 // ---------- Layered passes (DM_GR_LAYERED=1, opt-in; 12-08): a pass into one layer of a layered colour image (a cube map's face, an array's layer), nothing else bound
 //   and no clear at its begin, is begun on all the image's layers at that level; the game setting another layer of the same image and level keeps it open
@@ -538,6 +710,15 @@ int gr_vk_layer_next(const p_set_rt *rt) {
     P.lay = l; g_lay_merged++; return 1;
 }
 static p_set_rt g_pass_rt; static int g_pass_rt_ok;   // (the open pass's targets: gr_lsplit begins it again on them)
+static uint16_t op_samples(const gr_draw_state *S, const gr_bindings *B) {   // the pass's slots whose image a draw samples (gr_vk_hazard's rule); unknown program: all
+    const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL; nr_prog *pr = B ? nr_prog_get(g) : NULL; if (!pr) return 0x1ff;
+    static gr_vk_cb scratch; uint16_t m = 0;
+    for (int st = 0; st < 5; st++) { nr_shader *s = pr->sh[st]; if (!s) continue;
+        for (int i = 0; i < s->nres; i++) { const spv_res *r = &s->res[i]; if (r->kind != SPV_RES_TEX && r->kind != SPV_RES_SIMG && r->kind != SPV_RES_IMG) continue;
+            int tid = res_tid_gr(&scratch, B, st, r, &s->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL; if (!x) continue;
+            for (int k = 0; k < 9; k++) if (P.ax[k] && (P.ax[k] == x || P.ax[k]->mem == x->mem)) m |= (uint16_t)(1u << k); } }
+    return m;
+}
 static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int nclear, const p_clear_ds *cds) {
     if (P.open || !PRI()) return P.open;
     if (rt) { g_pass_rt = *rt; g_pass_rt_ok = 1; } else g_pass_rt_ok = 0;
@@ -547,7 +728,7 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
     memset(P.rtmem, 0, sizeof P.rtmem); for (int i = 0; rt && i < rt->n && i < 8; i++) P.rtmem[i] = rt->color[i] ? rt->color[i]->mem : NULL; P.rtmem[8] = rt && rt->depth ? rt->depth->mem : NULL;
     P.again = g_again.on && !memcmp(g_again.mem, P.rtmem, sizeof P.rtmem); g_again.on = 0;   // (a restart: this place again, not a new one)
     { extern int gr_rt_is_shadow(const p_set_rt *rt) __attribute__((weak));   // (a shadow map: no place in the table; drawn every other frame (gr_exec.c shadow_skip), it would shift every later pass's place)
-      P.pidx = P.again ? g_again.pidx : gr_rt_is_shadow && gr_rt_is_shadow(rt) ? -1 : nr_st_pass_next(); } memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
+      P.pidx = P.again ? g_again.pidx : g_mm_cand ? -1 : gr_rt_is_shadow && gr_rt_is_shadow(rt) ? -1 : nr_st_pass_next(); } memset(P.skip, 0, sizeof P.skip);   // (stores left out: nr_exec.c's table, this pass's place in the frame)
     VkRenderingAttachmentInfo ca[8], da, sa; memset(ca, 0, sizeof ca);
     for (int i = 0; rt && i < rt->n && i < 8; i++) {
         ca[i] = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
@@ -559,10 +740,10 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
         if (nr_st_skip_at(P.pidx, i, x, f)) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; P.skip[i] = 1; }   // (nothing reads what this pass leaves in it: on a tiler, not written back)
         if (w < P.w) P.w = w; if (h < P.h) P.h = h; if (l < P.layers) P.layers = l;
     }
-    { uint32_t l, lv; if (layered_on() && N.out_layer && !lay_block && gr_vk_inline() && !nclear && !(cds && (cds->depth_mask || cds->stencil_mask)) && P.ncolor == 1 && P.ax[0] && P.al[0] == 1 && lay_view_one(rt, P.ax[0], &l, &lv)) {
+    { uint32_t l, lv; if (layered_on() && N.out_layer && !lay_block && g_mm_cand != 2 && gr_vk_inline() && !nclear && !(cds && (cds->depth_mask || cds->stencil_mask)) && P.ncolor == 1 && P.ax[0] && P.al[0] == 1 && lay_view_one(rt, P.ax[0], &l, &lv)) {
         VkImageView v = nr_view_get(P.ax[0], VK_IMAGE_VIEW_TYPE_2D_ARRAY, (VkFormat)P.cfmt[0], lv, 1, 0, P.ax[0]->layers, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
         if (v) { ca[0].imageView = v; ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE; P.skip[0] = 0; P.al[0] = P.layers = P.ax[0]->layers;
-                 P.lay = l; P.lay_lvl = lv; P.lay_on = 1; g_lay_passes++;
+                 P.lay = l; P.lay_lvl = lv; P.lay_on = 1; g_lay_passes++; nr_img_touch(P.ax[0]);
                  if (g_lay_passes == 1 || g_lay_passes % 3000 == 0) NLOG("[gr] DM_GR_LAYERED: %llu layered passes, %llu layers taken into an open one, %llu ended for a draw that cannot be layered", (unsigned long long)g_lay_passes, (unsigned long long)g_lay_merged, (unsigned long long)g_lay_broken); } } }
     VkImageView dv = VK_NULL_HANDLE;
     if (rt && rt->depth) { nr_img *x; uint32_t w, h, l, f; dv = att_view(rt->depth, &rt->dview, rt->has_dview, &x, &w, &h, &l, &f);
@@ -591,7 +772,7 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue.color = clear_color(P.cfmt[i], ldskip_mode() == 2 ? (const float[4]){ 1, 0, 1, 1 } : (const float[4]){ 0, 0, 0, 0 }); } }
     for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) nr_img_read(P.ax[i]);   // (loaded: what drew it before is needed)
     // tile levers (store NONE, render area): from this place's table and the op beginning the pass, unless a restart could lose depth
-    P.none_m = 0; P.wr_m = 0; P.shrunk = 0; memset(P.u, 0, sizeof P.u); P.ar[0] = P.ar[1] = 0; P.ar[2] = (int32_t)P.w; P.ar[3] = (int32_t)P.h;
+    P.none_m = 0; P.ln_m = 0; P.wr_m = 0; P.shrunk = 0; memset(P.u, 0, sizeof P.u); P.ar[0] = P.ar[1] = 0; P.ar[2] = (int32_t)P.w; P.ar[3] = (int32_t)P.h;
     { uint16_t lw = 0; int clr = 0;   // (what the begin itself writes: cleared or not-loaded targets)
       for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) { lw |= (uint16_t)(1u << i); clr |= ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; }
       if (P.ax[8] && ((P.hd && da.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD))) { lw |= 1u << 8; clr |= (P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR); }
@@ -608,7 +789,13 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
             if (store_none_on()) {
                 for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && !((t->wrote | lw | nw) >> i & 1) && ca[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE) { ca[i].storeOp = VK_ATTACHMENT_STORE_OP_NONE; P.none_m |= (uint16_t)(1u << i); }
                 if (P.ax[8] && !((t->wrote | lw | nw) >> 8 & 1) && da.storeOp == VK_ATTACHMENT_STORE_OP_STORE) { da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_NONE; P.none_m |= 1u << 8; }
-                if (P.none_m) g_tl_none++; }
+                if (P.none_m) g_tl_none++;
+                if (P.none_m && NX.S && load_none_on()) {   // (not read either: not loaded. Begun for no known op (NX.S 0): loaded)
+                    uint16_t sm = NX.dw || NX.di ? op_samples(NX.S, g_opB) : 0; if (sm >> 8 & 1) P.wr_m |= TL_TEST;
+                    for (int i = 0; i < P.ncolor; i++) if ((P.none_m & ~sm) >> i & 1) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT; P.ln_m |= (uint16_t)(1u << i); }
+                    if (((P.none_m & ~sm) >> 8 & 1) && !((t->wrote | nw) & TL_TEST) && !memchr(P.skip, 1, 8)) {   // (skip: a test's restart would lose the colour of a slot not stored)
+                        da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT; P.ln_m |= 1u << 8; }
+                    if (P.ln_m) g_tl_lnone++; } }
             if (area_on() && !clr && !t->full && !rect_empty(t->u)) { int32_t u[4]; memcpy(u, t->u, 16); rect_join(u, nr_);
                 if (u[0] < 0) u[0] = 0; if (u[1] < 0) u[1] = 0; if (u[2] > (int32_t)P.w) u[2] = (int32_t)P.w; if (u[3] > (int32_t)P.h) u[3] = (int32_t)P.h;
                 if (!rect_empty(u) && (uint64_t)(u[2] - u[0]) * (uint64_t)(u[3] - u[1]) < (uint64_t)P.w * P.h) { memcpy(P.ar, u, 16); P.shrunk = 1; g_tl_area++; } } } } }
@@ -621,26 +808,28 @@ static int pass_begin_(const p_set_rt *rt, const p_clear_color *clears, int ncle
       if (P.ax[8]) { uint64_t b = px * fmt_bytes(P.dfmt); if ((P.hd && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (P.hs && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)) { TB.ld += b; TB.ldn++; }
                      if (da.storeOp == VK_ATTACHMENT_STORE_OP_STORE) { TB.st += b; TB.stn++; } } }
     P.rp = nr_rp_on();   // (render passes: the pipelines were made for them, so a pass that cannot begin draws nothing)
+    { P.vrs = vrs_pass(); P.vrs_pri = 0; if (P.vrs > 1 && !P.defer) { nr_vrs_set(PRI(), P.vrs); P.vrs_pri = 1; } }   // (DM_GR_VRS: set before the pass begins; its secondaries set their own)
     nr_pass_ts_begin(PRI(), P.w, P.h, P.cfmt[0], P.dfmt); g_pass_draws0 = g_gr_draws;   // (DM_NR_PASSGPU=1: each pass's GPU time, nr_core.c)
     if (P.defer) {   // (DM_GR_HOIST: begun at its end, gr_vk_pass_end; its contents into secondaries meanwhile)
         memcpy(DP.ca, ca, sizeof ca); DP.da = da; DP.sa = sa; DP.ri = ri; DP.ri.pColorAttachments = DP.ca; DP.ri.pDepthAttachment = P.hd ? &DP.da : NULL; DP.ri.pStencilAttachment = P.hs ? &DP.sa : NULL; DP.nsec = 0;
         P.open = 1; dc_forget(); return 1; }
-    if (P.rp && !nr_rp_begin_fb(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS, P.w, P.h)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); nr_pass_ts_end(PRI(), 0); return 0; }
+    if (P.rp && !nr_rp_begin_fb(PRI(), &ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, gr_vk_inline() ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS, P.w, P.h)) { NRED_ONCE(202, "DM_GR=2: a render pass could not begin: its draws left out"); nr_pass_ts_end(PRI(), 0); if (P.vrs_pri) { nr_vrs_set(PRI(), 1); P.vrs_pri = 0; } P.vrs = 0; return 0; }
     if (!P.rp) nrv.vkCmdBeginRendering(PRI(), &ri);
     static int lp = -1; if (lp < 0) lp = getenv("DM_NR_LOGPASS") != NULL;   // (read once: getenv per pass and draw was 2.4 % of the CPU, S25+ profile)
-    if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d; place %d%s, store NONE %#x, area %d,%d-%d,%d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1,
-        P.pidx, P.again ? " (again)" : "", P.none_m, P.ar[0], P.ar[1], P.ar[2], P.ar[3]);
+    if (lp) NLOG("pass %ux%u x%u: colour %u %u %u %u, depth %u; target0 %p; targets %p %p %p %p n %d; place %d%s, store NONE %#x, load NONE %#x, area %d,%d-%d,%d", P.w, P.h, P.layers, P.cfmt[0], P.cfmt[1], P.cfmt[2], P.cfmt[3], P.dfmt, rt && rt->n && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 0 && rt->color[0] ? (const void *)rt->color[0]->mem : NULL, rt && rt->n > 1 && rt->color[1] ? (const void *)rt->color[1]->mem : NULL, rt && rt->n > 2 && rt->color[2] ? (const void *)rt->color[2]->mem : NULL, rt && rt->n > 3 && rt->color[3] ? (const void *)rt->color[3]->mem : NULL, rt ? rt->n : -1,
+        P.pidx, P.again ? " (again)" : "", P.none_m, P.ln_m, P.ar[0], P.ar[1], P.ar[2], P.ar[3]);
     P.open = 1; dc_forget();
     return 1;
 }
-void gr_vk_pass_end(void) { if (!P.open) return; dc_forget();
+void gr_vk_pass_end(void) { if (!P.open) return; g_mm_cur = NULL; dc_forget();
     if (P.defer) {   // (the deferred pass: begun now, after the dispatches recorded while it was open, its secondaries run in it)
         int ok = 1; if (P.rp) ok = nr_rp_begin_fb(PRI(), &DP.ri, P.cfmt, P.dfmt, P.samples, P.ax, P.aw, P.ah, P.al, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS, P.w, P.h); else nrv.vkCmdBeginRendering(PRI(), &DP.ri);
         if (!ok) NRED_ONCE(217, "DM_GR=2: a deferred render pass could not begin: its draws left out");
         else { for (int i = 0; i < DP.nsec; i++) p_vkCmdExecuteCommands(PRI(), 1, &DP.sec[i]->cb); }
         DP.nsec = 0; if (!ok) goto ended; }
     if (P.rp) nr_rp_end(PRI()); else nrv.vkCmdEndRendering(PRI());
-    ended: nr_pass_ts_end(PRI(), (uint32_t)(g_gr_draws - g_pass_draws0)); nr_report_flush(PRI());   // (nr_report_flush: the timestamps of the counter reports recorded in it)
+    ended: if (P.vrs_pri) { nr_vrs_set(PRI(), 1); P.vrs_pri = 0; } P.vrs = 0;   // (the primary back to 1x1 for whatever it records next)
+    nr_pass_ts_end(PRI(), (uint32_t)(g_gr_draws - g_pass_draws0)); nr_report_flush(PRI());   // (nr_report_flush: the timestamps of the counter reports recorded in it)
     if (gnarrow_on() && !P.stw) { g_gbar = 2; for (int k = 0; k < 9; k++) if (P.ax[k]) P.ax[k]->att_gen = g_gfull; } else gbar_full(PRI());
     fw_flush(PRI());   // (DM_GR_CBFWD: the copies taken while it was open)
     P.open = 0;
@@ -650,7 +839,77 @@ void gr_vk_pass_end(void) { if (!P.open) return; dc_forget();
         else if (!P.again && t->seen < 60000) t->seen++;
         t->wrote |= P.wr_m; rect_join(t->u, P.u); if (P.dsplit) t->disp = 1; }
     P.defer = 0; nr_mw_pass_end(P.ax, P.cfmt, (uint32_t)(g_gr_draws - g_pass_draws0));   // (nr_mali.c: the white-screen check, Q_MALI_WHITE_CHECK)
-    for (int k = 0; k < 9; k++) if (P.ax[k] && !(P.none_m >> k & 1)) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]); }   // (what this pass drew, for the stores left out; a target left as it was (store NONE) still holds what its last writer stored)
+    for (int k = 0; k < 9; k++) if (P.ax[k] && !(P.none_m >> k & 1)) nr_st_wrote(P.pidx, k, P.ax[k], k == 8 ? P.dfmt : P.cfmt[k], P.skip[k]);
+    gsplit_mark(); }   // (what this pass drew, for the stores left out; a target left as it was (store NONE) still holds what its last writer stored)
+// ---------- The frame in parts (DM_GR_SPLIT=<draws>, 100; 0: one submission a frame, as before; 12-22). gr recorded the game's whole submission into one command
+//   buffer and committed it at the frame's end (gr_exec.c submit_locked -> gr_vk_frame_end), so the GPU sat idle for the 2.3-2.9 ms gr took to record Shield's frame
+//   (S26+ log 12-19: 280 draws, 86 passes a frame), and Adreno's clock governor saw that gap every frame. Now once a pass has ended with that many draws recorded
+//   since the last part, the next pass begins in a new command buffer and what came before goes to the GPU at once (nr_core.c nr_sub_split, as nr_exec.c has done
+//   since the native renderer began: DM_NR_SPLIT). Only between passes, never at the frame's end (the commit follows there anyway). Order and barriers are unchanged:
+//   one queue, the parts in order, a barrier in a later part covers the earlier ones (submission order). The GPU time per frame is the sum of the parts' timestamp
+//   pairs (nr_core.c). The same idea as Peanuts Native's DM_VK_CHUNK (150 draws), done in the native renderer. Not on Mali (not supported for now; DM_GR_SPLIT=<n> forces it)
+static uint64_t g_gsplit_at, g_gsplits; static int g_gsplit_due;
+static long gsplit_every(void) {
+    static long v = -2; if (v != -2) return v;
+    const char *e = getenv("DM_GR_SPLIT"); v = e && *e ? atol(e) : N.props.vendorID == 0x13B5 ? 0 : 100; if (v < 0) v = 0;
+    if (v) NLOG("[gr] the frame goes to the GPU in parts: a new part at a pass's begin once %ld draws are in the one before (DM_GR_SPLIT; 0: one submission a frame)", v);
+    else NLOG("[gr] the frame goes to the GPU in one submission (DM_GR_SPLIT=0%s)", e && *e ? "" : ", the default on Mali");
+    return v;
+}
+static void gsplit_frame(void) {
+    g_gsplit_at = g_gr_draws; g_gsplit_due = 0;
+    static uint64_t f, s0; if (gsplit_every() && ++f % 1800 == 0) { NLOG("[gr] parts: %.1f a frame over the last 1800 frames", (double)(g_gsplits - s0) / 1800 + 1); s0 = g_gsplits; }
+}
+static void gsplit_mark(void) { long n = gsplit_every(); if (n > 0 && g_gr_draws - g_gsplit_at >= (uint64_t)n) g_gsplit_due = 1; }
+static void gsplit_run(void) {
+    if (!g_gsplit_due || P.open || !g_nr_sub || g_nr_mt) return;   // (DM_NR_MT: its own cuts, nr_mt.c)
+    g_gsplit_due = 0; g_gsplit_at = g_gr_draws; dc_forget(); nr_sub_split(); g_gsplits++;
+}
+
+// ---------- Fragment shading rate by pass (DM_GR_VRS; VK_KHR_fragment_shading_rate's pipeline rate, nr_core.c N.vrs; 12-22). A 2x2 fragment runs the fragment shader
+//   once for four pixels. Used on the passes whose picture is soft anyway: Sword / Shield's YEBIS bloom and depth-of-field chain, colour-only passes into float
+//   targets (RGBA16F, R11G11B10F, R16G16F, R16F) at half the frame's size or less in both directions, at least 600 pixels wide (the 960x540 levels; the 480x270 and
+//   smaller ones cost too little to matter and their texels already cover several screen pixels). Never a pass with depth or stencil, multisampling or layers.
+//   DM_GR_VRS: "" Auto = 2x2 on those passes while the phone is hot or on battery saver (android_main.c dm_heat_level; before the resolution steps down),
+//   "lighter" = always, "0" = never (and from the next start the device and pipelines are made without it). The first two switch while playing (gr_vk_vrs_live).
+//   DM_GR_VRS_PASSES="<w>x<h>:<colour fmt>:<depth fmt>,..." (VkFormat numbers as DM_NR_PASSGPU=1 logs them, the attachments' own size) replaces the rule with a list.
+//   Peanuts Native has the same idea (DM_VK_VRS, its pass shapes per game; none for Shield); this is the native renderer's own, on gr's passes ----------
+static _Atomic int g_vrs_mode = -1;   // 0 off, 1 Auto (hot / saver), 2 always
+extern _Atomic int dm_heat_level __attribute__((weak));   // (android_main.c heat_fps_hold: 0 normal, 1 hot, 2 battery saver)
+static uint32_t g_vfw, g_vfh, g_vfw_n, g_vfh_n;   // (the frame's largest pass: the previous frame's, and this one's so far)
+static uint64_t g_vrs_n, g_vrs_coarse;
+static struct { uint32_t w, h, cf, df; } g_vlist[16]; static int g_nvlist = -1;
+static int vrs_mode_of(const char *v) { return v && !strcmp(v, "0") ? 0 : v && (!strcmp(v, "lighter") || !strcmp(v, "2")) ? 2 : 1; }
+static void vrs_frame(void) {
+    if (!N.vrs) return;
+    if (atomic_load(&g_vrs_mode) < 0) { atomic_store(&g_vrs_mode, vrs_mode_of(getenv("DM_GR_VRS")));
+        NLOG("[gr] shading rate: %s", atomic_load(&g_vrs_mode) == 2 ? "2x2 on the bloom / blur passes (DM_GR_VRS=lighter)" : atomic_load(&g_vrs_mode) ? "2x2 on the bloom / blur passes while the phone is hot or on battery saver (DM_GR_VRS Auto)" : "every pixel (DM_GR_VRS=0)"); }
+    if (g_nvlist < 0) { g_nvlist = 0; const char *e = getenv("DM_GR_VRS_PASSES");
+        for (const char *q = e; q && *q && g_nvlist < 16;) { unsigned w, h, cf = 0, df = 0; if (sscanf(q, "%ux%u:%u:%u", &w, &h, &cf, &df) >= 2) { g_vlist[g_nvlist].w = w; g_vlist[g_nvlist].h = h; g_vlist[g_nvlist].cf = cf; g_vlist[g_nvlist].df = df; g_nvlist++; }
+            q = strchr(q, ','); if (q) q++; }
+        if (g_nvlist) NLOG("[gr] shading rate: the passes of DM_GR_VRS_PASSES (%d), not the bloom / blur rule", g_nvlist); }
+    if (g_vfw_n) { g_vfw = g_vfw_n; g_vfh = g_vfh_n; } g_vfw_n = g_vfh_n = 0;
+    static uint64_t f, n0, c0; if (++f % 1800 == 0 && g_vrs_coarse != c0) { NLOG("[gr] shading rate: %llu of %llu passes at 2x2 over the last 1800 frames", (unsigned long long)(g_vrs_coarse - c0), (unsigned long long)(g_vrs_n - n0)); n0 = g_vrs_n; c0 = g_vrs_coarse; }
+}
+static int vrs_float(uint32_t f) { return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_R16G16_SFLOAT || f == VK_FORMAT_R16_SFLOAT; }
+static uint32_t vrs_pass(void) {
+    if (!N.vrs) return 0;
+    if (P.w != 0xffffffffu && P.ncolor && P.ax[0] && P.layers <= 1 && P.w > g_vfw_n) { g_vfw_n = P.w; g_vfh_n = P.h; }   // (colour passes only: a shadow map is depth alone and may be larger)
+    g_vrs_n++;
+    int m = atomic_load(&g_vrs_mode); if (m <= 0) return 1;
+    if (m == 1 && !(&dm_heat_level && atomic_load(&dm_heat_level) >= 1)) return 1;
+    if (P.samples > 1 || P.layers > 1 || P.w == 0xffffffffu || !P.ncolor) return 1;
+    int ok = 0;
+    if (g_nvlist > 0) { for (int i = 0; i < g_nvlist && !ok; i++) ok = g_vlist[i].w == P.w && g_vlist[i].h == P.h && (!g_vlist[i].cf || g_vlist[i].cf == P.cfmt[0]) && g_vlist[i].df == (P.ax[8] ? P.dfmt : 0); }
+    else { if (P.ax[8] || P.hd || P.hs || !g_vfw || P.w * 2 > g_vfw || P.h * 2 > g_vfh || P.w < 600) return 1;
+        { uint64_t a = (uint64_t)P.w * g_vfh, b = (uint64_t)P.h * g_vfw; if (a * 10 > b * 11 || b * 10 > a * 11) return 1; }   // (the screen's shape, within 10 %: the bloom / blur levels are; a square table is not)
+        ok = 1; for (int i = 0; i < P.ncolor; i++) if (P.ax[i] && !vrs_float(P.cfmt[i])) ok = 0; }
+    if (!ok) return 1;
+    g_vrs_coarse++; return 2;
+}
+// android_main.c (menu, DM_GR_VRS): 1 when it took effect now; 0 when the device was made without the shading rate (from the next start)
+int gr_vk_vrs_live(const char *v);
+int gr_vk_vrs_live(const char *v) { if (!N.vrs) return 0; atomic_store(&g_vrs_mode, vrs_mode_of(v)); NLOG("[gr] shading rate: %s, set while playing", vrs_mode_of(v) == 2 ? "lighter" : vrs_mode_of(v) ? "Auto" : "every pixel"); return 1; }
 // gr_exec.c: a barrier while the pass is open (DM_GR_BARKEEP): 1 when the pass may stay open over it, the barrier then due at its end. Inside a pass the GPU keeps
 //   draw order for attachment writes, depth / stencil tests and blending; what a barrier between draws is still for is a later draw reading what an earlier one
 //   wrote other than through the attachments: as a texture (gr_vk_hazard ends the pass for any read of the open pass's own targets) or as storage (a pass in
@@ -660,9 +919,9 @@ int gr_vk_barrier_keeps(void) { return P.open && !P.anystw && gr_vk_inline(); }
 // DM_GR_STATS: this submission's attachment traffic (gr_vk_frame_end)
 static void tb_log(void) {
     if (!TB.passes) return;
-    NLOG("[gr] tile: %llu passes; attachment loads %llu (%.1f MB), stores %llu (%.1f MB), together %.1f MB; render area %.1f of %.1f Mpx; store NONE in %llu passes, area smaller in %llu, restarts %llu + %llu, left alone (depth not stored) %llu; loads left out %llu; deferred %llu, dispatches before the pass %llu, not %llu (totals)",
+    NLOG("[gr] tile: %llu passes; attachment loads %llu (%.1f MB), stores %llu (%.1f MB), together %.1f MB; render area %.1f of %.1f Mpx; store NONE in %llu passes, area smaller in %llu, restarts %llu + %llu, left alone (depth not stored) %llu; loads left out %llu; deferred %llu, dispatches before the pass %llu, not %llu; load NONE in %llu passes, restarts %llu; support blocks %llu, bound again %llu (totals)",
          (unsigned long long)TB.passes, (unsigned long long)TB.ldn, TB.ld / 1e6, (unsigned long long)TB.stn, TB.st / 1e6, (TB.ld + TB.st) / 1e6, TB.px / 1e6, TB.pxfull / 1e6,
-         (unsigned long long)g_tl_none, (unsigned long long)g_tl_area, (unsigned long long)g_tl_rw, (unsigned long long)g_tl_ra, (unsigned long long)g_tl_unsafe, (unsigned long long)g_ld_skipped, (unsigned long long)g_deferred, (unsigned long long)g_hoisted, (unsigned long long)g_hoist_no);
+         (unsigned long long)g_tl_none, (unsigned long long)g_tl_area, (unsigned long long)g_tl_rw, (unsigned long long)g_tl_ra, (unsigned long long)g_tl_unsafe, (unsigned long long)g_ld_skipped, (unsigned long long)g_deferred, (unsigned long long)g_hoisted, (unsigned long long)g_hoist_no, (unsigned long long)g_tl_lnone, (unsigned long long)g_tl_rt, (unsigned long long)g_sup_made, (unsigned long long)g_sup_kept);
     memset(&TB, 0, sizeof TB);
 }
 void gr_vk_report_counter(const void *rec) { uint64_t t, ad; memcpy(&t, rec, 8); memcpy(&ad, (const uint8_t *)rec + 8, 8); if (!PRI()) return; nr_report_counter((void *)(uintptr_t)ad, (uint32_t)t, P.open); }
@@ -693,7 +952,7 @@ gr_vk_cb *gr_vk_secondary_begin(void) {
         uint32_t kc[8] = { 0 }; for (int i = 0; i < P.ncolor; i++) kc[i] = P.ax[i] ? P.cfmt[i] : 0;
         ii.pNext = NULL; ii.subpass = 0; ii.renderPass = nr_rp_compat(kc, (uint32_t)P.ncolor, P.ax[8] ? P.dfmt : 0, P.samples); }
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, .pInheritanceInfo = &ii };
-    nrv.vkBeginCommandBuffer(c->cb, &bi);
+    nrv.vkBeginCommandBuffer(c->cb, &bi); nr_vrs_set(c->cb, P.vrs > 1 ? P.vrs : 1);   // (a secondary inherits no dynamic state: the pass's rate, DM_GR_VRS)
     return c;
 }
 void gr_vk_secondary_end(gr_vk_cb *c) { if (c && !c->prim) nrv.vkEndCommandBuffer(c->cb); }
@@ -728,6 +987,8 @@ int gr_vk_copy_fwd(uint64_t dst, uint64_t src, uint64_t n) {
 }
 static void fw_flush(VkCommandBuffer cb) {   // (after the pass: the copies, in order, between two full barriers)
     if (!g_nfw) return;
+    if (copyhold_on() && !g_nch) { for (int k = 0; k < g_nfw; k++) { g_ch[k].d = g_fw[k].d; g_ch[k].s = g_fw[k].s; g_ch[k].n = g_fw[k].n; } g_nch = g_nfw; g_nfw = 0; return; }   // (held on, as copies outside a pass are: ch_flush makes them before the next GPU work)
+    for (int k = 0; k < g_nfw; k++) gw_note(g_fw[k].d, g_fw[k].n);
     nr_barrier_all(cb);
     for (int k = 0; k < g_nfw; k++) { VkBuffer sb, db; VkDeviceSize so, dO, sl, dl;
         if (nr_pool_buf(g_fw[k].s, &sb, &so, &sl) && nr_pool_buf(g_fw[k].d, &db, &dO, &dl)) { VkBufferCopy c = { so, dO, g_fw[k].n }; nrv.vkCmdCopyBuffer(cb, sb, db, 1, &c); } }
@@ -790,7 +1051,8 @@ static int gb_find(int st, int i, VkBuffer *b, VkDeviceSize *o, VkDeviceSize *n)
 static uint32_t ubo_word(gr_vk_cb *c, const gr_bindings *B, int st, int reg, int off);
 // dry: the count of storage buffers the draw writes at a misaligned offset (the caller ends the pass first when there are any); else copied in, outside the pass
 int gr_vk_bounce_prepare(const gr_draw_state *S, const gr_bindings *B, int dry) {
-    if (!dry) g_ngb = 0;
+    g_opB = B;
+    if (!dry) { g_ngb = 0; ch_flush(); }
     static int on = -1; if (on < 0) { const char *x = getenv("DM_NR_BOUNCE"); on = !(x && !strcmp(x, "0")); } if (!on) return 0;
     VkDeviceSize al = N.props.limits.minStorageBufferOffsetAlignment;
     { static long ta = -1; if (ta < 0) { const char *x = getenv("DM_NR_TEST_SSBO_ALIGN"); ta = x ? atol(x) : 0; } if (ta > 0 && (VkDeviceSize)ta > al) al = (VkDeviceSize)ta; }
@@ -925,6 +1187,12 @@ static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *
     if (h->what == NW_IMG) return h->reg < 32 ? (int)(B->img[st][h->reg] & 0xfffff) : 0;
     return 0;
 }
+static int gprog_sup(nr_prog *pr) {   // some stage binds the support buffer (cached in pr->sup: 0 unknown, 1 no, 2 yes)
+    if (!pr->sup) { pr->sup = 1; for (int st = 0; st < 6; st++) { nr_shader *sh = pr->sh[st]; if (!sh) continue; for (int i = 0; i < sh->nres; i++) if (sh->how[i].what == NW_SUPPORT) pr->sup = 2; } }
+    return pr->sup == 2;
+}
+// Draws with the same scales share one block: 64 kept, each good for its gr_vk_cb (whose memory it is in) since the last one was begun (g_c_epoch). A dispatch's
+//   gr_vk_cb is a one-off that does not move g_c_epoch: always a block of its own
 static void gr_sup(gr_vk_cb *c, const gr_bindings *B, nr_prog *pr, int compute) {
     g_gsup_b = VK_NULL_HANDLE; if (!c || !nr_res_on()) return;
     float rs[73]; for (int i = 0; i < 73; i++) rs[i] = 1.0f; int any = 0;
@@ -934,12 +1202,17 @@ static void gr_sup(gr_vk_cb *c, const gr_bindings *B, nr_prog *pr, int compute) 
         for (int i = 0; i < sh->nres; i++) { int k = sh->sidx[i]; if (k < 0 || 1 + base + k >= 73) continue;
             int tid = res_tid_gr(c, B, st, &sh->res[i], &sh->how[i]); nr_img *x = tid ? nr_tex_img(tid) : NULL;
             if (x && x->scaled) c->volatile_ = 1;   // (read through its SGSR twin too: a kept secondary would hold the twin's view while nothing upscales into it any more)
-            if (x && x->scaled && !(g_nr_sgsr_bind && x->sgsr_ok && x->twin_img && sh->res[i].kind != SPV_RES_IMG)) { rs[1 + base + k] = nr_img_sx(x); any = 1; } } }
+            if (x && x->scaled && !(g_nr_sgsr_bind && x->sgsr_ok && x->twin_img && sh->res[i].kind != SPV_RES_IMG)) { rs[1 + base + k] = nr_img_sx(x); any = 1;
+                if (st == 1 && P.scaled && x->w == P.w && x->h == P.h && sh->res[i].kind != SPV_RES_IMG && nr_pixel_exact()) { rs[0] = nr_px_scale(P.scx); rs[1 + base + k] = -rs[0]; } } } }   // (nr.h)
     if (!any) return;
+    c->volatile_ = 1; if (!gprog_sup(pr)) return;   // (nothing would bind it)
+    static struct { const gr_vk_cb *c; uint32_t epoch; int nfrag; float rs[73]; VkBuffer b; VkDeviceSize o; } T[64];
+    uint32_t h = (uint32_t)nfrag; for (int i = 0; i < 73; i++) { uint32_t u; memcpy(&u, &rs[i], 4); h = (h ^ u) * 16777619u; h ^= h >> 15; } __typeof__(T[0]) *e = &T[h & 63];
+    if (!compute && e->c == c && e->epoch == g_c_epoch && e->nfrag == nfrag && !memcmp(e->rs, rs, sizeof rs)) { g_gsup_b = e->b; g_gsup_o = e->o; g_sup_kept++; return; }
     uint8_t *m = cb_arena(c, 192 + 73 * 16, 256, &g_gsup_b, &g_gsup_o); if (!m) { g_gsup_b = VK_NULL_HANDLE; return; }
     memset(m, 0, 192 + 73 * 16); int32_t fc = nfrag; memcpy(m + 176, &fc, 4);
     for (int i = 0; i < 73; i++) memcpy(m + 192 + 16 * i, &rs[i], 4);
-    c->volatile_ = 1;
+    g_sup_made++; if (!compute) { e->c = c; e->epoch = g_c_epoch; e->nfrag = nfrag; memcpy(e->rs, rs, sizeof rs); e->b = g_gsup_b; e->o = g_gsup_o; }
 }
 
 // ---------- DM_NR_SGSR on the game renderer (nr_sgsr.c; nr_exec.c sgsr_prepare's rule): before a draw into full-size targets, each scaled image its fragment
@@ -997,8 +1270,7 @@ static int vside_writes(nr_prog *pr) {
 }
 uint64_t g_gr_dsread_kept;
 int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
-    static int m = -1; if (m < 0) { const char *x = getenv("DM_NR_HAZARD"); m = !x ? 2 : !strcmp(x, "0") ? 0 : !strcmp(x, "log") ? 1 : 2; }
-    if (!P.open || !m) return 0;
+    int m = hazard_mode(); if (!P.open || !m) return 0;
     if (P.dsr && draw_writes_ds(S) && m == 2) return 1;   // (the pass samples its depth / stencil: this draw writes them, so it ends first)
     const prog_t *g[6]; memcpy(g, S->bst, sizeof g); g[5] = NULL;
     nr_prog *pr = nr_prog_get(g); if (!pr) return 0;
@@ -1014,6 +1286,8 @@ int gr_vk_hazard(const gr_draw_state *S, const gr_bindings *B) {
                 { static int lg = -1; if (lg < 0) lg = getenv("DM_NR_LOGPASS") != NULL; if (lg) NLOG("[gr] hazard %llu: slot %d, %s", (unsigned long long)g_hazards + 1, k, r->name); }
                 if (!g_hazards++) NLOG("[gr] a draw reads an image the open pass draws into (slot %d, %s): %s", k, r->name, m == 2 ? "the pass ends first" : "left as it is (DM_NR_HAZARD=log)");
                 return m == 2; } } }
+    if (dsr && (P.ln_m >> 8 & 1)) {   // (begun without loading it: undefined inside this pass, sampled too. Begun again at its place, loaded)
+        g_tl[P.pidx].wrote |= TL_TEST; g_tl_rt++; g_again.on = 1; g_again.pidx = P.pidx; memcpy(g_again.mem, P.rtmem, sizeof g_again.mem); return 1; }
     if (dsr) { P.dsr = 1; g_gr_dsread_kept++; }
     return 0;
 }
@@ -1134,6 +1408,28 @@ static void half_check(nr_prog *pr, const gr_draw_state *S) {
     nr_img_half(x); g_half_marked++;
     NLOG("[gr] DM_GR_HALF: fs %s (%016llx)'s %ux%u target (format %d) at half the scale from the next frame", fs->hex, (unsigned long long)fs->fnv, x->lw, x->lh, x->fmt);
 }
+// ---------- The pipeline by the game's own state (DM_GR_PKMEMO=0: the full key made for every draw, as before; 12-23). A draw's pipeline was found by filling the
+//   720-byte key (formats, blend, stencil, 32 vertex attributes translated one by one), comparing it whole with the last one and, where the state had changed, hashing
+//   it. Now the state it is made from is compared as the game set it: 256 places, each what one pipeline was found with. Whatever the key reads is in ps_in or a
+//   pointer to it; a place is asked again every 32 frames so the pipeline cap (nr_shader.c) still sees what is in use, and none outlives a pipeline destroyed ----------
+typedef struct { nr_prog *pr; uint32_t cfmt[8], dfmt; uint8_t samples, prim, hd, hs, lay, dz, oll, pad; int32_t depth_clamp, nattr, nstream; uint32_t aref; } ps_in;
+enum { PS_A = offsetof(gr_draw_state, blend), PS_AN = offsetof(gr_draw_state, st_vmask) - PS_A, PS_N = 256 };
+typedef struct { VkPipeline pipe; uint32_t gen, vbm, ab; int na; uint64_t f; ps_in in; uint8_t st[PS_AN]; uint32_t attr[16]; vs_st stream[16]; } ps_ent;
+static ps_ent *g_psm; static uint64_t g_ps_hit, g_ps_miss;
+static int pkmemo_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_PKMEMO"); v = !(e && !strcmp(e, "0")) && !getenv("DM_NR_LOGDRAW") && !getenv("DM_DYNLOG") && !getenv("DM_NR_ALPHA_FORCE"); if (v && !(g_psm = calloc(PS_N, sizeof *g_psm))) v = 0; } return v; }
+static ps_ent *ps_find(nr_prog *pr, const gr_draw_state *S, int prim, ps_in *in, int *hit) {
+    memset(in, 0, sizeof *in); in->pr = pr; memcpy(in->cfmt, P.cfmt, sizeof in->cfmt); in->dfmt = P.dfmt; in->samples = (uint8_t)P.samples; in->prim = (uint8_t)prim; in->hd = (uint8_t)P.hd; in->hs = (uint8_t)P.hs;
+    in->lay = P.lay_on ? (uint8_t)(layered_on() == 2 ? 1 : P.lay + 1) : 0; in->dz = (uint8_t)N.depth_zero; in->oll = (uint8_t)N.origin_ll; in->pad = (uint8_t)g_nr_lsplit; in->depth_clamp = S->depth_clamp;
+    in->nattr = S->nattr < 0 ? 0 : S->nattr > 16 ? 16 : S->nattr; in->nstream = S->nstream; memcpy(&in->aref, &S->alpha_ref, 4);
+    uint64_t h = (uint64_t)(uintptr_t)pr >> 4, w; const uint8_t *a = (const uint8_t *)S + PS_A;
+    for (size_t i = 0; i + 8 <= sizeof *in; i += 8) { memcpy(&w, (const uint8_t *)in + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    for (size_t i = 0; i + 8 <= PS_AN; i += 8) { memcpy(&w, a + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    h = (h ^ (S->stream[0].stride | (uint64_t)S->attr[0] << 32)) * 0x9E3779B97F4A7C15ull;
+    ps_ent *e = &g_psm[h >> 56]; uint64_t f = nr_present_count();
+    *hit = e->pipe && e->gen == nr_pso_gen() && f - e->f < 32 && !memcmp(&e->in, in, sizeof *in) && !memcmp(e->st, a, PS_AN) && !memcmp(e->attr, S->attr, (size_t)in->nattr * 4) && !memcmp(e->stream, S->stream, sizeof e->stream);
+    if (*hit) g_ps_hit++; else g_ps_miss++;
+    return e;
+}
 // A draw whose shaders pick the layer (nr_shader lbias) into an open pass of more layers than nr_layer_cap() (Arm's own driver drops the layers past 8): the pass
 //   ended, the draw made once a group of layers in a pass of its own (loading, storing), and the whole pass begun again (loading) for what the game draws next. Inline
 //   recording only (the frame's primary: a secondary's pass is not this file's to end)
@@ -1147,7 +1443,7 @@ static int gr_lsplit(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, 
     return r;
 }
 int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const p_draw *dw, const p_draw_idx *di) {
-    g_dn++; if (g_why_lo == -2) { const char *e = getenv("DM_GR_DRAWWHY"); g_why_lo = -1; if (e) { g_why_lo = atol(e); const char *d = strchr(e, '-'); g_why_hi = d ? atol(d + 1) : g_why_lo; } }
+    gr_vk_memo_touch(); g_dn++; if (g_why_lo == -2) { const char *e = getenv("DM_GR_DRAWWHY"); g_why_lo = -1; if (e) { g_why_lo = atol(e); const char *d = strchr(e, '-'); g_why_hi = d ? atol(d + 1) : g_why_lo; } }
     if (!c) GRET0;
     { static long mx = -2; static long n; if (mx == -2) { const char *e = getenv("DM_NR_DRAWMAX"); mx = e ? atol(e) : -1; } if (mx >= 0 && n++ >= mx) GRET0; }   // (diagnosis, as nr_exec.c: draws after the first N left out)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
@@ -1176,11 +1472,15 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (P.defer) hoist_note_draw(pr, B, dw, di);
     if (half_on()) half_check(pr, S);   // (its shaders write storage: a full barrier after this pass; no barrier kept inside it, gr_vk_barrier_keeps)
     int prim = dw ? dw->prim : di->prim;
-    nr_pkey k; memset(&k, 0, sizeof k); k.prog = pr;
-    memcpy(k.cfmt, P.cfmt, sizeof k.cfmt); k.dfmt = P.dfmt; k.samples = (uint8_t)P.samples;
+    nr_pkey k; VkPipeline pipe = VK_NULL_HANDLE; uint32_t vbm = 0, ab = 0; int na = 0, kpoly = S->poly.mode == NVN_POLYGON_MODE_LINE ? 1 : S->poly.mode == NVN_POLYGON_MODE_POINT ? 2 : 0;
+    ps_in pin; int phit = 0; ps_ent *pe = pkmemo_on() ? ps_find(pr, S, prim, &pin, &phit) : NULL;
     int quads = prim == NVN_DRAW_PRIMITIVE_QUADS || prim == NVN_DRAW_PRIMITIVE_QUAD_STRIP;
+    if (phit) { pipe = pe->pipe; vbm = pe->vbm; ab = pe->ab; na = pe->na; }
+    else {
+    memset(&k, 0, sizeof k); k.prog = pr;
+    memcpy(k.cfmt, P.cfmt, sizeof k.cfmt); k.dfmt = P.dfmt; k.samples = (uint8_t)P.samples;
     k.topo = (uint8_t)(quads ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : topo_of(prim));
-    k.poly = S->poly.mode == NVN_POLYGON_MODE_LINE ? 1 : S->poly.mode == NVN_POLYGON_MODE_POINT ? 2 : 0;
+    k.poly = (uint8_t)kpoly;
     k.cull = (uint8_t)(S->poly.cull == NVN_FACE_FRONT ? VK_CULL_MODE_FRONT_BIT : S->poly.cull == NVN_FACE_BACK ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
     int ccw = S->poly.front == NVN_FRONT_FACE_CCW; if (N.origin_ll) ccw = !ccw;
     k.front = (uint8_t)(ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
@@ -1198,7 +1498,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     if (k.st) { int f[2][4] = { { S->ds.fail_f, S->ds.zpass_f, S->ds.zfail_f, S->ds.sf_f }, { S->ds.fail_b, S->ds.zpass_b, S->ds.zfail_b, S->ds.sf_b } };
         for (int fc = 0; fc < 2; fc++) { for (int j = 0; j < 3; j++) k.sop[fc][j] = (uint8_t)sop_of(f[fc][j]); k.sop[fc][3] = (uint8_t)cmp_of(f[fc][3]); } }
     else for (int fc = 0; fc < 2; fc++) k.sop[fc][3] = VK_COMPARE_OP_ALWAYS;
-    nr_shader *vs = pr->sh[0]; uint32_t vbm = 0;
+    nr_shader *vs = pr->sh[0];
     for (int i = 0; i < vs->nin; i++) {
         uint32_t loc = vs->in[i].location; if (loc >= 32) continue;
         k.attr[loc].used = 1;
@@ -1208,7 +1508,10 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
                                       k.stride[a.stream] = S->stream[a.stream].stride; vbm |= 1u << a.stream; continue; } }
         k.attr[loc].fmt = vs->in[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vs->in[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16; vbm |= 1u << 16;
     }
-    VkPipeline pipe = nr_pso_get(&k); if (!pipe) GRET0;
+    pipe = nr_pso_get(&k); if (!pipe) GRET0;
+    for (int l = 0; l < 32; l++) if (k.attr[l].used) { na++; if (k.attr[l].bind < 32) ab |= 1u << k.attr[l].bind; }
+    if (pe) { pe->pipe = pipe; pe->gen = nr_pso_gen(); pe->vbm = vbm; pe->ab = ab; pe->na = na; pe->f = nr_present_count(); pe->in = pin; memcpy(pe->st, (const uint8_t *)S + PS_A, PS_AN); memcpy(pe->attr, S->attr, sizeof pe->attr); memcpy(pe->stream, S->stream, sizeof pe->stream); }
+    }
     { static int on = -1; if (on < 0) on = getenv("DM_NR_LOGDRAW") != NULL; g_logdraw = on; }
     if (g_logdraw) for (int l = 0; l < 32; l++) if (k.attr[l].used) NLOG("   attr %d: vk fmt %u bind %u off %u inst %u div %u stride %u", l, k.attr[l].fmt, k.attr[l].bind, k.attr[l].off, k.attr[l].inst, k.attr[l].div, k.attr[l].bind < 16 ? k.stride[k.attr[l].bind] : 0);
     if (g_logdraw) NLOG("draw %llu: vs %s fs %s prim %d count %d, blend %#x mask %#x, depth %d/%d/%d", (unsigned long long)g_ndraw, pr->sh[0]->hex, pr->sh[1] ? pr->sh[1]->hex : "-", prim,
@@ -1217,7 +1520,7 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     { static int mp = -1; if (mp < 0) mp = getenv("DM_GR_MAPS") != NULL;   // (inside a long submission too: a load's ran out of mappings between submissions' samples)
       if (mp && !(g_ndraw % 1000)) { extern int gr_maps_report(int) __attribute__((weak)); int t = gr_maps_report ? gr_maps_report(3000) : 0; if (t > 30000) NLOG("[gr]   (at draw %llu, %d descriptor sets in this secondary)", (unsigned long long)g_ndraw, c->nsets); } }
     gr_ring_ent *re = &g_ring[g_ringi++ & 31];
-    { uint32_t ab = 0; int na = 0; for (int l = 0; l < 32; l++) if (k.attr[l].used) { na++; if (k.attr[l].bind < 32) ab |= 1u << k.attr[l].bind; }
+    {
       *re = (gr_ring_ent){ .n = g_ndraw, .vs = pr->sh[0]->hex, .fs = pr->sh[1] ? pr->sh[1]->hex : NULL, .prim = dw ? dw->prim : di->prim, .count = dw ? dw->count : di->count,
           .inst = dw ? dw->instances : di->instances, .base_vertex = di ? di->base_vertex : dw->first, .itype = di ? di->itype : -1, .nattr = na, .attrbind = ab, .vbm = vbm,
           .nsets = (uint32_t)c->nsets, .ibuf = di ? di->ibuf : 0, .stage = 1 }; }
@@ -1234,12 +1537,12 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
     VkRect2D sc = scissor_rect(S); if (!sc.extent.width || !sc.extent.height) GRET0;
     if (!DC.v_ok || memcmp(&DC.v, &v, sizeof v)) { nrv.vkCmdSetViewport(cb, 0, 1, &v); DC.v = v; DC.v_ok = 1; DC.sent++; } else DC.skipped++;
     if (!DC.sc_ok || memcmp(&DC.sc, &sc, sizeof sc)) { nrv.vkCmdSetScissor(cb, 0, 1, &sc); DC.sc = sc; DC.sc_ok = 1; DC.sent++; } else DC.skipped++;
-    int bias_on = S->poly.offset_en & (k.poly == 1 ? 2 : k.poly == 2 ? 1 : 4);
+    int bias_on = S->poly.offset_en & (kpoly == 1 ? 2 : kpoly == 2 ? 1 : 4);
     float bias[3] = { bias_on ? S->po.units : 0, bias_on ? S->po.clamp : 0, bias_on ? S->po.factor : 0 };
     if (!DC.bb_ok || memcmp(DC.bias, bias, sizeof bias)) { nrv.vkCmdSetDepthBias(cb, bias[0], bias[1], bias[2]); memcpy(DC.bias, bias, sizeof bias); DC.sent++; } else DC.skipped++;
     if (!DC.bb_ok || memcmp(DC.bc, S->blend_color, sizeof DC.bc)) { nrv.vkCmdSetBlendConstants(cb, S->blend_color); memcpy(DC.bc, S->blend_color, sizeof DC.bc); DC.sent++; } else DC.skipped++;
     DC.bb_ok = 1;
-    if (nr_fmt_stencil((VkFormat)k.dfmt)) {   // (only with a stencil target, as nr_exec.c: setting them without one is invalid, VUID 08608)
+    if (nr_fmt_stencil((VkFormat)P.dfmt)) {   // (only with a stencil target, as nr_exec.c: setting them without one is invalid, VUID 08608)
         uint32_t st[6] = { S->st_vmask[0], S->st_vmask[1], S->st_wmask[0], S->st_wmask[1], S->st_ref[0], S->st_ref[1] };
         if (!DC.st_ok || memcmp(DC.st, st, sizeof st)) {
             nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, st[0]); nrv.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, st[1]);
@@ -1300,11 +1603,12 @@ int gr_vk_draw(gr_vk_cb *c, const gr_draw_state *S, const gr_bindings *B, const 
             else { if (!nr_ind_fit(al, 1, 20, 20)) GRET0; nrv.vkCmdDrawIndexedIndirect(cb, ab, ao, 1, 20); } }
         else nrv.vkCmdDrawIndexed(cb, count, inst, 0, di->base_vertex, (uint32_t)di->base_instance);
     }
+    if ((P.ln_m >> 8 & 1) && ((P.hd && S->ds.dt) || (P.hs && S->ds.st))) NRED_ONCE(309, "[gr] a draw tests depth / stencil in a pass begun without loading it (DM_GR_LOAD_NONE)");
     gr_vk_ds_wrote(S); g_gr_draws++;
     return 1;
 }
 void gr_vk_clear(gr_vk_cb *c, const gr_draw_state *S, const p_clear_color *cc, const p_clear_ds *cd) {
-    if (!c) return;
+    if (!c) return; gr_vk_memo_touch();
     VkRect2D rc = scissor_rect(S); if (!rc.extent.width || !rc.extent.height) return;
     VkClearAttachment a; memset(&a, 0, sizeof a);
     if (cc) { if (cc->index < 0 || cc->index >= P.ncolor || !P.cfmt[cc->index]) return; a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; a.colorAttachment = (uint32_t)cc->index; a.clearValue.color = clear_color(P.cfmt[cc->index], cc->rgba); }
@@ -1318,7 +1622,7 @@ void gr_vk_clear(gr_vk_cb *c, const gr_draw_state *S, const p_clear_color *cc, c
 // ---------- Outside passes (nr_exec.c's, on the frame's primary) ----------
 static gr_vk_cb g_prim_owner;   // (one-off memory for work recorded straight into the primary: freed with the frame)
 void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispatch *d) {
-    const prog_t *cp = S->bst[5]; if (!cp || !PRI()) return;
+    const prog_t *cp = S->bst[5]; if (!cp || !PRI()) return; if (!P.open) ch_flush();   // (a pass open: none are held)
     const prog_t *only[6] = { NULL, NULL, NULL, NULL, NULL, cp };
     nr_prog *pr = nr_prog_get(only); if (!pr || !pr->sh[5]) return;
     VkPipeline p = nr_cpso_get(pr); if (!p) return;
@@ -1331,9 +1635,10 @@ void gr_vk_dispatch(const gr_draw_state *S, const gr_bindings *B, const p_dispat
     if (g_ncb_) nr_barrier_all(cb);   // (the copies in before the dispatch reads them)
     gr_vk_secondary_free(tmp);   // (its scratch memory goes once this submission is done)
     wg_commit(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr, set);
+    int ts = nr_comp_ts_begin(cb, d->ind ? 0 : (uint32_t)d->x, d->ind ? 0 : (uint32_t)d->y, d->ind ? 0 : (uint32_t)d->z, (uint32_t)strtoul(pr->sh[5]->hex, NULL, 16));   // (DM_NR_PASSGPU=1)
     if (d->ind) { VkBuffer b; VkDeviceSize o, l; if (nr_pool_buf(d->ind, &b, &o, &l) && nr_ind_fit(l, 1, 12, 12)) nrv.vkCmdDispatchIndirect(cb, b, o); }
     else if (d->x > 0 && d->y > 0 && d->z > 0) nrv.vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
-    nr_barrier_all(cb);
+    nr_barrier_all(cb); if (ts) nr_pass_ts_end(cb, 0);
     for (int i = 0; i < g_ncb_; i++) if (g_cb_[i].back) { VkBufferCopy cp = { g_cb_[i].ao, g_cb_[i].po, g_cb_[i].n }; nrv.vkCmdCopyBuffer(cb, g_cb_[i].ab, g_cb_[i].pb, 1, &cp); }
     if (g_ncb_) { nr_barrier_all(cb); g_ncb_ = 0; }
     (void)g_prim_owner;
@@ -1367,7 +1672,7 @@ static int tfc_capture(const gr_bindings *B, const p_draw *dw, nr_shader *vs, co
 // dispatch of the vertex shader's compute variant (tfc_capture, the default); else the vertex shader's capture variant stores its outputs into the bound buffers, in an
 // empty pass of its own on the primary (or as points, nr_tfp.c); each buffer's write position moves on ----------
 void gr_vk_tf_draw(gr_draw_state *S, const gr_bindings *B, const p_draw *dw) {
-    if (!PRI()) return;
+    if (!PRI()) return; ch_flush();
     if (!dw || dw->ind || dw->mdi_cnt || dw->instances > 1 || dw->prim == NVN_DRAW_PRIMITIVE_TRIANGLE_FAN || dw->prim == NVN_DRAW_PRIMITIVE_QUADS) {
         NRED_ONCE(210, "DM_GR=2: a transform feedback draw that is indexed, indirect, instanced or a fan / quad list: not captured"); return; }
     if (dw->count <= 0) return;
@@ -1427,12 +1732,13 @@ void gr_vk_tf_draw(gr_draw_state *S, const gr_bindings *B, const p_draw *dw) {
 }
 void gr_vk_copy_buffer(uint64_t dst, uint64_t src, uint64_t n) {
     VkBuffer sb, db; VkDeviceSize so, dO, sl, dl; if (!n || !PRI()) return;
+    if (ch_take(dst, src, n)) return; ch_flush(); gw_note(dst, n);
     if (!nr_pool_buf(src, &sb, &so, &sl) || !nr_pool_buf(dst, &db, &dO, &dl)) { memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n); return; }
     VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
     VkBufferCopy c = { so, dO, n }; nrv.vkCmdCopyBuffer(cb, sb, db, 1, &c); nr_barrier_all(cb);
 }
 void gr_vk_update_buffer(uint64_t dst, uint64_t n, const void *data) {
-    VkBuffer db; VkDeviceSize dO, dl; if (!n || !PRI()) return;
+    VkBuffer db; VkDeviceSize dO, dl; if (!n || !PRI()) return; ch_flush(); gw_note(dst, n);
     nr_ubo_snap_wrote(dst, n, data);   // (DM_VK_UBO_SNAPSHOT: in the game's memory now too, for the copies later draws take)
     if (!nr_pool_buf(dst, &db, &dO, &dl)) { memcpy((void *)(uintptr_t)dst, data, n); return; }
     VkCommandBuffer cb = PRI(); nr_barrier_all(cb);
@@ -1443,19 +1749,20 @@ void gr_vk_update_buffer(uint64_t dst, uint64_t n, const void *data) {
 // Copies and texture clears: nr_exec.c's own (nr_exec_copy_*), so the resolution scale's twins and scaled regions, the BC conversions and the image state
 //   (read / overwritten, SGSR's) are the records' exactly. Before, gr had copies of them that knew none of that
 void gr_vk_copy_b2t(const p_copy_b2t *c, const p_copy_stride *row_s, const p_copy_stride *img_s, int to_buffer) {
-    if (!PRI()) return;
+    if (!PRI()) return; ch_flush();
     nr_exec_copy_b2t(c, row_s ? row_s->stride : 0, img_s ? img_s->stride : 0, to_buffer);
 }
-void gr_vk_copy_t2t(const p_copy_t2t *c) { if (PRI()) nr_exec_copy_t2t(c); }
+void gr_vk_copy_t2t(const p_copy_t2t *c) { if (PRI()) { if (!P.open) ch_flush(); nr_exec_copy_t2t(c); } }
 void gr_vk_clear_tex(const p_clear_tex *c) {
     static int lp2 = -1; if (lp2 < 0) lp2 = getenv("DM_NR_LOGPASS") != NULL;
     if (lp2) NLOG("clear texture %p fmt %#x %ux%u", c->tex ? (const void *)c->tex->mem : NULL, c->tex ? c->tex->d.format : 0, c->tex ? c->tex->d.width : 0, c->tex ? c->tex->d.height : 0);
-    if (PRI()) nr_exec_clear_tex(c);
+    if (PRI()) { ch_flush(); nr_exec_clear_tex(c); }
 }
-void gr_vk_barrier(uint32_t bits) { (void)bits; if (PRI()) nr_barrier_all(PRI()); }
+void gr_vk_barrier(uint32_t bits) { (void)bits; if (PRI() && !g_nch) nr_barrier_all(PRI()); }   // (copies held: the barriers around them, when they are made, cover this one)
 void gr_vk_timestamp(uint64_t addr) { nr_cpu_write_at_end((void *)(uintptr_t)addr, 2, 0); }   // (a counter report: 16 bytes, value 0 and the time, as nr_exec.c's)
 // CPU-visible records, as nr_exec.c's op() handles them
 void gr_vk_nvn_op(const op_hdr *h, const void *a) {
+    if (!P.open) ch_flush();
     switch (h->op) {
     case OP_SIGNAL_EVENT: { uint64_t pv; uint32_t mode, v; memcpy(&pv, a, 8); memcpy(&mode, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
         nr_cpu_write_at_end((void *)(uintptr_t)pv, mode == NVN_EVENT_SIGNAL_MODE_ADD ? 1 : 0, v); break; }

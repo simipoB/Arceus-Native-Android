@@ -90,6 +90,7 @@ typedef struct {
     int clip_control;         // VK_EXT_depth_clip_control: NVN's GL depth mode (z in [-w, w])
     int dtiming;              // VK_GOOGLE_display_timing (Android): frame pacing (nr_api.c nr_pace)
     int mdic;                 // vkCmdDraw(Indexed)IndirectCount (Vulkan 1.2 drawIndirectCount): the GPU reads a multi-draw's count
+    int vrs;                  // VK_KHR_fragment_shading_rate's pipeline rate: the game's pipelines take it as dynamic state, every command buffer begins at 1x1 (nr_vrs_set; gr_vk.c DM_GR_VRS)
     int out_layer;            // vertex shaders may write gl_Layer (Vulkan 1.2 shaderOutputLayer + shaderOutputViewportIndex): gr_vk.c DM_GR_LAYERED
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
@@ -100,6 +101,7 @@ typedef struct {
     int fctl;                 // shaders may ask for SignedZeroInfNanPreserve on 32-bit floats (Vulkan 1.2, or VK_KHR_shader_float_controls enabled): nr_shader.c spv_norm
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int store_none;           // VK_ATTACHMENT_STORE_OP_NONE: 1 Vulkan 1.3 or VK_KHR / VK_EXT_load_store_op_none (both pass kinds), 2 VK_QCOM_render_pass_store_ops only (render passes only), 0 none
+    int load_none;            // VK_ATTACHMENT_LOAD_OP_NONE_EXT: VK_KHR / VK_EXT_load_store_op_none enabled (no core version before 1.4 has it); DM_GR_LOAD_NONE=0 / 1, unset: Qualcomm only (gr_vk.c)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
     VkBuffer zero_buf;        // 64 KB of zeros: unbound buffers and vertex attributes read 0, as on the Switch
@@ -141,7 +143,7 @@ typedef struct {
     nr_chunk *arena;
     VkDescriptorPool dp[64]; int ndp, dpi;
     VkCommandBuffer cb0, pre0, spare[64]; int nspare, spi;   // split submissions (nr_sub_split): the first pair, and further command buffers from the same pool
-    VkQueryPool pq; int npq, pq_open; struct { uint32_t w, h, cf, df, draws; } pl[256];   // DM_NR_PASSGPU: a timestamp pair around each pass, and what the pass was
+    VkQueryPool pq; int npq, pq_open; struct { uint32_t w, h, cf, df, draws, comp; } pl[256];   // DM_NR_PASSGPU: a timestamp pair around each pass, and what the pass was
     VkQueryPool rq; int nrq, rq_pend;   // counter reports' GPU timestamps (nr_report_counter): one per report, the last query ends the submission
     VkQueryPool qp; int qon, nq; uint64_t frame;   // GPU time: a timestamp pair around each part of the submission (nr_sub_split), summed; the game's frame it belongs to   // GPU time: a timestamp at the start and the end of the submission (DM_NR_GPUTIME, on by default)
     nr_cpu_write *cw; int ncw, capcw;   // event writes done by the CPU once the GPU has passed this submission (add mode, memory outside pools)
@@ -155,16 +157,18 @@ void nr_barrier_all(VkCommandBuffer cb);
 // nr_mt.c (DM_NR_MT=<workers>): the submission's commands recorded on worker threads; g_nr_sub->cb is then a stand-in that only nrv's functions take
 extern int g_nr_mt;
 void nr_mt_install(void); void nr_mt_slot_begin(int slot); VkCommandBuffer nr_mt_vcb(void); void nr_mt_stats(void);
-PFN_vkCmdExecuteCommands nr_mt_exec_fn(PFN_vkCmdExecuteCommands real);   // (gr_vk.c's own vkCmdExecuteCommands, wrapped the same way)
+PFN_vkCmdExecuteCommands nr_mt_exec_fn(PFN_vkCmdExecuteCommands real);
+int nr_mt_fsr(VkCommandBuffer cb, uint32_t px); void nr_mt_fsr_fn(PFN_vkCmdSetFragmentShadingRateKHR f);   // (nr_vrs_set on the stand-in: a record, the workers set it)   // (gr_vk.c's own vkCmdExecuteCommands, wrapped the same way)
 VkCommandBuffer nr_once_begin(void);   // a one-off command buffer (outside any submission), submitted and waited for by nr_once_end
 void nr_once_end(VkCommandBuffer cb);
 void nr_once_end_nowait(VkCommandBuffer cb);   // submitted, not waited for (same queue: ordered before every later submission); freed once done
 void nr_sub_begin(void);
 void nr_sub_split(void);
+void nr_vrs_set(VkCommandBuffer cb, uint32_t px);   // nr_core.c: the fragment shading rate (px x px pixels a fragment) from here on in cb; nothing without N.vrs
 void nr_pre_uploaded(uint64_t bytes); uint64_t nr_upload_split_bytes(void);   // nr_core.c: texture uploads sent to the GPU in parts (DM_NR_UPLOAD_SPLIT_MB)
 uint64_t nr_cur_frame(void); void nr_frame_gpu_pending(uint64_t f, int d);
 void nr_device_lost(const char *where, int r) __attribute__((noreturn));   // nr_core.c: a lost device ends the run (crumbs, crash note)
-void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df);   // DM_NR_PASSGPU: around each pass (nr_exec.c)
+void nr_pass_ts_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t cf, uint32_t df); int nr_comp_ts_begin(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z, uint32_t prog);   // DM_NR_PASSGPU: around each pass (nr_exec.c)
 void nr_pass_ts_end(VkCommandBuffer cb, uint32_t draws);
 void nr_exec_frame_end(void);       // nr_present: the frame's passes are numbered from 0 again   // what is recorded so far goes to the GPU now (no fence): the GPU starts while the rest of the submission is translated
 void nr_exec_copy_b2t(const p_copy_b2t *c, int64_t row, int64_t img, int to_buffer);   // the game renderer's copies and texture clears through nr_exec.c's own (gr_vk.c)
@@ -205,6 +209,7 @@ typedef struct nr_img {
     uint64_t bytes;   // (its image memory: nr_tex.c's count of the live images, the texture budget)
     uint8_t drop, nodrop;   // (DM_NR_TEX_LOD: the game's top level left out, the image a level smaller (scaled, w / lw = 0.5); nodrop: made whole again by a copy, never dropped again)
     uint32_t att_gen;   // (nr_exec.c narrow barriers: drawn into as an attachment since full barrier number att_gen)   // (elig: the rules let it be scaled; DM_NR_RES_SCALE=auto remakes these)
+    uint64_t wgen;      // (names the image's content: a new number whenever anything but a remembered draw (gr_vk.c, the draw memo) writes, resets or remakes it; nr_img_touch)
     uint8_t half;       // (nr_img_half: kept at half the scale the other targets have, gr_vk.c DM_GR_HALF)
 } nr_img;
 void nr_tex_pool_gone(const void *base, uint64_t size);   // nr_tex.c: the game's pool at base went (nr_pool_del, the GPU idle): its plain textures' images freed
@@ -224,6 +229,13 @@ nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *scaled) __attribute__((weak));
 int nr_sgsr_takes(const nr_img *scaled) __attribute__((weak));   // 1: nr_sgsr_up would upscale it (its format and shape); asked before a pass is ended for it
 extern int g_nr_sgsr_bind;                          // a scale other than 1 is possible this run
 void nr_res_frame(void);                      // each frame's end (nr_exec_frame_end): the automatic scale, and objects freed once no frame in flight uses them
+// Reading the pixel under the one drawn (texelFetch at gl_FragCoord), at a resolution scale. The translated shaders take gl_FragCoord to the game's full size and the
+//   coordinates back down, cut to whole numbers both times: at 70 % one column and one row in seven came out one short, so 27 % of the pixels of every full-screen
+//   step (Legends: Arceus's lighting, shadow mask, post effects) read their neighbour. Their other mode, asked for by a negative scale, adds the rest of the
+//   division back and lands on the pixel itself: used where the image is as large as the pass's targets. The scale a hair larger (2e-6): a pixel centre that divides
+//   to a whole number (3.5 / 0.7) stays below it on every GPU, whatever its division's last bit. DM_NR_PIXEL_EXACT=0: as before
+int nr_pixel_exact(void);   // nr_exec.c
+static inline float nr_px_scale(float s) { return s * 1.000002f; }
 static inline float nr_img_sx(const nr_img *x) { return x && x->scaled ? (float)x->w / (float)x->lw : 1.0f; }
 static inline float nr_img_sy(const nr_img *x) { return x && x->scaled ? (float)x->h / (float)x->lh : 1.0f; }
 nr_img *nr_img_twin(nr_img *x);               // x at the game's size (x itself when it is not scaled; NULL: not made)
@@ -234,6 +246,8 @@ void nr_img_overwritten(nr_img *x); // written outside a pass (copy, clear, stor
 int nr_bc_gpu_on(void);            // (nr_core.c: the BC layer converts BC textures on the GPU)
 void nr_tex_pre_test_flush(void);   // (DM_NR_PREUPLOAD_TEST: nr_tex.c)
 nr_img *nr_img_for(const tex_t *t);            // the image of a texture object (made on first use; NULL: the format or shape has no Vulkan image)
+void nr_img_touch(nr_img *x);                   // its content is no longer what it was (wgen)
+int nr_samp_params(int id, samp_par *out);      // registered sampler id's parameters (0: none)
 void nr_img_gpu_write(nr_img *x);               // the GPU is about to write it: from now on its content lives in the image
 void nr_img_ready(nr_img *x, const tex_t *t);   // before the GPU reads it: content from the game's memory where it comes from there
 VkImageUsageFlags nr_view_usage(const nr_img *x, VkFormat fmt);   // a view's usages in format fmt (nr_view_get: a reinterpreting view has only its own format's)
@@ -295,8 +309,8 @@ typedef struct nr_shader {
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
-    nr_shader *sh[6]; int compute, tf, push, stw, dyn;   // dyn: its uniform buffers are dynamic ones (DM_NR_DYNUBO, nr_dyn_fix): that many, at bindings dynb (in order)
-    uint16_t dynb[64];   // (stw: nr_exec.c prog_stw)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
+    nr_shader *sh[6]; int compute, tf, push, stw, sup, dyn;   // dyn: its uniform buffers are dynamic ones (DM_NR_DYNUBO, nr_dyn_fix): that many, at bindings dynb (in order)
+    uint16_t dynb[64];   // (stw: nr_exec.c prog_stw; sup: gr_vk.c gprog_sup)   // push: its set 0 is pushed (N.maxpush); tf: the vertex shader captures (its layout holds the capture buffers and 20 bytes of push constants)
     VkShaderStageFlags pcst;   // the stages of its push constant range (a capture program of the vertex stage alone under nr_tfc_on: vertex + compute, 64 bytes, and
                                //   every binding visible to compute, with the vertex streams at NR_TFC_VB); vkCmdPushConstants must name exactly these
     VkDescriptorSetLayout dsl; VkPipelineLayout pl;
@@ -323,6 +337,7 @@ typedef struct {
     uint32_t stride[16];
 } nr_pkey;
 VkPipeline nr_pso_get(const nr_pkey *k);
+uint32_t nr_pso_gen(void);   // moves when pipelines were destroyed (the cap): a remembered VkPipeline is void
 int nr_alpha_test_on(void);   // NVN's alpha test drawn (nr_spv_alpha.h; DM_NR_ALPHA_TEST=0: left out, as before 12-10)
 VkPipeline nr_cpso_get(nr_prog *p);
 // Captures as points (nr_tfp.c): on drivers without working vertex shader stores (Arm's own Mali driver). tf_draw / gr_vk_tf_draw: nr_tfp_fit → nr_tfp_key →
@@ -353,7 +368,7 @@ void nr_tfp_end(VkCommandBuffer cb, int n, int count, const nr_shader *vs, const
 void nr_shader_seen(const uint8_t key[8], const void *control, const void *code, uint32_t ncode);
 // nr_fg.c: frame generation (DM_FRAMEGEN=lsfg), used by nr_present
 int nr_fg_on(void); int nr_fg_pictures(uint64_t refresh_ns, uint64_t frame_ns); int nr_fg_ready(VkFormat fmt, uint32_t cw, uint32_t ch);
-int nr_fg_record(VkCommandBuffer cb, const nr_img *x, int32_t cx, int32_t cy, int npic); const nr_img *nr_fg_picture(int k); void nr_fg_counts(uint64_t *gen, uint64_t *plain); int nr_fg_history(void);
+int nr_fg_record(VkCommandBuffer cb, const nr_img *x, int32_t cx, int32_t cy, int npic); const nr_img *nr_fg_picture(int k); void nr_fg_counts(uint64_t *gen, uint64_t *plain); int nr_fg_history(void); int nr_fg_zero(void);
 void nr_cache_save(void);   // the pipeline cache to disk if it grew (nr_shader.c: the app going to the background)
 
 // ---------- Command records (nr_exec.c) ----------
@@ -371,6 +386,8 @@ int nr_golden_shot(const tex_t *t, const int crop[4], const char *path);   // nr
 int nr_sc_rot(void);   // nr_api.c: the swapchain's pre-rotation in quarter turns (DM_NR_PRETRANSFORM=1), 0: the system turns the picture
 int nr_scale_ready(VkFormat fmt);   // nr_scale.c: 1 when the upscaler's plain pipeline can be made for fmt (a turned swapchain needs it: a blit cannot turn)
 int nr_ovl_draw(VkCommandBuffer cb, VkImage img, VkFormat fmt, VkExtent2D ext);
+int nr_ovl_prep(VkCommandBuffer cb, VkFormat fmt, VkExtent2D ext); int nr_ovl_draw_in(VkCommandBuffer cb, VkExtent2D ext);   // nr_ovl.c: the controls' uploads outside a pass, then their draws inside the caller's (dynamic rendering)
+extern int nr_scale_merge, nr_scale_merged;   // nr_scale.c: the present's clear and controls in the upscaler's pass (1 clear, 2 controls)
 void nr_scale_sc_drop(void); void nr_ovl_sc_drop(void);   // nr_scale.c / nr_ovl.c: their kept swapchain views dropped (the swapchain is going, the queues idle)   // nr_ovl.c: the touch controls over a swapchain image in TRANSFER_DST layout (left so)
 int nr_scale_draw(VkCommandBuffer cb, nr_img *src, int32_t cx, int32_t cy, int32_t cw, int32_t ch, int flip, VkImage dst, VkFormat fmt, VkExtent2D ext, const int32_t box[4], int set);   // nr_scale.c: the menu's upscaler (sharp / SGSR) from src's crop into box of a swapchain image in TRANSFER_DST layout (left so); 0: not drawn, blit
 void nr_window_term(void);   // the window went away (Android's main thread): the swapchain goes with it
