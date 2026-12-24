@@ -5,7 +5,7 @@
 **Pokémon Legends: Arceus (Switch, update 1.1.1) running natively on Android.** This is not emulation. The game's own ARM64 code runs on the phone, and its graphics are drawn by a native Vulkan renderer. Arceus Native is built on the [Galar Native](https://github.com/simipoB/Galar-Native-Android) engine.
 
 > [!CAUTION]
-> **Mali phones are not supported for now.** 1.2.0 is made for Snapdragon (Adreno), and its engine was only played on a Snapdragon phone. If 1.1.16 runs well on your Mali phone, stay on it: Android does not let you go back to an older version without uninstalling the app, which also removes its data. Export your save first if you try 1.2.0 anyway.
+> **Only Snapdragon (Adreno) and Exynos phones with an Xclipse GPU (2200, 1480 and newer) are supported.** Mali and PowerVR phones are not, and that includes older Exynos chips with a Mali GPU, MediaTek and Google Tensor. 1.2.0's engine was only played on a Snapdragon phone. If 1.1.16 runs well on your unsupported phone, stay on it: Android does not let you go back to an older version without uninstalling the app, which also removes its data. Export your save first if you try 1.2.0 anyway.
 
 > [!NOTE]
 > **Version 1.2.0** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). 1.1.16 was announced as the last release; 1.2.0 is an extra one on top of it, with a lot of work on speed, heat and crashes. There is no promise of more.
@@ -116,9 +116,7 @@ Settings marked "next start" are applied the next time the game starts. ☰ → 
 **Graphics driver** (☰ → System → Graphics driver): the phone's own driver is the default and the safest choice. A driver package is optional, for speed or for a drawing problem on your phone:
 
 - **Adreno 6xx–8xx:** Mesa **Turnip** (often faster), or a newer Qualcomm driver package.
-- **Mali:** Mesa **PanVK**, when Arm's own driver shows a white or black screen (usually slower).
 - **Xclipse** (Exynos 2200 and newer): Mesa **RADV for Xclipse** (experimental), or a newer Samsung driver package.
-- **PowerVR:** no packages exist yet; the phone's own driver only.
 
 Choose the package's `.zip` in that menu; the app ships and downloads none. A package made for another GPU is refused. If a package does not load, fails the driver check, or closes the game twice while it starts, the app goes back to the phone's own driver by itself and the menu says why. Choosing the package again tries it again.
 
@@ -154,15 +152,13 @@ Good to know:
 | --- | --- |
 | **Adreno 7xx–8xx** (Snapdragon 8 Gen 1 and later) | Plays at a locked 30 (tested on Adreno 830). |
 | **Older Adreno** | Should run, and Lower specs helps. Exploding polygons were reported on some phones (#59). |
-| **Mali** | Untested by us. With Arm's own driver, characters and Pokémon were invisible in earlier versions (#4, #10, #13, #47, #58). If that still happens, the **PanVK** driver (downloaded separately) draws them. |
+| **Mali, Immortalis, PowerVR** | Not supported. |
 | **Xclipse** | Untested by us. Earlier versions had shadow flicker (#20, #31). |
-| **PowerVR** | Untested. Textures are decoded fully (#32). Awaiting reports. |
 
 ## Known problems
 
 - Nintendo's online services are not available.
 - Frame generation is off in this release.
-- Mali with Arm's own driver: characters and Pokémon may be invisible (use PanVK).
 - Widescreen: objects can pop in at the left and right edges.
 - Exploding polygons on some Snapdragon phones (#59).
 - Occasional short hitches during play.
@@ -170,7 +166,7 @@ Good to know:
 
 ## Reporting a problem
 
-Something not working? Start with the [troubleshooting guide](docs/TROUBLESHOOTING.md): fixes by phone type (Adreno, Mali, Xclipse, PowerVR).
+Something not working? Start with the [troubleshooting guide](docs/TROUBLESHOOTING.md): fixes by phone type (the Mali and PowerVR parts are for 1.1.16 and are no longer kept up).
 
 The issue page is closed, so ask for help elsewhere, for example in a community thread about Arceus Native. Give your phone model, GPU, Android version, the graphics driver you use, and the log:
 
