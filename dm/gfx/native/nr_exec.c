@@ -109,8 +109,20 @@ static int st_k(nr_img *x, int pidx) {   // this pass's k for x (asked again in 
     x->st_lastp = pidx; x->st_kcur = x->st_n; if (x->st_n < 255) x->st_n++; return x->st_kcur;
 }
 static int st_warm(void);
+// What the older rule (by the place alone) would still leave out, only counted: which images, how often, and how often one was read after all (DM_NR_ST_PLACE=1 leaves them out)
+static struct { uint32_t w, h, layers, fmt; int slot; uint64_t n, bad; } g_stw[24]; static int g_nstw; static uint64_t g_stw_n, g_stw_bad;
+static int stw_at(const nr_img *x, int slot) {
+    for (int i = 0; i < g_nstw; i++) if (g_stw[i].w == x->w && g_stw[i].h == x->h && g_stw[i].layers == x->layers && g_stw[i].fmt == (uint32_t)x->fmt && g_stw[i].slot == slot) return i;
+    if (g_nstw == 24) return -1; g_stw[g_nstw].w = x->w; g_stw[g_nstw].h = x->h; g_stw[g_nstw].layers = x->layers; g_stw[g_nstw].fmt = (uint32_t)x->fmt; g_stw[g_nstw].slot = slot; return g_nstw++;
+}
+static void stw_would(nr_img *x, int slot) { x->st_w1 = 1; g_stw_n++; int i = stw_at(x, slot); if (i >= 0) g_stw[i].n++; }
+static void stw_read(nr_img *x) { if (!x->st_w) return; x->st_w = 0; g_stw_bad++; int i = stw_at(x, x->wr_s); if (i >= 0) g_stw[i].bad++; }
+static void stw_log(void) {
+    if (!g_stw_n) return; NLOG("stores that could be left out by the place alone (not done, only counted): %llu, of them read after all: %llu", (unsigned long long)g_stw_n, (unsigned long long)g_stw_bad);
+    for (int i = 0; i < g_nstw; i++) NLOG("  could be left out: %ux%u x%u fmt %u slot %d: %llu times, read after all %llu", g_stw[i].w, g_stw[i].h, g_stw[i].layers, g_stw[i].fmt, g_stw[i].slot, (unsigned long long)g_stw[i].n, (unsigned long long)g_stw[i].bad);
+}
 static void st_count(nr_img *x, int slot, int k, uint32_t fmt) {   // (at a pass's end: it drew x in slot)
-    st_ent *t = st_find(x, slot, k, 1); if (!t) return;
+    x->st_w = x->st_w1; x->st_w1 = 0; st_ent *t = st_find(x, slot, k, 1); if (!t) return;
     if (t->fmt != fmt || !t->seen) { t->fmt = fmt; t->seen = 1; t->need = 0; } else if (st_warm()) t->seen = 1; else if (t->seen < 60000) t->seen++;
 }
 static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt);
@@ -210,7 +222,7 @@ static int clear_whole(void) {   // the scissor (if any) covers the whole target
 static int st_place(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ST_PLACE"); v = e && !strcmp(e, "1"); } return v; }
 static int storeskip_on(void) { static int v = -1; if (v < 0) { const char *x = getenv("DM_NR_NOSTORESKIP"); v = !(x && strcmp(x, "0")); } return v; }
 void nr_img_read(nr_img *x) {
-    if (!x || !x->wr_p) return; x->st_read = 1; int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x, s, x->wr_k, 0) : NULL;
+    if (!x || !x->wr_p) return; x->st_read = 1; stw_read(x); int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x, s, x->wr_k, 0) : NULL;
     if (t && !t->need) { t->need = 1; if (x->wr_skipped) { g_st_late++; NRED_ONCE(132, "a store left out was needed after all (pass %d slot %d, the image's pass %d this frame): kept from now on", p, s, x->wr_k);
         if (g_st_late <= 32) NLOG("store needed after all #%llu: pass %d slot %d (image pass %d), %ux%u x%u fmt %d, mem %p, frame %llu", (unsigned long long)g_st_late, p, s, x->wr_k, x->w, x->h, x->layers, (int)x->fmt, (const void *)x->mem, (unsigned long long)g_st_fr); } }   // (the RED is said once: the first 32 say which images were read after a store was left out)
     x->wr_skipped = 0;
@@ -224,7 +236,8 @@ void nr_exec_frame_end(void) {
     g_st_fr++;   // (stores left out: each image's passes counted from 0 again)
     { static uint64_t fr; if (narrow_on() && ++fr % 1800 == 0) NLOG("barriers: %llu narrow, %llu passes begun again for a vertex-side read", (unsigned long long)g_nnarrow, (unsigned long long)g_nbreak); }
     { uint64_t a = nr_pso_absent(); if (a != g_st_abs0) { g_st_calm = 0; g_st_held++; } else if (g_st_calm < 1000) g_st_calm++; g_st_abs0 = a; }
-    static uint64_t frames; if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame; %llu frames held for pipelines being made; %llu places learnt again for a new image)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx, (unsigned long long)g_st_held, (unsigned long long)g_st_newimg);
+    static uint64_t frames; if ((frames + 1) % 1800 == 0 && storeskip_on()) stw_log();
+    if (++frames % 1800 == 0 && storeskip_on()) NLOG("stores left out: %llu, needed after all: %llu (%d passes a frame; %llu frames held for pipelines being made; %llu places learnt again for a new image)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx, (unsigned long long)g_st_held, (unsigned long long)g_st_newimg);
     { static int every = -1; if (every < 0) { const char *x = getenv("DM_NR_STLOG"); every = x ? 1 : 0; }   // (DM_NR_STLOG=1: the counts every frame)
       if (every) NLOG("stores left out so far: %llu, needed after all: %llu (%d passes this frame)", (unsigned long long)g_st_skipped, (unsigned long long)g_st_late, g_pidx); }
     g_pidx = 0;
@@ -244,8 +257,10 @@ void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   /
     st_count(x, slot, x->wr_k, fmt);
 }
 static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt) {
-    int k = st_k(x, pidx); if (x->st_read && !st_place()) return 0; const st_ent *t = st_find(x, slot, k, 0);
-    return t && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm();
+    int k = st_k(x, pidx); const st_ent *t = st_find(x, slot, k, 0); x->st_w1 = 0;
+    if (!t || t->fmt != fmt || t->seen < 3 || t->need || st_warm()) return 0;
+    if (x->st_read && !st_place()) { stw_would(x, slot); return 0; }
+    return 1;
 }
 static int st_skip(int slot, const nr_img *x, uint32_t fmt) {
     if (!storeskip_on()) return 0;

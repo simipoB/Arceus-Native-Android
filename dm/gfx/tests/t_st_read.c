@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-typedef struct { const uint8_t *mem; uint64_t st_fr; int st_lastp; uint8_t st_n, st_kcur, wr_k; uint32_t st_id; uint8_t st_read; int wr_p; uint8_t wr_s, wr_skipped, sgsr_ok; uint32_t w, h, layers; int fmt; int made, held; } nr_img;
+typedef struct { const uint8_t *mem; uint64_t st_fr; int st_lastp; uint8_t st_n, st_kcur, wr_k; uint32_t st_id; uint8_t st_read, st_w1, st_w; int wr_p; uint8_t wr_s, wr_skipped, sgsr_ok; uint32_t w, h, layers; int fmt; int made, held; } nr_img;
 #define NLOG(...) ((void)0)
 #define NRED_ONCE(...) ((void)0)
 uint64_t nr_pso_absent(void); uint64_t nr_pso_absent(void) { return 0; }
@@ -29,6 +29,7 @@ int main(void) {   // DM_NR_ST_PLACE=1: by the place alone (before)
             pass(3, 1, 0); scratch++;                               // a target nothing reads at all: must still be left out
             frame_end(); }
         printf("%s: %d wrong pictures, %d stores, %d left out\n", mode ? "by place (before)" : "now", wrong, stores, skipped);
+        printf("  could be left out: %llu, read after all: %llu\n", (unsigned long long)g_stw_n, (unsigned long long)g_stw_bad); if (mode ? g_stw_n != 0 : (!g_stw_n || !g_stw_bad)) bad = 1;
         if (mode ? wrong < 2 : (wrong > 1 || skipped < 3900)) bad = 1;   // (now: at most each image's very first read)
     }
     puts(bad ? "FAILED" : "ok"); return bad;
