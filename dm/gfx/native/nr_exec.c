@@ -203,9 +203,14 @@ static int clear_whole(void) {   // the scissor (if any) covers the whole target
 // ---------- Stores left out: a pass's attachment whose content nothing reads afterwards is not written back (STORE_OP_DONT_CARE: on a tiler, no write of the
 // whole target to memory). Learnt from the frames before: each pass is known by its place in the frame and the image in each slot; any later use of what it drew
 // (sampled, copied, loaded by a later pass, shown) marks it needed for good. A place seen 3 frames with the same image and never needed is left out. DM_NR_NOSTORESKIP=1: never
+// 12-25: only for images nothing has ever read back. The place alone was a guess: when the camera or the weather changed a frame's passes, the scene's depth or the half-size fog
+//   was read at a place where it never had been, and held what an older frame stored: dark copies of the player from frames before, trees fogged as if far away, 8x8 blocks
+//   along cloud edges (Arceus #62; Scarlet's cloud edges, 63 times in one walk). An image read once is now stored after every pass that draws into it (a pass that draws
+//   nothing into it still stores nothing: store NONE, gr_vk.c). DM_NR_ST_PLACE=1: by the place alone, as before
+static int st_place(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_ST_PLACE"); v = e && !strcmp(e, "1"); } return v; }
 static int storeskip_on(void) { static int v = -1; if (v < 0) { const char *x = getenv("DM_NR_NOSTORESKIP"); v = !(x && strcmp(x, "0")); } return v; }
 void nr_img_read(nr_img *x) {
-    if (!x || !x->wr_p) return; int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x, s, x->wr_k, 0) : NULL;
+    if (!x || !x->wr_p) return; x->st_read = 1; int p = x->wr_p - 1, s = x->wr_s; st_ent *t = s < ST_S ? st_find(x, s, x->wr_k, 0) : NULL;
     if (t && !t->need) { t->need = 1; if (x->wr_skipped) { g_st_late++; NRED_ONCE(132, "a store left out was needed after all (pass %d slot %d, the image's pass %d this frame): kept from now on", p, s, x->wr_k);
         if (g_st_late <= 32) NLOG("store needed after all #%llu: pass %d slot %d (image pass %d), %ux%u x%u fmt %d, mem %p, frame %llu", (unsigned long long)g_st_late, p, s, x->wr_k, x->w, x->h, x->layers, (int)x->fmt, (const void *)x->mem, (unsigned long long)g_st_fr); } }   // (the RED is said once: the first 32 say which images were read after a store was left out)
     x->wr_skipped = 0;
@@ -239,7 +244,7 @@ void nr_st_wrote(int pidx, int slot, nr_img *x, uint32_t fmt, int skipped) {   /
     st_count(x, slot, x->wr_k, fmt);
 }
 static int st_left_out(nr_img *x, int slot, int pidx, uint32_t fmt) {
-    int k = st_k(x, pidx); const st_ent *t = st_find(x, slot, k, 0);
+    int k = st_k(x, pidx); if (x->st_read && !st_place()) return 0; const st_ent *t = st_find(x, slot, k, 0);
     return t && t->fmt == fmt && t->seen >= 3 && !t->need && !st_warm();
 }
 static int st_skip(int slot, const nr_img *x, uint32_t fmt) {
