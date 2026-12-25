@@ -116,7 +116,8 @@ final class OnlineBridge {
                 long now = System.currentTimeMillis(); Conn c = conn;
                 if (c != null && now - lastPing >= 15000) { lastPing = now; c.text("{\"t\":\"ping\"}"); }   // (worker.js answers it without waking the room)
                 if (c != null && now - c.lastRx > 45000) { log.accept("the server has said nothing for 45 s: connecting again"); c.close(); }
-                if (state != State.IN_ROOM && !peers.isEmpty() && (state != State.RETRYING || now - lostAt > GRACE_MS)) dropAll();   // (our place in the room is gone)
+                State st = state;   // (read once: a reconnection that finishes between two reads looked like a lost room, and dropped everyone in the raid)
+                if (st != State.IN_ROOM && !peers.isEmpty() && (st != State.RETRYING || now - lostAt > GRACE_MS)) dropAll();   // (our place in the room is gone)
                 if (now - statAt >= 30000 && sent + got != lastStat) { statAt = now; lastStat = sent + got; log.accept("datagrams: sent " + sent + ", got " + got + ", dropped " + dropped); }
             } catch (IOException | RuntimeException e) { log.accept("loopback: " + e); try { Thread.sleep(100); } catch (InterruptedException ie) { return; } }
         }
