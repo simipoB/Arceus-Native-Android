@@ -15,13 +15,17 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -89,10 +93,11 @@ public final class GameMenu {
     private static boolean za(Activity a) { return "0100F43008C44000".equalsIgnoreCase(GameSettings.game(a)[0]); }   // Pokémon Legends: Z-A (Lumiose Native; this file is the same in every app)
 
     // ---------- the panel ----------
-    private static Dialog dlg; private static Activity act; private static LinearLayout rail, body; private static ScrollView scroll; private static TextView status;
+    private static Sheet dlg; private static Activity act; private static LinearLayout rail, body; private static ScrollView scroll; private static TextView status;
     private static String page = "game"; private static final Set<String> RESTART = new HashSet<>();   // settings changed that apply from the next start
     private static final String[][] TABS = { { "game", "Game" }, { "perf", "Performance" }, { "display", "Display" }, { "controls", "Controls" }, { "mods", "Mods" }, { "cheats", "Cheats" }, { "saves", "Saves" },
                                              { "online", "Online" }, { "system", "System" } };
+    private static final Map<String, Set<String>> MODFILES = new HashMap<>();   // each mod's game files, read once while the menu is open
     private static LinearLayout block, last;   // the rounded block the next row goes into (heading / section end it), and the row a note belongs to
     private static String openRow;             // the row whose choices are shown under it
     private static View opened;                // that row's view, scrolled into sight as it opens
@@ -108,55 +113,149 @@ public final class GameMenu {
     // android_main.c: what 0 = the menu, 1 = the controller buttons
     public static void show(Activity a, int what) { a.runOnUiThread(() -> open(a, what == 1 ? "remap" : null)); }
 
+    // ---------- movement ----------
+    // Nothing on a page jumps: the panel slides in and out, the mark on the tabs slides to the one chosen, a page fades in, a row's choices push the rows under them
+    //   down, a switch glides. A page is always made and measured whole before anything moves (compose), so no work falls into the movement itself; a changed page is
+    //   made anew and put in the place of the old one within one frame, and what differs moves from where it was (redraw). With the phone's animations off: at once
+    private static final android.view.animation.Interpolator EASE = new android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f), LEAVE = new android.view.animation.PathInterpolator(0.35f, 0f, 1f, 1f);
+    private static final int IN_MS = 260, OUT_MS = 180, PAGE_OUT_MS = 60, PAGE_IN_MS = 180, ROW_MS = 220;
+    private static boolean moves() { return android.animation.ValueAnimator.areAnimatorsEnabled(); }
+    private static int between(int from, int to, float f) { return Math.round(from + (to - from) * f); }
+    private static void high(View v, int h) { ViewGroup.LayoutParams lp = v.getLayoutParams(); if (lp.height != h) { lp.height = h; v.requestLayout(); } }
+
+    // the panel's window: all of the screen, the game dimmed by a view of ours, so the dimming, the panel and a tap beside it are one movement
+    private static final class Sheet extends Dialog {
+        final FrameLayout all; View veil, panel; boolean leaving;
+        Sheet(Activity a) { super(a); requestWindowFeature(Window.FEATURE_NO_TITLE); all = new FrameLayout(a); }
+        void gone() { try { super.dismiss(); } catch (IllegalArgumentException e) { } }   // (its activity went first)
+        @Override public void dismiss() {
+            if (leaving || panel == null || !isShowing() || !moves() || act == null || act.isFinishing() || act.isDestroyed() || Looper.myLooper() != Looper.getMainLooper()) { gone(); return; }
+            leaving = true; veil.animate().cancel(); panel.animate().cancel();
+            veil.animate().alpha(0).setDuration(OUT_MS).setInterpolator(LEAVE).start();
+            panel.animate().translationX(panel.getWidth()).setDuration(OUT_MS).setInterpolator(LEAVE).withLayer().withEndAction(this::gone).start();
+        }
+        void enter() {
+            if (!moves()) return;
+            panel.setTranslationX(panel.getLayoutParams().width); veil.setAlpha(0);
+            before(panel, () -> { if (leaving) return;
+                veil.animate().alpha(1).setDuration(IN_MS).setInterpolator(EASE).start(); panel.animate().translationX(0).setDuration(IN_MS).setInterpolator(EASE).withLayer().start(); });
+        }
+        @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            if (leaving) return true;
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) { tapX = e.getRawX(); tapY = e.getRawY(); tapAt = 0; held = true; View v = ask == null ? under(all, tapX, tapY) : null; tapped = v == null ? null : v.getTag(); }
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) { tapAt = SystemClock.uptimeMillis(); held = false; }
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) held = false;
+            return super.dispatchTouchEvent(e);
+        }
+        @Override public boolean dispatchKeyEvent(KeyEvent e) { return leaving || super.dispatchKeyEvent(e); }
+    }
+    private static float tapX, tapY; private static long tapAt; private static Object tapped; private static boolean held;   // the last touch, and the row it was on
+    private static boolean tap() { return tapped != null && tapAt != 0 && SystemClock.uptimeMillis() - tapAt < 400; }
+    private static View under(View v, float x, float y) {   // the innermost thing to press there
+        if (v.getVisibility() != View.VISIBLE) return null; int[] at = new int[2]; v.getLocationOnScreen(at);
+        if (x < at[0] || y < at[1] || x >= at[0] + v.getWidth() || y >= at[1] + v.getHeight()) return null;
+        if (v instanceof ViewGroup) for (int i = ((ViewGroup) v).getChildCount() - 1; i >= 0; i--) { View f = under(((ViewGroup) v).getChildAt(i), x, y); if (f != null) return f; }
+        return v.isClickable() && v.getTag() instanceof String ? v : null;
+    }
+    private static void tick(View v) { v.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK); }   // (as the phone's own touch feedback is set)
+    private static void before(View v, Runnable r) {   // once, laid out and not yet drawn
+        v.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            public boolean onPreDraw() { android.view.ViewTreeObserver o = v.getViewTreeObserver(); o.removeOnPreDrawListener(this); r.run(); return true; } });
+        v.invalidate();
+    }
+    // a strip at the panel's foot (the status line, Restart now) comes and goes by its height: the page over it gives way evenly
+    private static void strip(View v, boolean show) {
+        if (show == (v.getTag() == Boolean.TRUE)) return; v.setTag(show); int w = panelWidth;
+        if (!moves() || dlg == null || !dlg.isShowing()) { high(v, -2); v.setVisibility(show ? View.VISIBLE : View.GONE); return; }
+        int from = v.getVisibility() == View.VISIBLE ? v.getHeight() : 0; v.setVisibility(View.VISIBLE); high(v, -2);
+        v.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int to = show ? v.getMeasuredHeight() : 0; high(v, from);
+        android.animation.ValueAnimator m = android.animation.ValueAnimator.ofFloat(0, 1).setDuration(ROW_MS); m.setInterpolator(EASE);
+        m.addUpdateListener(x -> { if ((v.getTag() == Boolean.TRUE) != show) return; float f = (float) x.getAnimatedValue(); if (f < 1) high(v, between(from, to, f)); else { high(v, -2); if (!show) v.setVisibility(View.GONE); } }); m.start();
+    }
+
+    private static int panelWidth, pageWidth; private static View mark, ask; private static LinearLayout restart;   // the mark behind the chosen tab; a question over the panel; the Restart now strip
     private static void open(Activity a, String start) {
-        if (dlg != null && dlg.isShowing()) { if (start != null) go(start); return; }
+        if (dlg != null && dlg.isShowing()) { if (!dlg.leaving && act == a) { if (start != null) go(start); return; } dlg.gone(); }
         act = a; openRow = null; if (start != null) page = start; else if (parent(page) != null) page = parent(page);
         if (start == null && !(a instanceof GameActivity) && page.equals("game")) page = "perf";   // (over the setup screen: no game to go back to)
-        Dialog d = new Dialog(a); d.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        int sw = a.getResources().getDisplayMetrics().widthPixels, sh = a.getResources().getDisplayMetrics().heightPixels;
-        LinearLayout panel = new LinearLayout(a); panel.setOrientation(LinearLayout.VERTICAL);
+        MODFILES.clear(); Sheet d = new Sheet(a);
+        int sw = a.getResources().getDisplayMetrics().widthPixels; panelWidth = Math.min(sw, Math.max(dp(a, 560), (int) (sw * 0.6f))); pageWidth = panelWidth - dp(a, 166);
+        d.veil = new View(a); d.veil.setBackgroundColor(0x73000000); d.veil.setOnClickListener(v -> d.dismiss()); d.veil.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); d.veil.setFocusable(false);
+        d.all.addView(d.veil, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout panel = new LinearLayout(a); panel.setOrientation(LinearLayout.VERTICAL); panel.setClickable(true); d.panel = panel;
         GradientDrawable pbg = new GradientDrawable(); pbg.setColor(BG); pbg.setCornerRadii(new float[] { dp(a, 22), dp(a, 22), 0, 0, 0, 0, dp(a, 22), dp(a, 22) }); panel.setBackground(pbg);
         // header: the game, a close button
-        LinearLayout head = new LinearLayout(a); head.setGravity(Gravity.CENTER_VERTICAL); head.setPadding(dp(a, 20), dp(a, 10), dp(a, 12), dp(a, 6));
+        LinearLayout head = new LinearLayout(a); head.setGravity(Gravity.CENTER_VERTICAL); head.setPadding(dp(a, 20), dp(a, 8), dp(a, 8), dp(a, 4));
         View dot = new View(a); dot.setBackground(round(accent(a), dp(a, 6), 0, 0)); head.addView(dot, new LinearLayout.LayoutParams(dp(a, 10), dp(a, 10)));
         LinearLayout tx = new LinearLayout(a); tx.setOrientation(LinearLayout.VERTICAL); tx.setPadding(dp(a, 10), 0, 0, 0); tx.addView(text(a, GameSettings.game(a)[1], 17, TEXT, true));
-        live = text(a, "", 12, SUB, false); live.setSingleLine(); live.setVisibility(View.GONE); tx.addView(live); head.addView(tx, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView close = text(a, "✕", 20, SUB, false); close.setPadding(dp(a, 14), dp(a, 6), dp(a, 14), dp(a, 6)); touchable(a, close, 12); close.setOnClickListener(v -> d.dismiss()); head.addView(close);
+        live = text(a, "", 12, SUB, false); live.setSingleLine(); live.setVisibility(View.GONE); tx.addView(live, new LinearLayout.LayoutParams(-1, -2)); head.addView(tx, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView close = text(a, "✕", 20, SUB, false); close.setGravity(Gravity.CENTER); close.setContentDescription(t(a, "Close")); touchable(a, close, 22); springy(close); close.setOnClickListener(v -> d.dismiss()); head.addView(close, new LinearLayout.LayoutParams(dp(a, 44), dp(a, 44)));
         panel.addView(head);
         LinearLayout mid = new LinearLayout(a); mid.setOrientation(LinearLayout.HORIZONTAL);
-        rail = new LinearLayout(a); rail.setOrientation(LinearLayout.VERTICAL); rail.setPadding(dp(a, 10), dp(a, 4), dp(a, 6), dp(a, 10));
-        ScrollView rs = new ScrollView(a); rs.addView(rail); mid.addView(rs, new LinearLayout.LayoutParams(dp(a, 166), -1));
-        scroll = new ScrollView(a); body = new LinearLayout(a); body.setOrientation(LinearLayout.VERTICAL); body.setPadding(dp(a, 8), dp(a, 4), dp(a, 18), dp(a, 18));
-        scroll.addView(body); mid.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1));
+        FrameLayout tabs = new FrameLayout(a); mark = new View(a); mark.setBackground(round((accent(a) & 0x00FFFFFF) | 0x30000000, dp(a, 12), 0, 0)); mark.setVisibility(View.INVISIBLE);
+        FrameLayout.LayoutParams ml = new FrameLayout.LayoutParams(-1, 0); ml.leftMargin = dp(a, 10); ml.rightMargin = dp(a, 6); tabs.addView(mark, ml);
+        rail = new LinearLayout(a); rail.setOrientation(LinearLayout.VERTICAL); rail.setPadding(dp(a, 10), dp(a, 4), dp(a, 6), dp(a, 10)); tabs.addView(rail, new FrameLayout.LayoutParams(-1, -2));
+        for (String[] tb : TABS) {
+            LinearLayout r = new LinearLayout(a); r.setGravity(Gravity.CENTER_VERTICAL); r.setPadding(dp(a, 12), dp(a, 7), dp(a, 8), dp(a, 7)); r.setTag("tab:" + tb[0]);
+            r.addView(new MenuArt(a, tb[0], SUB, false), new LinearLayout.LayoutParams(dp(a, 20), dp(a, 20)));
+            TextView n = text(a, t(a, tb[1]), 14, SUB, false); n.setSingleLine(); n.setEllipsize(android.text.TextUtils.TruncateAt.END); n.setPadding(dp(a, 12), 0, 0, 0); r.addView(n, new LinearLayout.LayoutParams(0, -2, 1));
+            touchable(a, r, 12); r.setOnClickListener(v -> toTab(tb[0])); rail.addView(r, new LinearLayout.LayoutParams(-1, -2));
+        }
+        ScrollView rs = new ScrollView(a); smooth(a, rs); rs.addView(tabs); mid.addView(rs, new LinearLayout.LayoutParams(dp(a, 166), -1));
+        scroll = new ScrollView(a); smooth(a, scroll); mid.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1));
         panel.addView(mid, new LinearLayout.LayoutParams(-1, 0, 1));
-        status = text(a, "", 13, SUB, false); status.setPadding(dp(a, 20), dp(a, 6), dp(a, 20), dp(a, 12)); status.setVisibility(View.GONE); panel.addView(status);
-        d.setContentView(panel);
+        status = text(a, "", 13, TEXT, false); status.setPadding(dp(a, 20), dp(a, 8), dp(a, 20), dp(a, 12)); status.setVisibility(View.GONE); panel.addView(status, new LinearLayout.LayoutParams(-1, -2));
+        restart = new LinearLayout(a); restart.setGravity(Gravity.CENTER_VERTICAL); restart.setBaselineAligned(false); restart.setPadding(dp(a, 20), dp(a, 6), dp(a, 10), dp(a, 8)); restart.setVisibility(View.GONE); panel.addView(restart, new LinearLayout.LayoutParams(-1, -2));
+        restart.addView(text(a, t(a, "Some changes apply from the next start"), 13, WARN, false), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView again = button(a, restart, t(a, "Restart now"), true, () -> confirm(a, t(a, "Restart the game? Progress you have not saved in the game is lost, as on the console."), t(a, "Restart"), () -> restartNow(a))); ((LinearLayout.LayoutParams) again.getLayoutParams()).topMargin = 0;
+        d.all.addView(panel, new FrameLayout.LayoutParams(panelWidth, -1, Gravity.RIGHT));
+        // the camera's hole at that side, and the keyboard under a text field
+        if (android.os.Build.VERSION.SDK_INT >= 30) d.all.setOnApplyWindowInsetsListener((v, in) -> {
+            int hole = in.getInsets(android.view.WindowInsets.Type.displayCutout()).right, keys = in.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+            panel.setPadding(0, 0, hole, keys); if (panel.getLayoutParams().width != panelWidth + hole) { panel.getLayoutParams().width = panelWidth + hole; panel.requestLayout(); }
+            return in; });
+        d.setContentView(d.all, new ViewGroup.LayoutParams(-1, -1));
         Window w = d.getWindow();
-        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        w.setLayout(Math.min(sw, Math.max(dp(a, 560), (int) (sw * 0.6f))), sh); w.setGravity(Gravity.END | Gravity.FILL_VERTICAL);
-        w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND); w.setDimAmount(0.45f);
-        w.setWindowAnimations(android.R.style.Animation_InputMethod);   // (slides in from the edge)
+        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT)); w.getDecorView().setPadding(0, 0, 0, 0);
+        w.setLayout(-1, -1); w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND); w.setWindowAnimations(0); w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if (android.os.Build.VERSION.SDK_INT >= 28) { WindowManager.LayoutParams lp = w.getAttributes();
+            lp.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES; w.setAttributes(lp); }
         hideBars(w);
         d.setOnKeyListener((x, kc, e) -> remapKey(kc, e) || navKey(kc, e));
-        d.setOnDismissListener(x -> { dlg = null; RESTART.clear(); capture = null; openRow = null; live = null; });
-        dlg = d; d.show(); hideBars(w);
-        go(page);
-        if (a instanceof GameActivity) { final TextView mine = live; mine.post(new Runnable() { public void run() {
-            if (live != mine) return; mine.setText(((GameActivity) a).menuLine()); mine.setVisibility(View.VISIBLE); mine.postDelayed(this, 1000); } }); }
+        d.setOnDismissListener(x -> { if (dlg != d) return; dlg = null; RESTART.clear(); capture = null; openRow = null; live = null; ask = null; if (moving != null) moving.cancel(); moving = null; scroll = null; mark = null; restart = null; });
+        dlg = d; ask = null; shownOpen = closeRow = null; light(false); compose(a); put(); foot(a); d.enter(); d.show(); hideBars(w); focusPage();
+        if (a instanceof GameActivity) { final TextView mine = live; new Runnable() { public void run() {
+            if (live != mine) return; mine.setText(((GameActivity) a).menuLine()); mine.setVisibility(View.VISIBLE); mine.postDelayed(this, 1000); } }.run(); }
+    }
+    private static void smooth(Activity a, ScrollView s) { s.setVerticalScrollBarEnabled(false); s.setVerticalFadingEdgeEnabled(true); s.setFadingEdgeLength(dp(a, 16)); s.setFocusable(false); }
+    // the tabs as the page asks: colours at once, the mark sliding to the chosen one
+    private static void light(boolean slide) {
+        Activity a = act; String up = parent(page), top = up == null ? page : up; View to = null;
+        for (String[] tb : TABS) {
+            LinearLayout r = rail.findViewWithTag("tab:" + tb[0]); boolean on = tb[0].equals(top); if (on) to = r;
+            ((MenuArt) r.getChildAt(0)).to(on, on ? accent(a) : SUB, false); TextView n = (TextView) r.getChildAt(1); n.setTextColor(on ? TEXT : SUB); n.setTypeface(on ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            String s = t(a, tb[1]); if (!s.contentEquals(n.getText())) n.setText(s); r.setSelected(on);   // (the language may have changed)
+        }
+        final View at = to; if (at == null) return;
+        Runnable set = () -> { if (mark == null) return; high(mark, at.getHeight()); mark.setVisibility(View.VISIBLE); mark.animate().cancel();
+            if (slide && moves()) mark.animate().translationY(at.getTop()).setDuration(PAGE_IN_MS).setInterpolator(EASE).start(); else mark.setTranslationY(at.getTop());
+            at.requestRectangleOnScreen(new android.graphics.Rect(0, 0, at.getWidth(), at.getHeight()), !slide); };
+        if (at.getHeight() > 0) set.run(); else before(rail, set);
     }
     // a controller in the menu: the D-pad or stick and A as on any Android page, L and R from tab to tab, B back from a page to its tab, then out
-    private static void toTab(String p) { say(""); capture = null; openRow = null; go(p); scroll.scrollTo(0, 0); View v = rail.findViewWithTag("tab:" + p); if (v != null) v.requestFocus(); }
+    private static void toTab(String p) { if (scroll == null) return; say(""); capture = null; if (p.equals(page) && openRow == null && scroll.getScrollY() > 0) { scroll.smoothScrollTo(0, 0); return; } openRow = null; go(p); View v = rail.findViewWithTag("tab:" + p); if (v != null) v.requestFocus(); }
     private static boolean navKey(int kc, KeyEvent e) {
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN; String up = parent(page);
         if (kc == KeyEvent.KEYCODE_BUTTON_L1 || kc == KeyEvent.KEYCODE_BUTTON_R1) {
-            if (down && e.getRepeatCount() == 0) {
+            if (down && e.getRepeatCount() == 0 && ask == null) {
                 String top = up != null ? up : page; int i = 0; while (i < TABS.length && !TABS[i][0].equals(top)) i++;
                 toTab(TABS[(i + (kc == KeyEvent.KEYCODE_BUTTON_L1 ? TABS.length - 1 : 1)) % TABS.length][0]);
             }
             return true;
         }
-        if (kc == KeyEvent.KEYCODE_BACK && (openRow != null || up != null)) {
-            if (!down) { if (openRow != null) { openRow = null; redraw(); } else toTab(up); }
+        if (kc == KeyEvent.KEYCODE_BACK && (ask != null || openRow != null || up != null)) {
+            if (!down) { if (ask != null) answered(); else if (openRow != null) { openRow = null; redraw(); } else toTab(up); }
             return true;
         }
         return false;
@@ -167,27 +266,29 @@ public final class GameMenu {
             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
     }
     private static void say(String s) {   // the status line (in place of toasts over the game)
-        if (status == null) return;
-        status.setText(s); status.setVisibility(s.isEmpty() ? View.GONE : View.VISIBLE);
+        if (status == null || dlg == null) return;
+        if (!s.isEmpty()) status.setText(s); strip(status, !s.isEmpty());
     }
-    private static void go(String p) {
-        boolean other = !p.equals(page); page = p; Activity a = act; if (a == null || body == null) return;
-        if (other) scroll.scrollTo(0, 0);
-        rail.removeAllViews(); String up = parent(p), top = up == null ? p : up;
-        for (String[] tb : TABS) {
-            boolean on = tb[0].equals(top);
-            LinearLayout r = new LinearLayout(a); r.setGravity(Gravity.CENTER_VERTICAL); r.setPadding(dp(a, 12), dp(a, 6), dp(a, 8), dp(a, 6)); r.setTag("tab:" + tb[0]);
-            r.addView(new MenuArt(a, tb[0], on ? accent(a) : SUB, on), new LinearLayout.LayoutParams(dp(a, 20), dp(a, 20)));
-            TextView n = text(a, t(a, tb[1]), 14, on ? TEXT : SUB, on); n.setSingleLine(); n.setEllipsize(android.text.TextUtils.TruncateAt.END); n.setPadding(dp(a, 12), 0, 0, 0); r.addView(n);
-            r.setBackground(on ? round((accent(a) & 0x00FFFFFF) | 0x30000000, dp(a, 12), 0, 0) : null); touchable(a, r, 12);
-            r.setOnClickListener(v -> toTab(tb[0]));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.bottomMargin = dp(a, 1); rail.addView(r, lp);
-        }
-        body.removeAllViews(); opened = null;
+    // Settings changed this time that apply from the next start: a strip at the foot of every page with Restart now (players closed and opened the app by hand, or
+    //   thought the setting did nothing). Only over the game (the panel over the setup screen has no game to restart)
+    private static void foot(Activity a) {
+        if (restart == null) return;
+        if (RESTART.isEmpty() || !(a instanceof GameActivity) || page.equals("remap") || page.equals("cheatadd")) strip(restart, false); else strip(restart, true);
+    }
+
+    // ---------- a page ----------
+    private static final List<LinearLayout> rows = new ArrayList<>(); private static final List<Object[]> parts = new ArrayList<>();   // the made page's rows; what of them comes or goes: { view, name, stays }
+    private static final Map<String, Integer> partHeight = new HashMap<>();   // (its full height, by name)
+    private static String shownOpen, closeRow;   // the row whose choices are on the screen, and one whose choices are closing
+    private static void fresh(Activity a) {
+        body = new LinearLayout(a); body.setOrientation(LinearLayout.VERTICAL); body.setPadding(dp(a, 8), dp(a, 4), dp(a, 18), dp(a, 22)); rows.clear(); parts.clear(); opened = null; section(a);
+    }
+    // the page, made and measured, not shown yet
+    private static void compose(Activity a) {
+        String p = page, up = parent(p); fresh(a); GameSettings.reading(true); try {
         if (up != null) for (String[] tb : TABS) if (tb[0].equals(up)) {
-            TextView b = text(a, "‹  " + t(a, tb[1]), 14, accent(a), true); b.setPadding(dp(a, 10), dp(a, 6), dp(a, 14), dp(a, 6)); touchable(a, b, 10);
+            TextView b = text(a, "‹  " + t(a, tb[1]), 14, accent(a), true); b.setPadding(dp(a, 10), dp(a, 8), dp(a, 16), dp(a, 8)); touchable(a, b, 10); b.setTag("up");
             b.setOnClickListener(v -> toTab(up)); body.addView(b, new LinearLayout.LayoutParams(-2, -2)); }
-        section(a); restartCard(a, p); section(a);
         switch (p) {
             case "game": game(a); break;
             case "advanced": advanced(a); break;
@@ -206,15 +307,109 @@ public final class GameMenu {
             case "driver": driver(a); break;
             case "about": about(a); break;
             default: system(a);
-        }
-        View f = up != null ? body.getChildAt(0) : rail.findViewWithTag("tab:" + p); if (f != null) f.requestFocus();   // (with a controller; a touch leaves no focus)
+        } } finally { GameSettings.reading(false); }
+        measure(false);
     }
-    // the same page, kept where it was scrolled and, with a controller, on the row it was on
+    // first with everything that comes or goes at its full height, then as the page ends up
+    private static void measure(boolean asIs) {
+        int w = scroll.getWidth() > 0 ? scroll.getWidth() : pageWidth;
+        for (int i = asIs ? 1 : 0; i < 2; i++) {
+            body.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            if (i == 0) { partHeight.clear(); boolean any = false; for (Object[] p : parts) { partHeight.put((String) p[1], ((View) p[0]).getMeasuredHeight()); if (!(boolean) p[2]) { any = true; ((View) p[0]).setVisibility(View.GONE); } } if (!any) i++; }
+        }
+        body.layout(0, 0, w, body.getMeasuredHeight());
+    }
+    private static void put() {
+        View was = scroll.getChildAt(0); if (was != body) { scroll.removeAllViews(); scroll.addView(body, new FrameLayout.LayoutParams(-1, -2)); }
+        shownOpen = openRow; closeRow = null; shownRows.clear(); shownRows.addAll(rows); shownParts.clear(); shownParts.addAll(parts);
+    }
+    private static final List<LinearLayout> shownRows = new ArrayList<>(); private static final List<Object[]> shownParts = new ArrayList<>();
+    private static void focusPage() { View f = parent(page) != null ? body.getChildAt(0) : rail.findViewWithTag("tab:" + page); if (f != null) f.requestFocus(); }   // (with a controller; a touch leaves no focus)
+    private static void still() {   // whatever was moving is where it was going
+        if (moving != null) { moving.cancel(); moving = null; } scroll.animate().cancel(); scroll.setAlpha(1); scroll.setTranslationX(0); scroll.setTranslationY(0);
+    }
+    private static android.animation.ValueAnimator moving;
+    private static void go(String p) {
+        Activity a = act; if (a == null || scroll == null) return; if (ask != null) answered();
+        if (p.equals(page)) { redraw(); return; }
+        String from = page; page = p; float seen = scroll.getAlpha(); still(); if (tap()) { tick(scroll); tapped = null; }
+        shownOpen = closeRow = null; compose(a); light(true); foot(a);
+        // to a page inside the tab: from the right, and back from the left; to another tab: up a little
+        int x = from.equals(parent(p)) ? 1 : p.equals(parent(from)) ? -1 : 0;
+        if (!moves() || dlg == null || !dlg.isShowing()) { put(); scroll.scrollTo(0, 0); focusPage(); return; }
+        scroll.setAlpha(seen); final View made = body;
+        scroll.animate().alpha(0).setDuration(PAGE_OUT_MS).setInterpolator(LEAVE).withLayer().withEndAction(() -> {
+            if (scroll == null || body != made) return; put(); scroll.scrollTo(0, 0); focusPage();
+            scroll.setTranslationX(x * dp(a, 28)); scroll.setTranslationY(x == 0 ? dp(a, 14) : 0);
+            scroll.animate().alpha(1).translationX(0).translationY(0).setDuration(PAGE_IN_MS).setInterpolator(EASE).withLayer().start();
+        }).start();
+    }
+    private static int topOf(View v) { int y = 0; for (View x = v; x != null && x != body && x.getParent() instanceof View; x = (View) x.getParent()) y += x.getTop(); return y; }
+    private static MenuArt switchOf(LinearLayout row) {
+        View t = row.getChildCount() == 0 ? null : row.getChildAt(0);
+        if (t instanceof LinearLayout) for (int i = 0; i < ((LinearLayout) t).getChildCount(); i++) { View v = ((LinearLayout) t).getChildAt(i); if (v instanceof MenuArt && ((MenuArt) v).isSwitch()) return (MenuArt) v; }
+        return null;
+    }
+    // The same page with what changed: made anew and put in the old one's place, the row that was pressed staying where it is on the screen, with a controller the
+    //   same row chosen. A row's choices open or close, rows that grew, shrank or came do so evenly, a switch glides over
     private static void redraw() {
-        int y = scroll.getScrollY(); View f = body.findFocus(); Object at = f == null ? null : f.getTag(); go(page);
-        if (at instanceof String) { View v = body.findViewWithTag(at); if (v == null) v = body.findViewWithTag(((String) at).split("\n")[0]); if (v != null) v.requestFocus(); }
-        final View o = opened;
-        scroll.post(() -> { scroll.scrollTo(0, y); if (o != null) o.requestRectangleOnScreen(new android.graphics.Rect(0, 0, o.getWidth(), o.getHeight()), false); });
+        Activity a = act; if (a == null || scroll == null) return;
+        boolean onScreen = scroll.getChildAt(0) == body, tap = tap(); if (tap) tick(scroll);
+        if (!onScreen) { still(); compose(a); put(); foot(a); return; }   // (a page on its way in)
+        View f = body.findFocus(); Object at = f == null ? null : f.getTag(); int y = scroll.getScrollY();
+        Map<String, int[]> old = new HashMap<>(); Map<String, Float> glide = new HashMap<>(); Map<String, Integer> had = new HashMap<>(), side = new HashMap<>();
+        for (LinearLayout r : shownRows) if (r.getParent() != null && nameOf(r.getTag()) != null) { old.putIfAbsent(nameOf(r.getTag()), new int[] { topOf(r), r.getHeight() }); MenuArt s = switchOf(r); if (s != null) glide.putIfAbsent(nameOf(r.getTag()), s.at()); }
+        for (Object[] p : shownParts) if (((View) p[0]).getVisibility() == View.VISIBLE) had.put((String) p[1], ((View) p[0]).getHeight());
+        sides(body, side, false); final View was = body; still();
+        closeRow = moves() && shownOpen != null && !shownOpen.equals(openRow) ? shownOpen : null;
+        compose(a); foot(a); sides(body, side, true);
+        int h = scroll.getHeight(), end = body.getMeasuredHeight(); LinearLayout keep = null; String name = page.equals("order") ? null : tap ? rowOf(was, (String) tapped) : at instanceof String ? rowOf(was, (String) at) : null;
+        for (LinearLayout r : rows) if (name != null && name.equals(nameOf(r.getTag())) && old.containsKey(name)) { keep = r; break; }
+        int keepEnd = keep == null ? 0 : topOf(keep), openTop = opened == null ? 0 : topOf(opened), openEnd = opened == null ? 0 : openTop + opened.getHeight();
+        // what moves: { view, from, to, fades }; a height of its own only while it does
+        List<Object[]> mv = new ArrayList<>(); Set<View> in = new HashSet<>(); int fresh = 0; for (LinearLayout r : rows) if (nameOf(r.getTag()) != null && !old.containsKey(nameOf(r.getTag()))) fresh++;
+        if (moves()) {
+            for (Object[] p : parts) { View v = (View) p[0]; boolean stays = (boolean) p[2]; int full = partHeight.getOrDefault((String) p[1], 0), from = had.getOrDefault((String) p[1], stays ? 0 : full), to = stays ? full : 0;
+                if (from != to) { mv.add(new Object[] { v, from, to, true }); for (View q = v; q != body && q.getParent() instanceof View; q = (View) q.getParent()) in.add(q); } }
+            for (LinearLayout r : rows) if (nameOf(r.getTag()) != null && !in.contains(r)) { int[] o = old.get(nameOf(r.getTag())); if (o == null && fresh > rows.size() / 2) continue;
+                int from = o == null ? 0 : o[1], to = r.getHeight(); if (from != to) mv.add(new Object[] { r, from, to, o == null }); }
+            for (Object[] m : mv) { View v = (View) m[0]; v.setVisibility(View.VISIBLE); high(v, (int) m[1]); if ((boolean) m[3]) v.setAlpha((int) m[2] > (int) m[1] ? 0 : 1); }
+            if (!mv.isEmpty()) measure(true);
+            for (LinearLayout r : rows) { Float g = glide.get(nameOf(r.getTag())); MenuArt s = g == null ? null : switchOf(r); if (s != null) s.from(g); }
+        }
+        int y0 = y, y1 = y; if (keep != null) { y0 = y + topOf(keep) - old.get(name)[0]; y1 = y0 + keepEnd - topOf(keep); }
+        if (opened != null) { if (openEnd > y1 + h - dp(a, 14)) y1 = openEnd - h + dp(a, 14); if (openTop - dp(a, 10) < y1) y1 = openTop - dp(a, 10); }
+        y1 = Math.max(0, Math.min(y1, end - h)); y0 = Math.max(0, y0); final int s0 = y0, s1 = y1;
+        // the order of the mods: a row moved up or down goes there
+        if (moves() && page.equals("order")) for (LinearLayout r : rows) { int[] o = old.get(nameOf(r.getTag())); int now = topOf(r); if (o != null && o[0] != now) { r.setTranslationY(o[0] - now); r.animate().translationY(0).setDuration(ROW_MS).setInterpolator(EASE).start(); } }
+        put(); scroll.scrollTo(0, s0);
+        if (at instanceof String) { View v = body.findViewWithTag(at); if (v == null || !v.isShown() && mv.isEmpty()) v = body.findViewWithTag(((String) at).split("\n")[0]); if (v != null) v.requestFocus(); }
+        final Object press = tap && (opened == null || !opened.getTag().equals(tapped)) ? tapped : null; tapped = null; final float px = tapX, py = tapY;
+        before(scroll, () -> { if (scroll == null) return; if (mv.isEmpty()) scroll.scrollTo(0, s1); else if (moving != null) scroll.scrollTo(0, s0);
+            View v = press == null ? null : body.findViewWithTag(press); if (v == null || !v.isShown()) return;   // (the press seen on the row that took the pressed one's place)
+            int[] l = new int[2]; v.getLocationOnScreen(l); v.drawableHotspotChanged(px - l[0], py - l[1]); v.setPressed(true); v.setPressed(false); });
+        if (mv.isEmpty()) return;
+        android.animation.ValueAnimator m = android.animation.ValueAnimator.ofFloat(0, 1).setDuration(ROW_MS); m.setInterpolator(EASE); moving = m; final int[] by = { s0 };
+        m.addUpdateListener(x -> {
+            if (moving != m || scroll == null) return; float g = (float) x.getAnimatedValue(); boolean done = x.getAnimatedFraction() >= 1;
+            for (Object[] q : mv) { View v = (View) q[0]; int from = (int) q[1], to = (int) q[2];
+                if (done) { if (to == 0) v.setVisibility(View.GONE); high(v, -2); v.setAlpha(1); }
+                else { high(v, between(from, to, g)); if ((boolean) q[3]) v.setAlpha(to > from ? g : 1 - g); } }
+            if (held) by[0] = -1;   // (a finger on the page scrolls it itself)
+            if (by[0] >= 0) { int to = between(s0, s1, g); if (done) before(scroll, () -> { if (scroll != null) scroll.scrollTo(0, s1); }); else scroll.scrollTo(0, to); }
+            if (done) moving = null;
+        });
+        m.start();
+    }
+    private static String rowOf(View page, String tag) {   // the row a pressed thing is in, by its name
+        View v = page.findViewWithTag(tag); while (v != null && !shownRows.contains(v)) v = v.getParent() instanceof View ? (View) v.getParent() : null;
+        return nameOf(v != null && v.getTag() instanceof String ? v.getTag() : tag.split("\n")[0]);
+    }
+    private static String nameOf(Object tag) { return !(tag instanceof String) ? null : page.equals("order") ? ((String) tag).replaceFirst("^\\d+\\. ", "") : (String) tag; }   // (in the mods' order the name has its place before it)
+    // where a line that scrolls sideways (the modes) was
+    private static void sides(View v, Map<String, Integer> at, boolean set) {
+        if (v instanceof HorizontalScrollView && v.getTag() instanceof String) { Integer x = at.get(v.getTag()); if (!set) at.put((String) v.getTag(), v.getScrollX()); else if (x != null) before(scroll, () -> v.scrollTo(x, 0)); return; }
+        if (v instanceof ViewGroup) for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) sides(((ViewGroup) v).getChildAt(i), at, set);
     }
 
     // ---------- building blocks ----------
@@ -228,11 +423,17 @@ public final class GameMenu {
     private static void flow(View v) {   // a view of its own between the blocks (a line of buttons)
         block = last = null; LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.bottomMargin = dp(act, 12); body.addView(v, lp);
     }
-    // pressed: a light veil; focused, with a controller: a frame in the game's colour
+    // pressed: a ripple from the finger; focused, with a controller: a frame in the game's colour
     private static void touchable(Activity a, View v, float r) {
         android.graphics.drawable.StateListDrawable st = new android.graphics.drawable.StateListDrawable();
-        st.addState(new int[] { android.R.attr.state_focused }, round(0x14FFFFFF, dp(a, r), dp(a, 2), accent(a))); st.addState(new int[] { android.R.attr.state_pressed }, round(0x14FFFFFF, dp(a, r), 0, 0));
-        st.addState(new int[0], new ColorDrawable(Color.TRANSPARENT)); v.setForeground(st);
+        st.addState(new int[] { android.R.attr.state_focused }, round(0x14FFFFFF, dp(a, r), dp(a, 2), accent(a))); st.addState(new int[0], new ColorDrawable(Color.TRANSPARENT));
+        v.setForeground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x18FFFFFF), st, round(Color.WHITE, dp(a, r), 0, 0)));
+    }
+    private static void springy(View v) {   // a button gives a little under the finger
+        android.animation.StateListAnimator s = new android.animation.StateListAnimator();
+        for (int i = 0; i < 2; i++) { float k = i == 0 ? 0.96f : 1; android.animation.ObjectAnimator o = android.animation.ObjectAnimator.ofPropertyValuesHolder(v, android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, k), android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, k));
+            o.setDuration(i == 0 ? 70 : 170); o.setInterpolator(EASE); s.addState(i == 0 ? new int[] { android.R.attr.state_pressed } : new int[0], o); }
+        v.setStateListAnimator(s);
     }
     private static LinearLayout card(Activity a) {   // a row in the block
         if (block == null) {
@@ -242,7 +443,7 @@ public final class GameMenu {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.bottomMargin = dp(a, 12); body.addView(block, lp);
         }
         LinearLayout c = new LinearLayout(a); c.setOrientation(LinearLayout.VERTICAL); c.setPadding(dp(a, 16), dp(a, 11), dp(a, 16), dp(a, 11)); touchable(a, c, 14);
-        block.addView(c, new LinearLayout.LayoutParams(-1, -2)); last = c; return c;
+        block.addView(c, new LinearLayout.LayoutParams(-1, -2)); rows.add(c); last = c; return c;
     }
     private static TextView under(Activity a, LinearLayout c, String s) {   // the small text under a row's name
         TextView n = text(a, s, 13, SUB, false); n.setPadding(0, dp(a, 3), 0, 0); c.addView(n); return n;
@@ -275,22 +476,26 @@ public final class GameMenu {
             sw(a, row, is); String d = bare(on, yes.length > 2 ? yes[2] : ""); if (d.isEmpty() && no.length > 2) d = no[2]; if (!d.isEmpty()) under(a, c, d);
             c.setContentDescription(title + ", " + (is ? on : off)); c.setOnClickListener(v -> { set(a, key, is ? no[0] : yes[0]); redraw(); });
         } else {
-            boolean open = key.equals(openRow); TextView val = text(a, now[1], 14, VALUE, true); val.setPadding(dp(a, 12), 0, dp(a, 8), 0); row.addView(val); arrow(a, row, open);
-            c.setOnClickListener(v -> { openRow = open ? null : key; redraw(); });
-            if (!open) { String d = bare(now[1], now.length > 2 ? now[2] : ""); if (!d.isEmpty()) { TextView n = under(a, c, d); n.setMaxLines(2); n.setEllipsize(android.text.TextUtils.TruncateAt.END); } }   // (in full with the choices)
-            else { opened = c; for (String[] o : opts) {
-                boolean is = o == now; LinearLayout l = new LinearLayout(a); l.setGravity(Gravity.CENTER_VERTICAL); l.setPadding(dp(a, 6), dp(a, 8), dp(a, 8), dp(a, 8)); l.setTag(title + "\n" + o[1]);
+            boolean open = key.equals(openRow), shut = key.equals(closeRow); TextView val = text(a, now[1], 14, VALUE, true); val.setPadding(dp(a, 12), 0, dp(a, 8), 0); row.addView(val); arrow(a, row, open, key);
+            c.setOnClickListener(v -> { openRow = open ? null : key; redraw(); }); c.setContentDescription(title + ", " + now[1]);
+            if (!open || !key.equals(shownOpen) && moves()) { String d = bare(now[1], now.length > 2 ? now[2] : ""); if (!d.isEmpty()) { TextView n = under(a, c, d); n.setMaxLines(2); n.setEllipsize(android.text.TextUtils.TruncateAt.END); parts.add(new Object[] { n, key + "/what", !open }); } }   // (in full with the choices)
+            if (open || shut) { if (open) opened = c; LinearLayout ls = new LinearLayout(a); ls.setOrientation(LinearLayout.VERTICAL); ls.setPadding(0, dp(a, 6), 0, 0); c.addView(ls, new LinearLayout.LayoutParams(-1, -2)); parts.add(new Object[] { ls, key + "/list", open });
+              for (String[] o : opts) {
+                boolean is = o == now; LinearLayout l = new LinearLayout(a); l.setGravity(Gravity.CENTER_VERTICAL); l.setPadding(dp(a, 6), dp(a, 9), dp(a, 8), dp(a, 9)); l.setTag(title + "\n" + o[1]);
                 l.addView(new MenuArt(a, MenuArt.RADIO, is ? accent(a) : SUB, is), new LinearLayout.LayoutParams(dp(a, 22), dp(a, 22)));
                 LinearLayout tx = new LinearLayout(a); tx.setOrientation(LinearLayout.VERTICAL); tx.setPadding(dp(a, 12), 0, 0, 0); tx.addView(text(a, o[1], 14, TEXT, is));
                 String d = bare(o[1], o.length > 2 ? o[2] : ""); if (!d.isEmpty()) tx.addView(text(a, d, 12.5f, SUB, false)); l.addView(tx, new LinearLayout.LayoutParams(0, -2, 1));
                 l.setBackground(is ? round((accent(a) & 0x00FFFFFF) | 0x20000000, dp(a, 12), 0, 0) : null); touchable(a, l, 12);
-                l.setOnClickListener(v -> { openRow = null; if (!o[0].equals(GameSettings.get(a, key))) set(a, key, o[0]); redraw(); });
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = dp(a, o == opts[0] ? 8 : 2); c.addView(l, lp);
+                if (open) l.setOnClickListener(v -> { openRow = null; if (!o[0].equals(GameSettings.get(a, key))) set(a, key, o[0]); redraw(); });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = dp(a, 2); ls.addView(l, lp);
             } }
         }
         if (RESTART.contains(key)) under(a, c, t(a, "Applies next start")).setTextColor(WARN);
     }
-    private static void arrow(Activity a, LinearLayout row, boolean open) { go(a, row).setRotation(open ? -90 : 90); }
+    private static void arrow(Activity a, LinearLayout row, boolean open, String name) {   // turns over as the row opens and closes
+        TextView v = go(a, row); v.setRotation(open ? -90 : 90); boolean was = name.equals(shownOpen); if (was == open || !moves() || !open && !name.equals(closeRow)) return;
+        v.setRotation(was ? -90 : 90); before(v, () -> v.animate().rotation(open ? -90 : 90).setDuration(ROW_MS).setInterpolator(EASE).start());
+    }
     private static TextView go(Activity a, LinearLayout row) {   // the › at a row's end
         TextView ar = text(a, "›", 20, SUB, false); ar.setIncludeFontPadding(false); ar.setGravity(Gravity.CENTER); row.addView(ar, new LinearLayout.LayoutParams(dp(a, 20), dp(a, 20))); return ar;
     }
@@ -302,10 +507,11 @@ public final class GameMenu {
     }
     // a helper with a long explanation: folded to its name; open, how it works and its button
     private static void fold(Activity a, String title, String value, String how, String label, Runnable r) {
-        boolean open = title.equals(openRow); LinearLayout c = card(a); LinearLayout row = titleRow(a, c, title, null);
+        boolean open = title.equals(openRow), shut = title.equals(closeRow); LinearLayout c = card(a); LinearLayout row = titleRow(a, c, title, null);
         if (!value.isEmpty()) { TextView v = text(a, value, 14, VALUE, true); v.setPadding(dp(a, 12), 0, dp(a, 8), 0); row.addView(v); }
-        arrow(a, row, open); c.setOnClickListener(v -> { openRow = open ? null : title; redraw(); });
-        if (open) { opened = c; under(a, c, how); LinearLayout l = new LinearLayout(a); c.addView(l); button(a, l, label, true, r); }
+        arrow(a, row, open, title); c.setOnClickListener(v -> { openRow = open ? null : title; redraw(); });
+        if (open || shut) { if (open) opened = c; LinearLayout in = new LinearLayout(a); in.setOrientation(LinearLayout.VERTICAL); c.addView(in, new LinearLayout.LayoutParams(-1, -2)); parts.add(new Object[] { in, title + "/list", open });
+            under(a, in, how); LinearLayout l = new LinearLayout(a); in.addView(l); button(a, l, label, true, r); }
     }
     // the Game page's first row: big buttons with a drawing
     private static LinearLayout tiles(Activity a) {
@@ -313,7 +519,7 @@ public final class GameMenu {
     }
     private static void tile(Activity a, LinearLayout l, String icon, String label, Runnable r) {
         LinearLayout c = new LinearLayout(a); c.setOrientation(LinearLayout.VERTICAL); c.setGravity(Gravity.CENTER_HORIZONTAL); c.setPadding(dp(a, 4), dp(a, 12), dp(a, 4), dp(a, 10));
-        c.setBackground(round(CARD, dp(a, 16), 1, CARD_LINE)); touchable(a, c, 16); c.setTag(label);
+        c.setBackground(round(CARD, dp(a, 16), 1, CARD_LINE)); touchable(a, c, 16); springy(c); c.setTag(label);
         boolean first = l.getChildCount() == 0; c.addView(new MenuArt(a, icon, first ? accent(a) : TEXT, false), new LinearLayout.LayoutParams(dp(a, 24), dp(a, 24)));
         TextView n = text(a, label, 12, TEXT, true); n.setGravity(Gravity.CENTER); n.setPadding(0, dp(a, 6), 0, 0); n.setMaxLines(2); c.addView(n); c.setOnClickListener(v -> r.run());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1); if (!first) lp.leftMargin = dp(a, 8); l.addView(c, lp);
@@ -323,15 +529,16 @@ public final class GameMenu {
         if (!Preset.offered(a)) return;
         String cur = Preset.current(a); boolean later = false; for (String[] s : Preset.settings(a, Preset.GRAPHICS)) later |= RESTART.contains(s[0]);
         LinearLayout c = card(a); titleRow(a, c, t(a, "How the game runs"), later ? t(a, "Applies next start") : null);
-        HorizontalScrollView hs = new HorizontalScrollView(a); hs.setHorizontalScrollBarEnabled(false);
+        HorizontalScrollView hs = new HorizontalScrollView(a); hs.setHorizontalScrollBarEnabled(false); hs.setTag("modes"); hs.setHorizontalFadingEdgeEnabled(true); hs.setFadingEdgeLength(dp(a, 20)); hs.setFocusable(false);
         LinearLayout chips = new LinearLayout(a); chips.setPadding(0, dp(a, 10), 0, dp(a, 6)); hs.addView(chips); c.addView(hs);
         String[] ms = Preset.modes(a); String rec = Preset.recommended(a);
         for (int i = 0; i <= ms.length; i++) {
             final String m = i < ms.length ? ms[i] : Preset.CUSTOM; boolean on = m.equals(cur); if (i == ms.length && !on) break;   // (Custom: shown only while it is so)
-            TextView ch = text(a, Preset.name(a, m), 14, on ? Color.WHITE : TEXT, on); ch.setPadding(dp(a, 13), dp(a, 8), dp(a, 13), dp(a, 8)); touchable(a, ch, 18); ch.setTag(m);
+            TextView ch = text(a, Preset.name(a, m), 14, on ? Color.WHITE : TEXT, on); ch.setPadding(dp(a, 13), dp(a, 8), dp(a, 13), dp(a, 8)); touchable(a, ch, 18); springy(ch); ch.setTag(m);
             ch.setBackground(on ? round(accent(a), dp(a, 18), 0, 0) : round(CHIP, dp(a, 18), 1, CARD_LINE));
             if (i < ms.length) ch.setOnClickListener(v -> { if (!m.equals(Preset.current(a))) { Preset.apply(a, m, (k, x) -> set(a, k, x)); RESTART.add("DM_GRAPHICS"); } redraw(); });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.rightMargin = dp(a, 8); chips.addView(ch, lp);
+            if (on) before(hs, () -> hs.requestChildRectangleOnScreen(chips, new android.graphics.Rect(ch.getLeft() - dp(a, 24), 0, ch.getRight() + dp(a, 24), ch.getHeight()), true));
         }
         under(a, c, Preset.describe(a, cur) + (cur.equals(rec) ? " (" + t(a, "Recommended") + ")" : ""));
     }
@@ -363,10 +570,12 @@ public final class GameMenu {
         android.graphics.drawable.GradientDrawable knob = new android.graphics.drawable.GradientDrawable(); knob.setShape(android.graphics.drawable.GradientDrawable.OVAL);
         knob.setColor(0xFFFFFFFF); knob.setStroke(dp(a, 3), 0x40FFFFFF); knob.setSize(dp(a, 20), dp(a, 20));
         sb.setThumb(knob); sb.setThumbOffset(dp(a, 10)); sb.setSplitTrack(false); sb.setBackground(null);
-        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar b, int p, boolean user) { val.setText(fmt.apply(p + min)); if (user) set(a, key, store.apply(p + min)); }
-            public void onStartTrackingTouch(SeekBar b) { }
-            public void onStopTrackingTouch(SeekBar b) { }
+        final int[] wrote = { v }, now = { v }; final long[] at = { 0 }; final boolean[] drag = { false };
+        final Runnable write = () -> { if (now[0] == wrote[0]) return; wrote[0] = now[0]; at[0] = SystemClock.uptimeMillis(); set(a, key, store.apply(now[0])); foot(a); };
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {   // (written a few times a second while the finger moves, and where it stops)
+            public void onProgressChanged(SeekBar b, int p, boolean user) { val.setText(fmt.apply(p + min)); if (!user) return; now[0] = p + min; if (!drag[0] || SystemClock.uptimeMillis() - at[0] >= 80) write.run(); }
+            public void onStartTrackingTouch(SeekBar b) { drag[0] = true; }
+            public void onStopTrackingTouch(SeekBar b) { drag[0] = false; write.run(); }
         });
         touchable(a, sb, 10); sb.setTag(title + "\nbar"); c.setForeground(null); c.addView(sb);
     }
@@ -376,7 +585,7 @@ public final class GameMenu {
     }
     private static TextView button(Activity a, LinearLayout parent, String label, boolean primary, Runnable r) {
         TextView b = text(a, label, 14, primary ? Color.WHITE : TEXT, true); b.setGravity(Gravity.CENTER); b.setPadding(dp(a, 16), dp(a, 9), dp(a, 16), dp(a, 9));
-        b.setBackground(primary ? round(accent(a), dp(a, 18), 0, 0) : round(CHIP, dp(a, 18), 1, CARD_LINE)); touchable(a, b, 18); b.setTag(label); b.setOnClickListener(v -> r.run());
+        b.setBackground(primary ? round(accent(a), dp(a, 18), 0, 0) : round(CHIP, dp(a, 18), 1, CARD_LINE)); touchable(a, b, 18); springy(b); b.setTag(label); b.setOnClickListener(v -> r.run());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2); lp.rightMargin = dp(a, 8); lp.topMargin = dp(a, 8); parent.addView(b, lp); return b;
     }
     private static EditText field(Activity a, LinearLayout parent, String hint) {
@@ -417,15 +626,6 @@ public final class GameMenu {
         return now;
     }
 
-    // Settings changed this time that apply from the next start: a card at the top of every page with Restart now (players closed and opened the app by hand, or
-    //   thought the setting did nothing). Only over the game (the panel over the setup screen has no game to restart)
-    private static void restartCard(Activity a, String p) {
-        if (RESTART.isEmpty() || !(a instanceof GameActivity) || p.equals("remap") || p.equals("cheatadd")) return;
-        LinearLayout c = card(a); titleRow(a, c, t(a, "Some changes apply from the next start"), null);
-        c.addView(text(a, t(a, "Restart the game to use them now. Progress you have not saved in the game is lost, as on the console."), 13, SUB, false));
-        LinearLayout r = new LinearLayout(a); c.addView(r);
-        button(a, r, t(a, "Restart now"), true, () -> confirm(a, t(a, "Restart the game? Progress you have not saved in the game is lost, as on the console."), t(a, "Restart"), () -> restartNow(a)));
-    }
     // "Now in effect" on the Performance page (android_main.c nativeInEffect): what Auto picked for this start, so a player sees what a setting changed
     private static String inEffect(Activity a) {
         String raw; try { raw = nativeInEffect(); } catch (UnsatisfiedLinkError e) { return null; }
@@ -892,7 +1092,7 @@ public final class GameMenu {
     // for each mod that is on: the other mods that are on and replace some of the same game files, with how many
     private static Map<File, Map<File, Integer>> conflicts(List<File> ms) {
         Map<File, Set<String>> fs = new HashMap<>();
-        for (File m : ms) if (!m.getName().startsWith("-")) { Set<String> s = new HashSet<>(); File r = new File(m, "romfs"); files(r, r, s); fs.put(m, s); }
+        for (File m : ms) if (!m.getName().startsWith("-")) { fs.put(m, MODFILES.computeIfAbsent(plain(m), k -> { Set<String> s = new HashSet<>(); File r = new File(m, "romfs"); files(r, r, s); return s; })); }
         Map<File, Map<File, Integer>> out = new HashMap<>();
         for (File x : fs.keySet()) for (File y : fs.keySet()) {
             if (x == y) continue; int n = 0; for (String p : fs.get(x)) if (fs.get(y).contains(p)) n++;
@@ -920,7 +1120,7 @@ public final class GameMenu {
         if (ms.isEmpty()) { note(a, t(a, "No mods yet.") + " " + where(a)); return; }
         for (File m : ms) {
             boolean on = !m.getName().startsWith("-");
-            LinearLayout c = card(a); LinearLayout row = titleRow(a, c, plain(m), null); row.addView(pill(a, on ? t(a, "On") : t(a, "Off"), on));
+            LinearLayout c = card(a); LinearLayout row = titleRow(a, c, plain(m), null); sw(a, row, on); c.setContentDescription(plain(m) + ", " + (on ? t(a, "On") : t(a, "Off")));
             if (cf.containsKey(m)) { TextView w = text(a, "⚠ " + t(a, "shares files with %d other mod(s)", cf.get(m).size()), 13, WARN, false); w.setPadding(0, dp(a, 4), 0, 0); c.addView(w); }
             if (on && ps.containsKey(plain(m))) for (String[] f : ps.get(plain(m))) {
                 String fn = new File(f[0]).getName();
@@ -978,7 +1178,7 @@ public final class GameMenu {
                 TextView h = text(a, f, 13, SUB, true); h.setPadding(dp(a, 6), dp(a, 12), 0, dp(a, 4)); r.addView(h, new LinearLayout.LayoutParams(0, -2, 1));
                 button(a, r, t(a, "Delete"), false, () -> confirm(a, t(a, "Delete %s from the phone?", f), () -> { new File(cheatsDir(a), f).delete(); reloadCheats(); go("cheats"); })); }
             LinearLayout k = card(a); LinearLayout row = titleRow(a, k, c.name, c.master ? t(a, "Always on") : null);
-            if (!c.master) row.addView(pill(a, c.on ? t(a, "On") : t(a, "Off"), c.on));
+            if (!c.master) { sw(a, row, c.on); k.setContentDescription(c.name + ", " + (c.on ? t(a, "On") : t(a, "Off"))); }
             String w = c.state.equals("bad") ? t(a, "Uses a code the cheat engine does not know: left out.") : c.state.equals("fail") ? t(a, "Reached outside the game's memory: it may be made for another version.") : null;
             if (w != null) { TextView x = text(a, "⚠ " + w, 13, WARN, false); x.setPadding(0, dp(a, 4), 0, 0); k.addView(x); }
             if (!c.master) k.setOnClickListener(v -> { saveToggles(a, cs, java.util.Collections.singleton(c.name), !c.on); reloadCheats(); redraw(); });
@@ -1046,19 +1246,31 @@ public final class GameMenu {
         LinearLayout r = new LinearLayout(a); flow(r); button(a, r, t(a, "Done"), true, () -> go("mods"));
     }
     private static void notes(Activity a, File m) {
-        body.removeAllViews(); heading(a, plain(m) + " · " + t(a, "Notes"));
+        still(); fresh(a); heading(a, plain(m) + " · " + t(a, "Notes"));
         LinearLayout c = card(a); EditText e = field(a, c, ""); e.setSingleLine(false); e.setMinLines(5); e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         try { e.setText(new String(java.nio.file.Files.readAllBytes(new File(m, "notes.txt").toPath()), java.nio.charset.StandardCharsets.UTF_8)); } catch (IOException x) { }
         LinearLayout r = new LinearLayout(a); flow(r);
         button(a, r, t(a, "Save"), true, () -> { try (FileWriter fw = new FileWriter(new File(m, "notes.txt"))) { fw.write(e.getText().toString()); } catch (IOException x) { } go("order"); });
         button(a, r, t(a, "Cancel"), false, () -> go("order"));
+        measure(false); put(); scroll.scrollTo(0, 0); if (moves()) { scroll.setAlpha(0); scroll.animate().alpha(1).setDuration(PAGE_IN_MS).setInterpolator(EASE).withLayer().start(); }
     }
     private static void confirm(Activity a, String q, Runnable yes) { confirm(a, q, t(a, "Delete"), yes); }
-    private static void confirm(Activity a, String q, String yesLabel, Runnable yes) {   // asked in a card at the top of the page, not a pop-up
-        LinearLayout c = new LinearLayout(a); c.setOrientation(LinearLayout.VERTICAL); c.setBackground(round(CARD, dp(a, 16), dp(a, 2), WARN)); c.setPadding(dp(a, 16), dp(a, 12), dp(a, 16), dp(a, 12));
-        c.addView(text(a, q, 15, TEXT, true)); LinearLayout r = new LinearLayout(a); c.addView(r);
-        button(a, r, yesLabel, true, yes); button(a, r, t(a, "Cancel"), false, () -> go(page));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.bottomMargin = dp(a, 10); body.addView(c, 0, lp); scroll.scrollTo(0, 0);
+    private static void confirm(Activity a, String q, String yesLabel, Runnable yes) {   // asked over the panel; B, Back or a tap beside it: no
+        if (dlg == null || dlg.panel == null || ask != null) return; LinearLayout under = (LinearLayout) dlg.panel;
+        FrameLayout f = new FrameLayout(a); GradientDrawable bg = new GradientDrawable(); bg.setColor(0xB3000000); float k = dp(a, 22); bg.setCornerRadii(new float[] { k, k, 0, 0, 0, 0, k, k }); f.setBackground(bg); f.setOnClickListener(v -> answered());
+        LinearLayout c = new LinearLayout(a); c.setOrientation(LinearLayout.VERTICAL); c.setClickable(true); c.setBackground(round(CARD, dp(a, 20), 1, CARD_LINE)); c.setPadding(dp(a, 22), dp(a, 18), dp(a, 14), dp(a, 14));
+        c.addView(text(a, q, 16, TEXT, true)); LinearLayout r = new LinearLayout(a); r.setGravity(Gravity.END); r.setPadding(0, dp(a, 8), 0, 0); c.addView(r, new LinearLayout.LayoutParams(-1, -2));
+        View no = button(a, r, t(a, "Cancel"), false, () -> answered()); button(a, r, yesLabel, true, () -> { answered(); yes.run(); });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Math.min(dp(a, 440), panelWidth - dp(a, 48)), -2, Gravity.CENTER); f.addView(c, lp);
+        dlg.all.addView(f, new FrameLayout.LayoutParams(under.getWidth(), -1, Gravity.RIGHT)); ask = f; tapped = null;
+        under.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS); no.requestFocus();
+        if (moves()) { f.setAlpha(0); c.setScaleX(0.94f); c.setScaleY(0.94f); f.animate().alpha(1).setDuration(PAGE_IN_MS).setInterpolator(EASE).start(); c.animate().scaleX(1).scaleY(1).setDuration(PAGE_IN_MS).setInterpolator(EASE).start(); }
+    }
+    private static void answered() {
+        final View f = ask; if (f == null) return; ask = null; if (dlg == null) return; final FrameLayout all = dlg.all;
+        ((ViewGroup) dlg.panel).setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        if (moves()) f.animate().alpha(0).setDuration(120).setInterpolator(LEAVE).withEndAction(() -> all.removeView(f)).start(); else all.removeView(f);
+        focusPage();
     }
 
     // ---------- saves, online, system ----------
@@ -1504,7 +1716,7 @@ public final class GameMenu {
             heading(a, t(a, "Turnip options (from the next start)"));
             Set<String> on = DriverPackages.turnipOptions(a);
             for (String[] o : DriverPackages.TURNIP_OPTIONS) {
-                boolean v = on.contains(o[0]); LinearLayout c = card(a); LinearLayout row = titleRow(a, c, o[1], null); row.addView(pill(a, v ? t(a, "On") : t(a, "Off"), v));
+                boolean v = on.contains(o[0]); LinearLayout c = card(a); LinearLayout row = titleRow(a, c, o[1], null); sw(a, row, v); c.setContentDescription(o[1] + ", " + (v ? t(a, "On") : t(a, "Off")));
                 c.setOnClickListener(x -> { if (v) on.remove(o[0]); else on.add(o[0]); DriverPackages.setTurnipOptions(a, on); RESTART.add("driver"); redraw(); });
             }
         }
@@ -1558,7 +1770,7 @@ public final class GameMenu {
             final String m = msg;
             a.runOnUiThread(() -> {   // (the answer in the panel's status line, on the page it belongs to)
                 if (dlg == null) open(a, null);
-                if (req == REQ_MOD) { RESTART.add("mods"); go("mods"); } else if (req == REQ_CHEAT) go("cheats"); else if (req == REQ_DRIVER) go("driver"); else if (req == REQ_LSFG) redraw(); else go("saves");
+                if (req == REQ_MOD) { MODFILES.clear(); RESTART.add("mods"); go("mods"); } else if (req == REQ_CHEAT) go("cheats"); else if (req == REQ_DRIVER) go("driver"); else if (req == REQ_LSFG) redraw(); else go("saves");
                 say(m);
             });
         }).start();

@@ -1,5 +1,6 @@
 package com.nxnative;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -11,12 +12,22 @@ import android.view.View;
 // take the game's colour and stay sharp at every size
 final class MenuArt extends View {
     static final String SWITCH = "switch", RADIO = "radio";
-    private final String what; private final boolean on; private final int color; private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); private final RectF r = new RectF();
+    private final String what; private boolean on; private int color; private float at; private ValueAnimator go; private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); private final RectF r = new RectF();
 
     MenuArt(Context c, String what, int color, boolean on) {
-        super(c); this.what = what; this.color = color; this.on = on;
+        super(c); this.what = what; this.color = color; this.on = on; at = on ? 1 : 0;
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);   // (the row says its state itself)
     }
+    boolean isSwitch() { return what.equals(SWITCH); }
+    float at() { return at; }
+    void to(boolean o, int c, boolean slide) { color = c; float was = at; on = o; at = o ? 1 : 0; if (slide) from(was); else invalidate(); }
+    // a switch glides to its place from where the one before it was
+    void from(float was) {
+        float end = on ? 1 : 0; if (go != null) go.cancel(); if (was == end || !ValueAnimator.areAnimatorsEnabled()) { at = end; invalidate(); return; }
+        at = was; go = ValueAnimator.ofFloat(was, end).setDuration(200); go.setInterpolator(new android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f));
+        go.addUpdateListener(v -> { at = (float) v.getAnimatedValue(); invalidate(); }); go.start();
+    }
+    private static int mix(int a, int b, float f) { int o = 0; for (int s = 0; s < 32; s += 8) { int x = a >>> s & 255, y = b >>> s & 255; o |= Math.round(x + (y - x) * f) << s; } return o; }
     private void line(Canvas c, float... v) { for (int i = 0; i + 3 < v.length; i += 2) c.drawLine(v[i], v[i + 1], v[i + 2], v[i + 3], p); }
     private void box(Canvas c, float l, float t, float rt, float b, float rad) { r.set(l, t, rt, b); c.drawRoundRect(r, rad, rad, p); }
     private void arc(Canvas c, float x, float y, float rad, float from, float sweep) { r.set(x - rad, y - rad, x + rad, y + rad); c.drawArc(r, from, sweep, false, p); }
@@ -25,8 +36,8 @@ final class MenuArt extends View {
     @Override protected void onDraw(Canvas c) {
         float w = getWidth(), h = getHeight(); if (w <= 0 || h <= 0) return;
         if (what.equals(SWITCH)) {
-            p.setStyle(Paint.Style.FILL); p.setColor(on ? color : 0xFF3A3F4A); r.set(0, 0, w, h); c.drawRoundRect(r, h / 2, h / 2, p);
-            p.setColor(on ? 0xFFFFFFFF : 0xFFB4B9C3); c.drawCircle(on ? w - h / 2 : h / 2, h / 2, h / 2 - h * 0.13f, p); return;
+            p.setStyle(Paint.Style.FILL); p.setColor(mix(0xFF3A3F4A, color, at)); r.set(0, 0, w, h); c.drawRoundRect(r, h / 2, h / 2, p);
+            p.setColor(mix(0xFFB4B9C3, 0xFFFFFFFF, at)); c.drawCircle(h / 2 + (w - h) * at, h / 2, h / 2 - h * 0.13f, p); return;
         }
         float k = Math.min(w, h) / 24f; c.save(); c.translate((w - 24 * k) / 2, (h - 24 * k) / 2); c.scale(k, k);
         p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.8f); p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND); p.setColor(color);

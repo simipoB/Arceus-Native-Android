@@ -34,10 +34,16 @@ final class GameSettings {
         }
         return games;
     }
-    static File root(Context c) { return c.getExternalFilesDir(null); }
+    private static File rootDir;
+    static File root(Context c) { if (rootDir == null) rootDir = c.getExternalFilesDir(null); return rootDir; }   // (asked for with every setting; the system looks it up on the storage each time)
+    // While a page of the menu is made, on its thread: which game and env.txt are looked at once, not for each of the page's hundred questions
+    private static Thread page; private static String[] pageGame; private static File pageDir;
+    static void reading(boolean on) { page = null; pageGame = null; pageDir = null; if (!on) return; synchronized (GameSettings.class) { envOf = null; } page = Thread.currentThread(); }
+    private static boolean reading() { return page == Thread.currentThread(); }
     // the game version the app runs (the profile's build: Sword / Shield 1.3.2, Violet 4.0.0), the fourth column of assets/games
     static String version(Context c) { String[] g = game(c); return g.length > 3 ? g[3] : "1.3.2"; }
-    static String[] game(Context c) {
+    static String[] game(Context c) { if (!reading()) return gameNow(c); if (pageGame == null) pageGame = gameNow(c); return pageGame; }
+    private static String[] gameNow(Context c) {
         String id = "";
         try (BufferedReader r = new BufferedReader(new FileReader(new File(root(c), "current_game")))) { String l = r.readLine(); if (l != null) id = l.trim(); } catch (IOException e) { }
         for (String[] g : games(c)) if (g[0].equalsIgnoreCase(id)) return g;
@@ -46,7 +52,8 @@ final class GameSettings {
     static void choose(Context c, String id) {
         try (FileWriter w = new FileWriter(new File(root(c), "current_game"))) { w.write(id + "\n"); } catch (IOException e) { }
     }
-    static File dir(Context c) {
+    static File dir(Context c) { if (!reading()) return dirNow(c); if (pageDir == null) pageDir = dirNow(c); return pageDir; }
+    private static File dirNow(Context c) {
         String[] g = game(c); if (g == games(c).get(0)) return root(c);
         File d = new File(root(c), g[0]); d.mkdirs(); return d;
     }
@@ -72,12 +79,20 @@ final class GameSettings {
         return n + "-save.zip";
     }
     static File envFile(Context c) { return new File(dir(c), "env.txt"); }
+    private static java.util.HashMap<String, String> env; private static File envOf; private static long envAt, envSize;
     static String get(Context c, String key) {
-        try (BufferedReader r = new BufferedReader(new FileReader(envFile(c)))) { String l; while ((l = r.readLine()) != null) if (l.startsWith(key + "=")) return l.substring(key.length() + 1); } catch (IOException e) { }
-        return "";
+        File f = envFile(c); boolean known = reading() && f.equals(envOf); long at = known ? 0 : f.lastModified(), size = known ? 0 : f.length();   // (a page of the menu asks for dozens of keys: read once, again only when the file changed)
+        synchronized (GameSettings.class) {
+            if (envOf == null || !f.equals(envOf) || !reading() && (at != envAt || size != envSize)) {
+                java.util.HashMap<String, String> m = new java.util.HashMap<>();
+                try (BufferedReader r = new BufferedReader(new FileReader(f))) { String l; while ((l = r.readLine()) != null) { int k = l.indexOf('='); if (k > 0) m.putIfAbsent(l.substring(0, k), l.substring(k + 1)); } } catch (IOException e) { }
+                env = m; envOf = f; envAt = at; envSize = size;
+            }
+            String v = env.get(key); return v == null ? "" : v;
+        }
     }
     static void set(Context c, String key, String value) { setIn(envFile(c), key, value); }
-    static synchronized void setIn(File env, String key, String value) {   // (DriverPackages: every game's env.txt)
+    static synchronized void setIn(File env, String key, String value) { envOf = null;   // (DriverPackages: every game's env.txt)
         List<String> lines = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new FileReader(env))) { String l; while ((l = r.readLine()) != null) if (!l.startsWith(key + "=")) lines.add(l); } catch (IOException e) { }
         if (!value.isEmpty()) lines.add(key + "=" + value.replace("\n", " "));
