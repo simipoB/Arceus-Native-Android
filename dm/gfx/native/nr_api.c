@@ -43,10 +43,17 @@ static void pa_drop(void) {   // (swap_destroy_now, after the queues are idle: s
     for (int i = 0; i < PA_SEM; i++) if (PA.sem[i]) { nrv.vkDestroySemaphore(N.dev, PA.sem[i], NULL); PA.sem[i] = VK_NULL_HANDLE; }
     PA.head = PA.tail = 0; PA.made = 0;
 }
+// A screen slower than the game (slow_screen.h): the image asked for with a fence instead of a semaphore, kept until it is ready
+#include "slow_screen.h"
+static slow_screen g_ss; static struct { VkFence f; uint32_t idx; int held; } SH;
+static void slow_drop(void) {   // (the swapchain goes: its image with it; a fence that does not come is left behind, it may still be in use)
+    if (SH.held) { if (nrv.vkWaitForFences(N.dev, 1, &SH.f, VK_TRUE, 500000000ull) == VK_SUCCESS) nrv.vkResetFences(N.dev, 1, &SH.f); else SH.f = VK_NULL_HANDLE; SH.held = 0; }
+    ss_reset(&g_ss);
+}
 static void swap_destroy_now(void) {
     if (!N.dev) return;
     nr_queue_idle_all();
-    pa_drop();
+    slow_drop(); pa_drop();
     nr_scale_sc_drop(); nr_ovl_sc_drop();   // (their kept views of this swapchain's images: a new one may get the same image handles, Arm's driver does)
     if (W.pool) {   // (a present dropped with its swapchain leaves its semaphore signalled: fresh ones, so the next submit never signals a signalled one)
         VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -451,6 +458,37 @@ static void headless_pace(void) {
     if (next > t && next - t < 1000000000ull) { struct timespec s = { 0, (long)(next - t) }; nanosleep(&s, NULL); t = next; }
     next = (next > t && next - t < 1000000000ull ? next : t) + per;
 }
+// The slow screen's frames (slow_screen.h). slow_judge: on or not, from the frame before; slow_image: 1 an image ready for this frame, 0 none (it is not shown),
+//   -1 the swapchain is gone; slow_pace: only a net, the game's own pacer holds the rate: a frame far too early waits for its time
+extern double nr_gpu_last_ms(void);
+static void slow_judge(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_SLOW_SCREEN"); on = !(e && !strcmp(e, "0")) && !pa_on(); }
+    if (!on || g_ss.on) return;
+    double iv = want_frame_ns() / 1e6, gms = nr_gpu_last_ms();
+    if (ss_frame(&g_ss, mono(), g_body_ns / 1e6, gms, iv)) NLOG("window: the screen takes pictures slower than the game makes them (a frame each %.1f ms, GPU %.1f, %.1f in the present): the game keeps its own speed, a frame without a free image is not shown", iv, gms, g_body_ns / 1e6);
+}
+static int slow_image(uint32_t s, uint32_t *idx) {
+    if (PT.on) { pthread_mutex_lock(&PT.mu); int busy = PT.head != PT.tail || PT.busy; pthread_mutex_unlock(&PT.mu); if (busy) return 0; }
+    if (nrv.vkGetFenceStatus(N.dev, W.fence[s]) != VK_SUCCESS) return 0;
+    if (!SH.held) {
+        if (!SH.f) { VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; if (nrv.vkCreateFence(N.dev, &fi, NULL, &SH.f)) { SH.f = VK_NULL_HANDLE; return 0; } }
+        pthread_mutex_lock(&g_scmu); VkResult r = nrv.vkAcquireNextImageKHR(N.dev, W.sc, 0, VK_NULL_HANDLE, SH.f, &SH.idx); pthread_mutex_unlock(&g_scmu);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) return -1;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return 0;
+        SH.held = 1; }
+    if (nrv.vkGetFenceStatus(N.dev, SH.f) != VK_SUCCESS) return 0;
+    nrv.vkResetFences(N.dev, 1, &SH.f); SH.held = 0; *idx = SH.idx; return 1;
+}
+static void slow_note(int shown) {
+    static uint64_t last, n, out; uint64_t t = mono(); n++; out += !shown;
+    if (ss_shown(&g_ss, t, shown)) { NLOG("window: the screen keeps up again: every frame shown"); VG.tgt = 0; pr_reset(&pr); last = n = out = 0; return; }
+    if (!last) last = t; else if (t - last >= 10000000000ull) { NLOG("window: slow screen: %llu frames in %.0f s, %llu of them not shown", (unsigned long long)n, (t - last) / 1e9, (unsigned long long)out); last = t; n = out = 0; }
+}
+static void slow_pace(void) {
+    static uint64_t was; uint64_t per = want_frame_ns(), t = mono(); if (g_unpaced) { was = t; return; }
+    if (was && t > was && t - was < per / 4 * 3 && per < 1000000000ull) { struct timespec ts = { 0, (long)(was + per - t) }; nanosleep(&ts, NULL); t = mono(); }
+    was = t;
+}
 static uint64_t present_body(const tex_t *t, double period_s, const int crop[4]) {
     g_presents++; g_want_ns = period_s > 0 ? (uint64_t)(period_s * 1e9 + 0.5) : 0;
     if (!N.dev || !front_metal_layer) return nr_last_fence();
@@ -477,12 +515,17 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         if (ww > 0 && wh > 0 && ((uint32_t)ww != W.ww || (uint32_t)wh != W.wh)) { NLOG("window: %ux%u -> %dx%d: swapchain made again", W.ww, W.wh, ww, wh); sc_drop(); } }
 #endif
     if (!W.sc && !swap_job(1, win, srgb)) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
-    uint32_t s = W.slot; W.slot = (W.slot + 1) % NSLOT;
+    slow_judge();
+    uint32_t s = W.slot, idx = 0; int slow = g_ss.on;
+    if (slow) { int got = slow_image(s, &idx);
+        if (got < 0) { sc_lost_note("acquire"); sc_drop(); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
+        slow_note(got); if (!got) { g_fg_shown = 1; pthread_mutex_unlock(&g_wmu); slow_pace(); return nr_last_fence(); } }
+    W.slot = (W.slot + 1) % NSLOT;
     nrv.vkWaitForFences(N.dev, 1, &W.fence[s], VK_TRUE, UINT64_MAX);
     VkSemaphore asem = W.acq[s], xsem[3] = { W.acqx[s][0], W.acqx[s][1], W.acqx[s][2] }; int pa = pa_on();
     if (pa) { pa_release(s); pthread_mutex_lock(&PT.mu); PA.pause = 0; pthread_cond_broadcast(&PT.cv); pthread_mutex_unlock(&PT.mu); }
     uint64_t ta = pl_on() ? mono() : 0;
-    uint32_t idx; VkResult r = pa ? pa_take(s, 1000000000ull, &idx, &asem) : acquire(W.acq[s], 1000000000ull, &idx);
+    VkResult r = slow ? VK_SUCCESS : pa ? pa_take(s, 1000000000ull, &idx, &asem) : acquire(W.acq[s], 1000000000ull, &idx);
     if (ta) pl_add(0, (mono() - ta) / 1e6);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) { sc_lost_note(r == VK_ERROR_SURFACE_LOST_KHR ? "acquire (surface lost)" : "acquire"); sc_drop(); pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { pthread_mutex_unlock(&g_wmu); return nr_last_fence(); }
@@ -490,7 +533,7 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         if (x->scaled) { float fx = nr_img_sx(x), fy = nr_img_sy(x); cx = (int32_t)(cx * fx + 0.5f); cy = (int32_t)(cy * fy + 0.5f); cw = (int32_t)(cw * fx + 0.5f); ch = (int32_t)(ch * fy + 0.5f); if (cw < 1) cw = 1; if (ch < 1) ch = 1; } }   // (resolution scale: the game's crop in the image's pixels)
     // frame generation (nr_fg.c): pictures between the frame before and this one, each shown before it on an image of its own (none free within 4 ms: fewer)
     uint32_t imgs[4] = { idx }; int npic = 0, fg = nr_fg_on() && g_refresh && nr_fg_ready(x->fmt, (uint32_t)cw, (uint32_t)ch);
-    if (fg && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv); uint64_t wt0 = mono(), until = fg_wait_until(wt0);
+    if (fg && !slow && nr_fg_history() >= 2) { int want = nr_fg_pictures(g_refresh, g_iv); uint64_t wt0 = mono(), until = fg_wait_until(wt0);
         for (int k = 0; k < want && k < 3; k++) { VkResult r2 = pa ? pa_take(s, 0, &imgs[1 + k], &xsem[k]) : acquire(W.acqx[s][k], fg_wait_ns(until), &imgs[1 + k]); if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break; npic++; }
         fg_wait_note(want, npic, mono() - wt0); }
     nrv.vkResetFences(N.dev, 1, &W.fence[s]);
@@ -537,10 +580,10 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
     for (int k = 0; k < 4; k++) ws[k] = VK_PIPELINE_STAGE_TRANSFER_BIT;
     for (int k = 0; k < npic; k++) wsem[1 + k] = xsem[k];
     for (int j = 0; j < nshow; j++) ssem[j] = W.done[order[j]];
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = (uint32_t)(1 + npic), .pWaitSemaphores = wsem, .pWaitDstStageMask = ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = slow ? 0 : (uint32_t)(1 + npic), .pWaitSemaphores = wsem, .pWaitDstStageMask = ws, .commandBufferCount = 1, .pCommandBuffers = &cb,
                         .signalSemaphoreCount = (uint32_t)nshow, .pSignalSemaphores = ssem };
     VkPresentTimeGOOGLE pt; memset(&pt, 0, sizeof pt); pthread_mutex_lock(&g_scmu); int timed = nr_pace(W.sc, &pt); pthread_mutex_unlock(&g_scmu);   // (the first shown: the frame's own time; the others an interval / nshow apart)
-    uint64_t gate = 0; if ((!timed || pace_mode() == 2) && pace_mode()) { uint64_t iv = 0; gate = vsync_gate(&iv); if (iv) g_iv = iv; }   // (no display timing: the hand-over's own time)
+    uint64_t gate = 0; if (!slow && (!timed || pace_mode() == 2) && pace_mode()) { uint64_t iv = 0; gate = vsync_gate(&iv); if (iv) g_iv = iv; }   // (no display timing: the hand-over's own time)
     g_fg_shown = made ? nshow : 1;
     uint64_t sp = (timed || gate) && nshow > 1 ? g_iv / (uint64_t)nshow : 0;
     pthread_mutex_lock(&g_nr_qmu);
@@ -557,7 +600,7 @@ static uint64_t present_body(const tex_t *t, double period_s, const int crop[4])
         r = nr_queue_present(&pi); }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) sc_drop();
     else if (r == VK_SUBOPTIMAL_KHR && W.rot) { static uint64_t last; uint64_t now = mono(); if (now - last > 1000000000ull) { last = now; NLOG("window: turned the other way: swapchain made again"); sc_drop(); } }   // (the phone flipped: the turn changed)
-    pthread_mutex_unlock(&g_wmu);
+    pthread_mutex_unlock(&g_wmu); if (slow) slow_pace();
     if (fg) { static uint64_t last; uint64_t now = mono(); if (now - last >= 10000000000ull) { uint64_t gn, pl; nr_fg_counts(&gn, &pl);
         if (last) NLOG("frame generation: %llu pictures made in 10 s, %llu frames without one (%dx now)", (unsigned long long)gn, (unsigned long long)pl, nshow > 1 ? nshow : 1 + npic); last = now; } }
     if (g_presents == 1 || g_presents % 1800 == 0) NLOG("present %llu (%ux%u texture on a %ux%u window)", (unsigned long long)g_presents, x->w, x->h, W.ext.width, W.ext.height);
