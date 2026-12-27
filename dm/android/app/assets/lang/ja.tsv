@@ -998,3 +998,5 @@ For anything that looks, runs or sounds wrong: go to where it shows, tap here an
 The game is not drawing yet: start the recording while you play.	ゲームの画面がまだ表示されていません。プレイ中に記録を始めてください。
 Recording 10 seconds in a moment: keep playing where the problem shows.	まもなく10秒間記録します。問題が出る場所で遊び続けてください。
 The recording stopped early: %s	記録が途中で止まりました：%s
+BUG CAPTURE button	BUG CAPTUREボタン
+On: at the top right of the game, one tap records a bug	オン: ゲームの右上に表示、タップすると不具合を記録

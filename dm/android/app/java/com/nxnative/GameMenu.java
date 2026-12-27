@@ -111,7 +111,9 @@ public final class GameMenu {
     }
 
     // android_main.c: what 0 = the menu, 1 = the controller buttons
-    public static void show(Activity a, int what) { a.runOnUiThread(() -> open(a, what == 1 ? "remap" : null)); }
+    public static void show(Activity a, int what) {
+        if (what == 2) { if (a instanceof GameActivity) a.runOnUiThread(() -> BugRecorder.tap((GameActivity) a)); return; }   // (the BUG CAPTURE button on the screen, touch_ui.c)
+        a.runOnUiThread(() -> open(a, what == 1 ? "remap" : null)); }
 
     // ---------- movement ----------
     // Nothing on a page jumps: the panel slides in and out, the mark on the tabs slides to the one chosen, a page fades in, a row's choices push the rows under them
@@ -606,7 +608,8 @@ public final class GameMenu {
         if (a instanceof GameActivity && key.equals("DM_GYRO")) ((GameActivity) a).gyro();
         if (key.equals("DM_SAVE_SHARED") && value.equals("1") && android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager())   // (save_place needs it)
             try { a.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, android.net.Uri.parse("package:" + a.getPackageName()))); } catch (Exception e) { }   // (the sensor listened to only while it is on)   // (the screen's rate follows the pictures shown)
-        if (key.equals("DM_PERF_OVERLAY")) { if (a instanceof GameActivity) ((GameActivity) a).perfOverlay(value.equals("on")); now = true; }
+        if (key.equals("DM_BUG_BUTTON")) { if (a instanceof GameActivity) BugRecorder.button(a); now = true; }
+        else if (key.equals("DM_PERF_OVERLAY")) { if (a instanceof GameActivity) ((GameActivity) a).perfOverlay(value.equals("on")); now = true; }
         else if (key.equals("DM_SUSTAINED")) { if (a instanceof GameActivity) ((GameActivity) a).sustained(); now = true; }
         else if (key.equals("DM_LANG")) now = true;
         else if (key.equals("DM_PLAY_FOR")) { if (a instanceof GameActivity) ((GameActivity) a).power().goal(); now = true; }   // (Power.java: the goal's end from now)
@@ -1687,6 +1690,7 @@ public final class GameMenu {
         // ten seconds of play written down while the problem shows, then the debug report with them (BugRecorder)
         if (a instanceof GameActivity) action(a, t(a, "Record a bug"), t(a, "For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves."),
                () -> { if (dlg != null) dlg.dismiss(); BugRecorder.start((GameActivity) a); });
+        choice(a, "DM_BUG_BUTTON", t(a, "BUG CAPTURE button"), new String[][] { { "", t(a, "On"), t(a, "On: at the top right of the game, one tap records a bug") }, { "off", t(a, "Off"), "" } });
         // the debug report (DebugBundle): logs, Android's crash records, phone / GPU / driver details in one ZIP in Download, and a pre-filled GitHub issue
         action(a, t(a, "Make a debug report"), DebugBundle.ISSUES_OPEN ? t(a, "Logs, Android's crash records and this phone's GPU and driver details in one file in Download (a ZIP ending in debug-report.zip), and a GitHub issue with them filled in. No game files or saves.")
                                          : t(a, "Logs, Android's crash records and this phone's GPU and driver details in one file in Download (a ZIP ending in debug-report.zip). No game files or saves."),

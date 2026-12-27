@@ -998,3 +998,5 @@ For anything that looks, runs or sounds wrong: go to where it shows, tap here an
 The game is not drawing yet: start the recording while you play.	Le jeu n'affiche encore rien : lancez l'enregistrement pendant que vous jouez.
 Recording 10 seconds in a moment: keep playing where the problem shows.	Enregistrement de 10 secondes dans un instant : continuez à jouer là où le problème se voit.
 The recording stopped early: %s	L'enregistrement s'est arrêté trop tôt : %s
+BUG CAPTURE button	Bouton BUG CAPTURE
+On: at the top right of the game, one tap records a bug	Oui : en haut à droite du jeu, un appui enregistre un bug

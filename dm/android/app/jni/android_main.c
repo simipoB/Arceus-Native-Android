@@ -214,7 +214,7 @@ void front_open_menu(int what) {
     if (t - atomic_load(&last_ms) < 500) return;   // one dialog per press
     atomic_store(&last_ms, t);
     pthread_t th; if (!pthread_create(&th, NULL, open_menu_main, (void *)(intptr_t)what)) pthread_detach(th);
-    fprintf(stderr, "menu: opened (%s)\n", what ? "controller buttons" : "settings");
+    fprintf(stderr, "menu: opened (%s)\n", what == 2 ? "bug capture button" : what ? "controller buttons" : "settings");
 }
 
 // ---------- Input: controllers (key and motion events of gamepads / joysticks) and touch ----------
@@ -551,6 +551,14 @@ JNIEXPORT jint JNICALL Java_com_nxnative_GameActivity_nativePerfText(JNIEnv *env
     jbyte *b = (*env)->GetPrimitiveArrayCritical(env, px, NULL); if (!b) return 0;
     nr_ovl_text_set((const uint8_t *)b, w, h, x, y); (*env)->ReleasePrimitiveArrayCritical(env, px, b, JNI_ABORT);
     return nr_ovl_text_live && nr_ovl_text_live();
+}
+// The BUG CAPTURE button's picture (BugRecorder.java), premultiplied RGBA; null: no button. nr_ovl.c draws it, touch_ui.c places it and takes its taps
+void nr_ovl_bug_set(const uint8_t *rgba, int w, int h) __attribute__((weak));
+JNIEXPORT void JNICALL Java_com_nxnative_BugRecorder_nativeBugButton(JNIEnv *env, jclass c, jbyteArray px, jint w, jint h) {
+    (void)c; if (!nr_ovl_bug_set) return;
+    if (!px || w <= 0 || h <= 0 || (*env)->GetArrayLength(env, px) < (jsize)w * h * 4) { nr_ovl_bug_set(NULL, 0, 0); return; }
+    jbyte *b = (*env)->GetPrimitiveArrayCritical(env, px, NULL); if (!b) return;
+    nr_ovl_bug_set((const uint8_t *)b, w, h); (*env)->ReleasePrimitiveArrayCritical(env, px, b, JNI_ABORT);
 }
 static void *minus_hold_main(void *p) {
     int seq = (int)(intptr_t)p; usleep(3000000);

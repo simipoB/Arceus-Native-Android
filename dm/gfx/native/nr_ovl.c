@@ -112,9 +112,12 @@ static VkFramebuffer ovl_fb(VkImageView v, VkRenderPass rp, VkExtent2D ext) {   
 //   Android popup window. The popup was a second layer the compositor drew with the GPU (HWC: CLIENT) every refresh; on the S25+ under the game renderer (Shield Route 4,
 //   12-05) that composition queued behind the game's 20 ms GPU frame and half the frames reached the panel a refresh late (SurfaceFlinger timestats present2present
 //   16 / 33 / 50 ms = 524 / 1147 / 524; overlay off: 0 uneven). A premultiplied RGBA picture of the line, up to TX_W x TX_H, at x, y in window pixels
-enum { TX_W = 2048, TX_H = 256 };
+// The same texture's lower part (from row TX_BY) holds the BUG CAPTURE button (BugRecorder.java -> nativeBugButton -> nr_ovl_bug_set), drawn at the top right where
+//   touch_ui.c puts it (touch_ui_bug_place: it also takes the taps)
+enum { TX_W = 2048, TX_H = 256, TX_BY = 160 };
+int touch_ui_bug_place(float w, float h, float aspect, float rect[4]) __attribute__((weak));
 static struct {
-    pthread_mutex_t mu; uint8_t *px; int w, h, x, y; uint32_t gen;   // (the front end's latest; gen 0: none)
+    pthread_mutex_t mu; uint8_t *px; int w, h, x, y; uint32_t gen; uint8_t *bpx; int bw, bh, bup_w, bup_h, bsi, show; uint32_t bgen, bup_gen;   // (b*: the button; show: bit 0 the line, bit 1 the button, this frame) (the front end's latest; gen 0: none)
     uint64_t drawn_ns;                                              // (the last frame it went into: nr_ovl_text_live)
     VkImage img; VkImageView v; VkBuffer stage[2]; void *map[2]; int si; uint32_t up_gen; int up_w, up_h, ready, failed;
     VkDescriptorSetLayout dsl; VkDescriptorPool dp; VkDescriptorSet ds; VkPipelineLayout pl; VkFormat fmt[2]; VkPipeline pipe[2]; int npipe;
@@ -123,10 +126,18 @@ static uint64_t tx_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 void nr_ovl_text_set(const uint8_t *rgba, int w, int h, int x, int y);
 void nr_ovl_text_set(const uint8_t *rgba, int w, int h, int x, int y) {   // (w <= 0: no line)
     pthread_mutex_lock(&TX.mu);
-    if (w > TX_W) w = TX_W; if (h > TX_H) h = TX_H;
+    if (w > TX_W || h > TX_BY - 2) { pthread_mutex_unlock(&TX.mu); return; }   // (GameActivity.java perfBitmap keeps to it)
     if (rgba && w > 0 && h > 0) { if (!TX.px) TX.px = malloc((size_t)TX_W * TX_H * 4);
         if (TX.px) { for (int r = 0; r < h; r++) memcpy(TX.px + (size_t)r * w * 4, rgba + (size_t)r * w * 4, (size_t)w * 4); TX.w = w; TX.h = h; TX.x = x; TX.y = y; TX.gen++; if (!TX.gen) TX.gen = 1; } }
     else { TX.w = 0; TX.gen++; }
+    pthread_mutex_unlock(&TX.mu);
+}
+void nr_ovl_bug_set(const uint8_t *rgba, int w, int h);
+void nr_ovl_bug_set(const uint8_t *rgba, int w, int h) {   // (NULL: no button)
+    pthread_mutex_lock(&TX.mu);
+    if (rgba && w > 0 && h > 0 && w <= TX_W && h <= TX_H - TX_BY) { if (!TX.bpx) TX.bpx = malloc((size_t)TX_W * (TX_H - TX_BY) * 4);
+        if (TX.bpx) { memcpy(TX.bpx, rgba, (size_t)w * h * 4); TX.bw = w; TX.bh = h; TX.bgen++; if (!TX.bgen) TX.bgen = 1; } }
+    else TX.bw = 0;
     pthread_mutex_unlock(&TX.mu);
 }
 int nr_ovl_text_live(void);
@@ -164,21 +175,25 @@ static VkPipeline tx_pipe(VkFormat fmt, VkRenderPass rp) {
 }
 // before the overlay's pass: a new line copied in (once a second at most). 1: there is a line to draw
 static int tx_upload(VkCommandBuffer cb) {
-    pthread_mutex_lock(&TX.mu);
-    if (!TX.gen || !TX.w) { pthread_mutex_unlock(&TX.mu); return 0; }
-    if (!tx_base()) { pthread_mutex_unlock(&TX.mu); return 0; }
-    if (TX.up_gen == TX.gen) { pthread_mutex_unlock(&TX.mu); return TX.ready; }
-    int w = TX.w, h = TX.h; TX.si ^= 1; memcpy(TX.map[TX.si], TX.px, (size_t)w * h * 4); TX.up_gen = TX.gen; TX.up_w = w; TX.up_h = h;   // (two staging buffers in turn: a second apart, the GPU is long done with the one before)
+    pthread_mutex_lock(&TX.mu); TX.show = 0;
+    int line = TX.gen && TX.w, bug = TX.bgen && TX.bw;
+    if ((!line && !bug) || !tx_base()) { pthread_mutex_unlock(&TX.mu); return 0; }
+    VkBufferImageCopy bc[2]; VkBuffer src[2]; int n = 0;   // (two staging buffers in turn for each of the two pictures, each with its own part of them: changes are about a second apart, the GPU is long done with the one before)
+    if (line && TX.up_gen != TX.gen) { TX.si ^= 1; memcpy(TX.map[TX.si], TX.px, (size_t)TX.w * TX.h * 4); TX.up_gen = TX.gen; TX.up_w = TX.w; TX.up_h = TX.h;
+        src[n] = TX.stage[TX.si]; bc[n++] = (VkBufferImageCopy){ 0, (uint32_t)TX.w, (uint32_t)TX.h, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { (uint32_t)TX.w, (uint32_t)TX.h, 1 } }; }
+    if (bug && TX.bup_gen != TX.bgen) { TX.bsi ^= 1; size_t at = (size_t)TX_W * TX_BY * 4; memcpy((uint8_t *)TX.map[TX.bsi] + at, TX.bpx, (size_t)TX.bw * TX.bh * 4); TX.bup_gen = TX.bgen; TX.bup_w = TX.bw; TX.bup_h = TX.bh;
+        src[n] = TX.stage[TX.bsi]; bc[n++] = (VkBufferImageCopy){ at, (uint32_t)TX.bw, (uint32_t)TX.bh, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, TX_BY, 0 }, { (uint32_t)TX.bw, (uint32_t)TX.bh, 1 } }; }
+    TX.show = line | bug << 1; int show = TX.show;
     pthread_mutex_unlock(&TX.mu);
+    if (!n) return show;
     VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = TX.ready ? VK_ACCESS_SHADER_READ_BIT : 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .oldLayout = TX.ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = TX.img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     nrv.vkCmdPipelineBarrier(cb, TX.ready ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    VkBufferImageCopy bc = { 0, (uint32_t)w, (uint32_t)h, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { (uint32_t)w, (uint32_t)h, 1 } };
-    nrv.vkCmdCopyBufferToImage(cb, TX.stage[TX.si], TX.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+    for (int i = 0; i < n; i++) nrv.vkCmdCopyBufferToImage(cb, src[i], TX.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc[i]);
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT; b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     nrv.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    TX.ready = 1; return 1;
+    TX.ready = 1; return show;
 }
 // The controls drawn over img (ext, fmt), which is in TRANSFER_DST layout and stays so. 0: nothing to draw
 // The controls in two halves (12-22): nr_ovl_prep outside any pass (the label atlas and the performance line uploaded, what to draw taken), then their draws either
@@ -190,7 +205,7 @@ int nr_ovl_prep(VkCommandBuffer cb, VkFormat fmt, VkExtent2D ext) {
     if (!front_overlay || O.failed) return 0;
     int rot = nr_sc_rot(); float tw = (float)(rot & 1 ? ext.height : ext.width), th = (float)(rot & 1 ? ext.width : ext.height);   // (the controls laid out in the window's unturned size; the shader turns them)
     int n = front_overlay(OV.it, 128, (int)tw, (int)th); if (n < 0) n = 0;
-    if (!n && !(TX.gen && TX.w)) return 0;
+    if (!n && !(TX.gen && TX.w) && !(TX.bgen && TX.bw)) return 0;
     if (!ovl_base()) { O.failed = 1; NRED_ONCE(131, "touch overlay: its atlas or layout not made"); return 0; }
     VkPipeline p = ovl_pipe(fmt); if (!p) return 0;
     VkRenderPass rp = VK_NULL_HANDLE; for (int i = 0; i < O.npipe; i++) if (O.fmt[i] == fmt) rp = O.rp[i];
@@ -221,13 +236,18 @@ static void ovl_rec(VkCommandBuffer cb, VkExtent2D ext) {
         nrv.vkCmdPushConstants(cb, O.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         nrv.vkCmdDraw(cb, 6, 1, 0, 0);
     }
-    if (OV.tp) {   // the performance line, 1:1 at its place
+    if (OV.tp) {   // the performance line, 1:1 at its place, and the BUG CAPTURE button
         nrv.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, OV.tp);
         nrv.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, TX.pl, 0, 1, &TX.ds, 0, NULL);
-        ovl_pc pc = { { (float)TX.x, (float)TX.y, (float)TX.up_w, (float)TX.up_h }, { 1, 1, 1, 1 }, { 0 }, { (float)TX.up_w / TX_W, (float)TX.up_h / TX_H, 0, 0 }, { OV.tw, OV.th }, (float)OV.rot };
-        nrv.vkCmdPushConstants(cb, TX.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        nrv.vkCmdDraw(cb, 6, 1, 0, 0);
-        __atomic_store_n(&TX.drawn_ns, tx_now(), __ATOMIC_RELAXED);
+        for (int i = 0; i < 2; i++) {
+            if (!(TX.show & (1 << i))) continue;
+            float r[4] = { (float)TX.x, (float)TX.y, (float)TX.up_w, (float)TX.up_h }, uw = (float)TX.up_w / TX_W, uh = (float)TX.up_h / TX_H, v0 = 0;
+            if (i) { if (!touch_ui_bug_place || !touch_ui_bug_place(OV.tw, OV.th, (float)TX.bup_w / (float)TX.bup_h, r)) continue; uw = (float)TX.bup_w / TX_W; uh = (float)TX.bup_h / TX_H; v0 = (float)TX_BY / TX_H; }
+            ovl_pc pc = { { r[0], r[1], r[2], r[3] }, { 1, 1, 1, 1 }, { 0 }, { uw, uh, 0, v0 }, { OV.tw, OV.th }, (float)OV.rot };
+            nrv.vkCmdPushConstants(cb, TX.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            nrv.vkCmdDraw(cb, 6, 1, 0, 0);
+            if (!i) __atomic_store_n(&TX.drawn_ns, tx_now(), __ATOMIC_RELAXED);
+        }
     }
     OV.ok = 0;
 }

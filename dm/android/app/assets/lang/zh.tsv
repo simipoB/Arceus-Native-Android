@@ -997,3 +997,5 @@ For anything that looks, runs or sounds wrong: go to where it shows, tap here an
 The game is not drawing yet: start the recording while you play.	游戏还没有画面：请在游玩时开始记录。
 Recording 10 seconds in a moment: keep playing where the problem shows.	马上开始记录 10 秒：请在出现问题的地方继续玩。
 The recording stopped early: %s	记录提前停止：%s
+BUG CAPTURE button	BUG CAPTURE 按钮
+On: at the top right of the game, one tap records a bug	开：显示在游戏右上角，点一下即可记录问题

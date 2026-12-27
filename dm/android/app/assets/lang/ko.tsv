@@ -921,3 +921,5 @@ For anything that looks, runs or sounds wrong: go to where it shows, tap here an
 The game is not drawing yet: start the recording while you play.	아직 게임 화면이 그려지지 않았습니다. 플레이 중에 기록을 시작하세요.
 Recording 10 seconds in a moment: keep playing where the problem shows.	곧 10초 동안 기록합니다. 문제가 보이는 곳에서 계속 플레이하세요.
 The recording stopped early: %s	기록이 일찍 멈췄습니다: %s
+BUG CAPTURE button	BUG CAPTURE 버튼
+On: at the top right of the game, one tap records a bug	켬: 게임 오른쪽 위에 표시, 한 번 누르면 버그를 기록

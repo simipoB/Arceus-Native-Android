@@ -64,16 +64,47 @@ final class BugRecorder {
         PopupWindow w = line(a, T.t(a, "Recording 10 seconds in a moment: keep playing where the problem shows."));
         new Handler(Looper.getMainLooper()).postDelayed(() -> {
             if (w != null) try { w.dismiss(); } catch (RuntimeException e) { }
-            new Thread(() -> {
-                String err = null;
-                try { record(a); } catch (Exception e) { err = String.valueOf(e); } finally { busy = false; }
-                final String er = err;
-                a.runOnUiThread(() -> {
-                    if (er != null) Toast.makeText(a, T.t(a, "The recording stopped early: %s", er), Toast.LENGTH_LONG).show();
-                    DebugBundle.run(a);
-                });
-            }, "bug recorder").start();
+            go(a);
         }, 3000);
+    }
+    // The BUG CAPTURE button (at the top right of the game: touch_ui.c touch_ui_bug_place): recording at once, the problem is on the screen now
+    static void tap(GameActivity a) {
+        if (busy) return;
+        if (frames() <= 0) { label("ERR", RED); H.postDelayed(IDLE, 2500); return; }
+        busy = true; go(a);
+    }
+    private static void go(GameActivity a) {
+        H.removeCallbacks(IDLE); label("REC " + SECONDS + "S", REC);
+        new Thread(() -> {
+            String err = null;
+            try { record(a); } catch (Exception e) { err = String.valueOf(e); } finally { busy = false; }
+            final String er = err;
+            H.post(() -> label(er == null ? "SAVED!" : "ERR", er == null ? GREEN : RED)); H.postDelayed(IDLE, 2500);
+            a.runOnUiThread(() -> {
+                if (er != null) Toast.makeText(a, T.t(a, "The recording stopped early: %s", er), Toast.LENGTH_LONG).show();
+                DebugBundle.run(a);
+            });
+        }, "bug recorder").start();
+    }
+
+    // ---------- the button's picture: drawn by the engine into the game's own frame (nr_ovl.c), as a window over the game costs evenness ----------
+    private static final int RED = 0xAD8F0606, REC = 0xCCC71A1A, ZIP = 0xC2A66100, GREEN = 0xCC0F7A33;
+    private static final Handler H = new Handler(Looper.getMainLooper());
+    private static final Runnable IDLE = () -> { if (!busy) label("BUG CAPTURE", RED); };
+    private static volatile boolean on, hidden; private static String last = ""; private static int lastColor;
+    private static native void nativeBugButton(byte[] rgba, int w, int h);
+    static void button(Context c) { on = !GameSettings.get(c, "DM_BUG_BUTTON").equals("off"); if (busy) push(); else label("BUG CAPTURE", RED); }   // (at the start and when its setting changes)
+    static void hide(boolean h) { hidden = h; push(); }   // (a clean screenshot is being taken)
+    private static synchronized void label(String s, int color) { last = s; lastColor = color; push(); }
+    private static synchronized void push() {
+        try {
+            if (!on || hidden || last.isEmpty()) { nativeBugButton(null, 0, 0); return; }
+            int h = 84; android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG); p.setColor(0xFFFFFFFF);
+            p.setTypeface(android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)); p.setTextSize(54);
+            int w = Math.round(p.measureText(last)) + 68; Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); android.graphics.Canvas c = new android.graphics.Canvas(b);
+            c.drawColor(lastColor); android.graphics.Rect r = new android.graphics.Rect(); p.getTextBounds("BUG", 0, 3, r); c.drawText(last, 34, h / 2f - r.exactCenterY(), p);
+            byte[] px = new byte[b.getByteCount()]; b.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(px)); nativeBugButton(px, w, h); b.recycle();
+        } catch (UnsatisfiedLinkError | RuntimeException e) { }
     }
     private static PopupWindow line(Activity a, String s) {
         TextView t = new TextView(a); t.setText(s); t.setTextColor(0xFFFFFFFF); t.setTextSize(13);
@@ -106,13 +137,13 @@ final class BugRecorder {
                     st.write(sec + "\t" + (n - last) + "\t" + sample(a) + "\n"); last = n; st.flush(); ft.flush(); heatMax = Math.max(heatMax, heat(a));
                     if (sec == 1 || sec == 5 || sec == 9) shot(a, new File(d, "shot-" + sec + "s.jpg"));
                     if (sec == 2) write(graphReq, "2 1");
-                    sec++; next += 1000000000L;
+                    sec++; next += 1000000000L; final int left = SECONDS - sec + 1; if (left > 0 && left < SECONDS) H.post(() -> label("REC " + left + "S", REC));
                 }
                 if (now >= end) break;
                 LockSupport.parkNanos(1000000);
             }
         } finally { try { Process.setThreadPriority(prio); } catch (RuntimeException e) { } }
-        long took = System.nanoTime() - t0, shown = seen - first;
+        long took = System.nanoTime() - t0, shown = seen - first; H.post(() -> label("ZIP...", ZIP));
         slice(log, logFrom, new File(d, "log.txt"));
         writeThreads(cpu0, threads(), took, new File(d, "threads.txt"));
         String noGraph = "";

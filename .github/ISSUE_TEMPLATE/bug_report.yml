@@ -62,7 +62,7 @@ body:
       label: Logs
       description: |
         **The file is not added for you: attach it yourself** (tap "Paste, drop, or click to add files" under this box). An issue without it usually can't be fixed.
-        **Best: ☰ → System → Record a bug**, while the problem shows: ten seconds of play go into the debug report.
+        **Best: tap the red BUG CAPTURE button** at the top right of the game (or ☰ → System → Record a bug) while the problem shows: ten seconds of play go into the debug report.
         After a crash: ☰ → System → **Make a debug report** (the app offers it by itself, too), and attach the `...-debug-report.zip` from Download. It holds both logs, Android's crash record and your phone's GPU and driver details.
         Otherwise attach the `...-log-previous.txt` file **from the run where the problem happened**, and the `...-log.txt` file too. They are in `Documents/NXNative/Logs` (or Download if Documents can't be written).
         For a picture problem, ☰ → System → Bug reports → **Capture a frame** where it shows, and attach the `...-frame-capture.zip` from Download.

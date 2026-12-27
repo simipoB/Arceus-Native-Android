@@ -44,6 +44,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         liveShaders();
         handheld();
         if (GameSettings.get(this, "DM_PERF_OVERLAY").equals("on")) perfOverlay(true);
+        BugRecorder.button(this);
         displayMode(); sustained(); loadH.postDelayed(loadPoll, 2000); loadH.postDelayed(pwPoll, 300); loadH.postDelayed(noticePoll, 1000);
     }
     // mods or cheats the engine switched off as this start began, the last run having crashed with them on (SetupActivity.startNotices): told now, for 15 s at most
@@ -207,13 +208,13 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     static volatile android.net.Uri lastShot;   // the last screenshot saved (the menu's Game page: share it)
     void shot() {
         runOnUiThread(() -> {
-            shooting = true; try { nativeShotPrep(); if (perfOn) nativePerfText(null, 0, 0, 0, 0); } catch (UnsatisfiedLinkError e) { }
+            shooting = true; BugRecorder.hide(true); try { nativeShotPrep(); if (perfOn) nativePerfText(null, 0, 0, 0, 0); } catch (UnsatisfiedLinkError e) { }
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                 android.view.View v = getWindow().getDecorView(); int w = v.getWidth(), h = v.getHeight();
-                if (w <= 0 || h <= 0) { shooting = false; return; }
+                if (w <= 0 || h <= 0) { shooting = false; BugRecorder.hide(false); return; }
                 android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
                 android.view.PixelCopy.request(getWindow(), b, r -> {
-                    shooting = false;
+                    shooting = false; BugRecorder.hide(false);
                     if (r != android.view.PixelCopy.SUCCESS) { android.widget.Toast.makeText(this, T.t(this, "Screenshot failed (%d)", r), android.widget.Toast.LENGTH_SHORT).show(); b.recycle(); return; }
                     new Thread(() -> {
                         String name = "Screenshot_" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.ROOT).format(new java.util.Date()) + ".png"; boolean ok = false;
@@ -237,7 +238,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         p.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, 11, getResources().getDisplayMetrics())); p.setShadowLayer(3, 0, 0, 0xFF000000);
         android.graphics.Paint.FontMetricsInt fm = p.getFontMetricsInt();
         int w = (int) Math.ceil(p.measureText(line)) + 24, h = fm.descent - fm.ascent + 8;
-        android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(Math.min(w, 2048), Math.min(h, 256), android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(Math.min(w, 2048), Math.min(h, 158), android.graphics.Bitmap.Config.ARGB_8888);
         android.graphics.Canvas c = new android.graphics.Canvas(b); c.drawColor(0x66000000); c.drawText(line, 12, 4 - fm.ascent, p);
         return b;
     }

@@ -267,7 +267,32 @@ static int32_t ax(float v) { v = clampf(v, -1, 1); return (int32_t)(v * DM_STICK
 #ifdef __ANDROID__
 void touch_menu_tap(float x, float y, float w, float h);   // touch_menu.c
 void touch_menu_discover_start(void);   // touch_menu.c (DM_TOUCH_DISCOVER, games without touch_menu)
-void front_open_menu(int what);   // android_main.c: the in-game settings (GameMenu.java), 0 = all, 1 = the controller buttons
+// The BUG CAPTURE button (BugRecorder.java): a red box at the top right, one tap records ten seconds. Not one of the controls: it keeps its place and size, shows with
+//   a controller too, and the layout editor leaves it alone. nr_ovl.c draws it and asks here where (rect: x y w h, in the drawn size w x h). Its height is 17.25 / 300 of
+//   the picture's, its right edge 28 / 900 of that height from the screen's. A control that is there already (ZR in the games that show it) pushes it to its left
+static float g_bug[4]; static double g_bug_t = -1; static int32_t g_bug_id = -1;   // (its touch area, 0..1 of the screen; when it was last drawn; the finger on it)
+int touch_ui_bug_place(float w, float h, float aspect, float rect[4]);
+int touch_ui_bug_place(float w, float h, float aspect, float rect[4]) {
+    if (w <= 0 || h <= 0 || aspect <= 0) return 0;
+    float s = clampf(h / 300.0f, 1.5f, 5.0f), k = s / 3.0f, bh = 17.25f * s, bw = bh * aspect, right = w - 28.0f * k, top = 15.0f * s + 24.0f * k, pad = 16.0f * k;
+    pthread_mutex_lock(&g_mu);
+    if (g_edit) { g_bug_t = -1; pthread_mutex_unlock(&g_mu); return 0; }
+    float home = right;
+    if (g_w > 0 && g_h > 0) for (int pass = 0; pass < NCTL; pass++) { int moved = 0;
+        for (int c = C_A; c < NCTL; c++) { if (!g_c[c].shown || c == C_BACK || c == C_SEL) continue;
+            float x = g_c[c].cx * w / g_w, y = g_c[c].cy * h / g_h, r = g_c[c].r * h / g_h, gap = 0.03f * h;
+            if (y + r > top && y - r < top + bh && x + r > right - bw - gap && x - r - gap < right) { right = x - r - gap - 1.0f; moved = 1; } }
+        if (!moved) break; }
+    if (right - bw < 0) right = home;   // (no room left of the controls: over them)
+    rect[0] = right - bw; rect[1] = top; rect[2] = bw; rect[3] = bh;
+    g_bug[0] = (rect[0] - pad) / w; g_bug[1] = (top - pad) / h; g_bug[2] = (right + pad) / w; g_bug[3] = (top + bh + pad) / h; g_bug_t = now_s();
+    pthread_mutex_unlock(&g_mu); return 1;
+}
+static int bug_hit(float x, float y) {   // (x y as the controls' own; only while it is on the screen)
+    if (g_bug_t < 0 || now_s() - g_bug_t > 1.0 || g_w <= 0 || g_h <= 0) return 0;
+    x /= g_w; y /= g_h; return x >= g_bug[0] && x <= g_bug[2] && y >= g_bug[1] && y <= g_bug[3];
+}
+void front_open_menu(int what);   // (2: the BUG CAPTURE button was tapped) android_main.c: the in-game settings (GameMenu.java), 0 = all, 1 = the controller buttons
 void touch_menu_scroll(int right, int down);                // touch_menu.c: D-pad steps on the open menu
 void touch_menu_back(void);                                  // touch_menu.c: B for the game's own Back prompt, after the taps waiting
 void touch_menu_drag_rate(float r);                          // touch_menu.c: a scroll drag on the menu, -1..1 (up the list positive): rows stepped while it lasts
@@ -547,11 +572,13 @@ void touch_ui_event(const AInputEvent *e, float w, float h, uint64_t *btn, int32
     int32_t act = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
     size_t idx = (size_t)((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
     uint64_t before = g_btn;
-    if (act == AMOTION_EVENT_ACTION_CANCEL) for (int i = 0; i < 10; i++) g_ptr[i].id = -1;
+    if (act == AMOTION_EVENT_ACTION_CANCEL) { g_bug_id = -1; for (int i = 0; i < 10; i++) g_ptr[i].id = -1; }
     else if (act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN) {
         size_t k = act == AMOTION_EVENT_ACTION_DOWN ? 0 : idx; float x = EV_X(e, k), y = EV_Y(e, k);
         if (act == AMOTION_EVENT_ACTION_DOWN) for (int i = 0; i < 10; i++) g_ptr[i].id = -1;
         int t = target_at(x, y);
+        if (act == AMOTION_EVENT_ACTION_DOWN) g_bug_id = -1;
+        if (bug_hit(x, y)) { g_bug_id = AMotionEvent_getPointerId(e, k); t = -1; }   // (this finger holds nothing of the game)
         if (t >= 0) for (int i = 0; i < 10; i++) if (g_ptr[i].id < 0) {
             if (t == C_STICK || t == C_CAM) for (int j = 0; j < 10; j++) if (g_ptr[j].id >= 0 && (g_ptr[j].target == C_STICK || g_ptr[j].target == C_CAM) && now_s() - g_ptr[j].t0 < 0.25) g_two_t = now_s();
             g_ptr[i].thr = g_ptr[i].lp = g_ptr[i].pm = g_ptr[i].held_log = g_ptr[i].lk = 0; g_ptr[i].aim = g_aim && (t == C_RSTICK || t == C_CAM); g_ptr[i].id = AMotionEvent_getPointerId(e, k); g_ptr[i].target = t; g_ptr[i].x0 = g_ptr[i].x = g_ptr[i].lx = x; g_ptr[i].y0 = g_ptr[i].y = g_ptr[i].ly = y; g_ptr[i].lt = g_ptr[i].t0 = now_s();
@@ -564,6 +591,7 @@ void touch_ui_event(const AInputEvent *e, float w, float h, uint64_t *btn, int32
             break; }
     } else if (act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_POINTER_UP) {
         int32_t id = AMotionEvent_getPointerId(e, act == AMOTION_EVENT_ACTION_UP ? 0 : idx);
+        if (id == g_bug_id) { size_t k = act == AMOTION_EVENT_ACTION_UP ? 0 : idx; g_bug_id = -1; if (bug_hit(EV_X(e, k), EV_Y(e, k))) { click_locked(); front_open_menu(2); } }
         // aiming (a tap on the throw button): the aiming finger's lift (right stick or camera side) throws, as does a second tap on the ball; a first tap starts it
         for (int i = 0; i < 10; i++) if (g_ptr[i].id == id && g_ptr[i].aim) {
             int aimed = now_s() - g_ptr[i].t0 > 0.12 || fabsf(g_ptr[i].x - g_ptr[i].x0) > g_h * 0.02f || fabsf(g_ptr[i].y - g_ptr[i].y0) > g_h * 0.02f;
