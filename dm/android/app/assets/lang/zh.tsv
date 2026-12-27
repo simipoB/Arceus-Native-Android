@@ -992,3 +992,8 @@ Sharpness and edges	锐度与边缘
 The game picks the picture and the frame rate for this phone, and goes easier when it gets hot	游戏为这台手机选择画质和帧率，发热时会降低负担
 Version, credits and licences	版本、鸣谢和许可证
 While you play	游戏过程中
+Record a bug	记录问题
+For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves.	画面、运行或声音不正常时：到出现问题的地方，点这里，然后继续玩。会记录十秒（帧时间、引擎日志、三张图片和一整帧），然后用这些内容生成调试报告。不包含游戏文件或存档。
+The game is not drawing yet: start the recording while you play.	游戏还没有画面：请在游玩时开始记录。
+Recording 10 seconds in a moment: keep playing where the problem shows.	马上开始记录 10 秒：请在出现问题的地方继续玩。
+The recording stopped early: %s	记录提前停止：%s

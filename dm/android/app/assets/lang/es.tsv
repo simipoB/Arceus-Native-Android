@@ -993,3 +993,8 @@ Sharpness and edges	Nitidez y bordes
 The game picks the picture and the frame rate for this phone, and goes easier when it gets hot	El juego elige la imagen y los fps para este móvil, y afloja cuando se calienta
 Version, credits and licences	Versión, créditos y licencias
 While you play	Mientras juegas
+Record a bug	Grabar un error
+For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves.	Para cualquier cosa que se vea, funcione o suene mal: ve a donde ocurre, toca aquí y sigue jugando. Se registran diez segundos (tiempos de los fotogramas, el registro del motor, tres imágenes y un fotograma completo) y con ello se crea un informe de depuración. Sin archivos del juego ni partidas.
+The game is not drawing yet: start the recording while you play.	El juego aún no está dibujando: inicia la grabación mientras juegas.
+Recording 10 seconds in a moment: keep playing where the problem shows.	En un momento se grabarán 10 segundos: sigue jugando donde se ve el problema.
+The recording stopped early: %s	La grabación se detuvo antes de tiempo: %s

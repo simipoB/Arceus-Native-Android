@@ -16,6 +16,7 @@
 //   memory.txt          the run's memory every 30 s (android_main.c [mem] / [mem-by]: what grew, for a run Android ended for memory)
 //   warnings.txt        the engine's [RED] / FATAL lines counted by kind (a picture problem's clues: missing shaders, failed pipelines, skipped draws)
 //   frame-capture.zip   the newest ☰ → Capture a frame, when one was made in the last two days
+//   recording/          the newest ☰ → Record a bug (BugRecorder.java: ten seconds of play), when one was made in the last two days
 //   logcat.txt          the system log lines this app may read (its own process: Java exceptions, the Vulkan loader, the driver's messages)
 // Nothing from the game's files, the keys or the save goes in. Made from ☰ → Bug reports, and offered once after a run that crashed (SetupActivity).
 // The GitHub issue it goes with is opened pre-filled (issueUrl: phone, GPU, version, game, driver, and a crash summary in case the player never attaches the ZIP).
@@ -51,6 +52,7 @@ final class DebugBundle {
     private DebugBundle() { }
     static final String DL = "/storage/emulated/0/Download";
     private static final long CAP = 8L << 20;   // a log bigger than this goes in as its last 8 MB
+    private static final long ATTACH = 18L << 20;   // GitHub takes files of up to 25 MB: a larger frame capture stays a file of its own, or the whole report could not be attached
     private static volatile boolean busy;
 
     // ---------- making it ----------
@@ -78,7 +80,9 @@ final class DebugBundle {
             text(z, "warnings.txt", warnings(dir));
             // the newest frame capture (☰ → Capture a frame), when one was made in the last two days: a picture problem's evidence, beside the logs
             File fc = new File(dir, "frame-capture.zip");
-            if (fc.isFile() && fc.length() < (60L << 20) && System.currentTimeMillis() - fc.lastModified() < 48L * 3600 * 1000) file(z, "frame-capture.zip", fc, fc.length());
+            if (fc.length() > ATTACH) text(z, "frame-capture.txt", "The frame capture is too large for one attachment (" + (fc.length() >> 20) + " MB). It is a file of its own in Download, ending in frame-capture.zip.\n");
+            else if (fc.isFile() && System.currentTimeMillis() - fc.lastModified() < 48L * 3600 * 1000) file(z, "frame-capture.zip", fc, fc.length());
+            recording(c, z);
             text(z, "logcat.txt", logcat());
         }
         if (!tmp.renameTo(own)) { own.delete(); if (!tmp.renameTo(own)) throw new IOException("could not save " + own); }
@@ -447,9 +451,8 @@ final class DebugBundle {
         try { u.append('&').append(k).append('=').append(java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")); } catch (java.io.UnsupportedEncodingException e) { }
     }
 
-    // The repository's issue page is switched off (12-16), so the report is made and saved as before, but no issue is offered (the link would open a page that
-    //   no longer exists) and no report is offered after a crash. true: as before
-    static final boolean ISSUES_OPEN = false;
+    // Whether the repository takes issues: true: the report offers one with the phone, GPU and version filled in, and is offered after a crash; false: only the file is made
+    static final boolean ISSUES_OPEN = true;
 
     // ---------- from the menu / after a crash ----------
     // Makes the report in the background, then says where it is and offers the pre-filled issue
@@ -509,6 +512,11 @@ final class DebugBundle {
         for (int i = 0; i < l.length && i < 12; i++) fileHead(z, "load_prof/" + l[i].getName(), l[i], 256L << 10);
     }
     // ---------- small helpers ----------
+    // the newest recording (BugRecorder), its files as they are
+    private static void recording(Context c, ZipOutputStream z) throws IOException {
+        File[] l = BugRecorder.dir(c).listFiles(); if (l == null) return; java.util.Arrays.sort(l);
+        for (File f : l) if (f.isFile() && System.currentTimeMillis() - f.lastModified() < 48L * 3600 * 1000) file(z, "recording/" + f.getName(), f);
+    }
     private static void text(ZipOutputStream z, String name, String s) throws IOException { z.putNextEntry(new ZipEntry(name)); z.write(s.getBytes(StandardCharsets.UTF_8)); z.closeEntry(); }
     private static void file(ZipOutputStream z, String name, File f) throws IOException { file(z, name, f, CAP); }
     private static void file(ZipOutputStream z, String name, File f, long cap) throws IOException {

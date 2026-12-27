@@ -15,7 +15,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     private static native void nativePadConnected(boolean connected);
     private static native void nativeGyro(float yaw, float pitch);   // (android_main.c -> hle_hid.c dm_gyro_set: gyro aiming)
     private static native int nativeLoading();   // 1 while the game loads (android_main.c: a burst of its file reads)
-    private static native long nativeFrames();   // frames the engine has presented (android_main.c), -1 before it draws
+    static native long nativeFrames();   // frames the engine has presented (android_main.c), -1 before it draws
     private static native void nativeTrimMemory(int level);
     private static native void nativeAudioGain(float g);   // (android_main.c -> aaudio_unit.c dm_audio_gain: the game's sound turned down while another app listens)
     private static native void nativeCallPause(boolean on);   // (android_main.c: the game paused, with its sound, while a call is on)   // (android_main.c -> nvn_vk.c nvn_vk_mem_pressure: the engine's caches given back)

@@ -916,3 +916,8 @@ Version, credits and licences	버전, 크레딧, 라이선스
 While you play	플레이 중
 About	정보
 Back to the game	게임으로 돌아가기
+Record a bug	버그 기록
+For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves.	화면, 동작 또는 소리가 이상할 때: 문제가 보이는 곳에서 여기를 누르고 계속 플레이하세요. 10초 동안(프레임 시간, 엔진 로그, 사진 3장, 프레임 하나 전체)을 기록한 뒤 이를 담은 디버그 보고서를 만듭니다. 게임 파일이나 세이브는 들어가지 않습니다.
+The game is not drawing yet: start the recording while you play.	아직 게임 화면이 그려지지 않았습니다. 플레이 중에 기록을 시작하세요.
+Recording 10 seconds in a moment: keep playing where the problem shows.	곧 10초 동안 기록합니다. 문제가 보이는 곳에서 계속 플레이하세요.
+The recording stopped early: %s	기록이 일찍 멈췄습니다: %s

@@ -1684,6 +1684,9 @@ public final class GameMenu {
         }
         action(a, t(a, "Graphics driver"), DriverPackages.current(a).isEmpty() ? t(a, "The phone's own driver") : DriverPackages.label(DriverPackages.current(a)), () -> go("driver"));
         heading(a, t(a, "Help"));
+        // ten seconds of play written down while the problem shows, then the debug report with them (BugRecorder)
+        if (a instanceof GameActivity) action(a, t(a, "Record a bug"), t(a, "For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves."),
+               () -> { if (dlg != null) dlg.dismiss(); BugRecorder.start((GameActivity) a); });
         // the debug report (DebugBundle): logs, Android's crash records, phone / GPU / driver details in one ZIP in Download, and a pre-filled GitHub issue
         action(a, t(a, "Make a debug report"), DebugBundle.ISSUES_OPEN ? t(a, "Logs, Android's crash records and this phone's GPU and driver details in one file in Download (a ZIP ending in debug-report.zip), and a GitHub issue with them filled in. No game files or saves.")
                                          : t(a, "Logs, Android's crash records and this phone's GPU and driver details in one file in Download (a ZIP ending in debug-report.zip). No game files or saves."),

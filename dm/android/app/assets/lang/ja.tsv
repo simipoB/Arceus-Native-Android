@@ -993,3 +993,8 @@ Sharpness and edges	シャープさと輪郭
 The game picks the picture and the frame rate for this phone, and goes easier when it gets hot	このスマートフォンに合う画質とフレームレートをゲームが選び、熱くなると負荷を下げます
 Version, credits and licences	バージョン、クレジット、ライセンス
 While you play	プレイ中
+Record a bug	不具合を記録
+For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves.	表示・動作・音がおかしいときに：問題が出る場所でここをタップし、そのまま遊び続けてください。10秒間（フレーム時間、エンジンのログ、画像3枚、1フレーム全体）を記録し、それを含むデバッグレポートを作成します。ゲームのファイルやセーブは含まれません。
+The game is not drawing yet: start the recording while you play.	ゲームの画面がまだ表示されていません。プレイ中に記録を始めてください。
+Recording 10 seconds in a moment: keep playing where the problem shows.	まもなく10秒間記録します。問題が出る場所で遊び続けてください。
+The recording stopped early: %s	記録が途中で止まりました：%s

@@ -916,3 +916,8 @@ Version, credits and licences	版本、致謝和授權條款
 While you play	遊戲過程中
 About	關於本應用程式
 Back to the game	返回遊戲
+Record a bug	記錄問題
+For anything that looks, runs or sounds wrong: go to where it shows, tap here and keep playing. Ten seconds are written down (frame times, the engine's log, three pictures and one whole frame), then a debug report is made with them. No game files or saves.	畫面、執行或聲音不正常時：到出現問題的地方，點這裡，然後繼續玩。會記錄十秒（影格時間、引擎記錄檔、三張圖片和一整個影格），然後用這些內容產生除錯報告。不包含遊戲檔案或存檔。
+The game is not drawing yet: start the recording while you play.	遊戲還沒有畫面：請在遊玩時開始記錄。
+Recording 10 seconds in a moment: keep playing where the problem shows.	馬上開始記錄 10 秒：請在出現問題的地方繼續玩。
+The recording stopped early: %s	記錄提前停止：%s
