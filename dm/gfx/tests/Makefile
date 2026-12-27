@@ -34,6 +34,8 @@ t_cover: t_cover.c ../nvn/nvn_cover.h
 	clang -O1 -Wall -o $@ t_cover.c
 t_spv_light: t_spv_light.c ../native/nr_spv_light.h
 	cc -O1 -Wall -Wextra -o $@ t_spv_light.c
+t_spv_rim: t_spv_rim.c ../native/nr_spv_rim.h
+	cc -O1 -Wall -Wextra -o $@ t_spv_rim.c
 t_spv_pcf: t_spv_pcf.c ../native/nr_spv_pcf.h
 	cc -O1 -Wall -Wextra -o $@ t_spv_pcf.c
 t_pace: t_pace.c ../nvn/nvn_pace.h

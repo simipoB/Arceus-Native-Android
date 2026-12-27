@@ -97,8 +97,9 @@ static int spv_get_(const uint8_t key[8], const char *hex, uint32_t **spv, size_
 #include "nr_spv_light.h"
 #include "nr_spv_pcf.h"
 #include "nr_spv_alpha.h"
+#include "nr_spv_rim.h"
 static int light_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_LIGHT_SHADERS"); v = e && *e == '1'; } return v; }
-static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
+static int spv_get_l(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
     if (!spv_get_(key, hex, spv, ns, vkr, nr)) return 0;
     const char *d = getenv("DM_SPV_MOBILE");
     if (d && *d) { char p[1200]; snprintf(p, sizeof p, "%s/%s.spv", d, hex); size_t mn = 0; uint32_t *m = file_read(p, &mn);
@@ -109,6 +110,15 @@ static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t
     if (l) { if (spv_light_apply(*spv, *ns / 4, l, &why)) NLOG("shader %s: lighter (%s)", hex, l->what);
              else NLOG("[RED] shader %s: its lighter version does not fit this shader (%s): the game's own", hex, why); }
     else { int k = spv_pcf_apply(*spv, *ns / 4); static int nlog; if (k && nlog++ < 8) NLOG("shader %s: its shadow filter takes %d fewer samples (lighter shaders)", hex, k); }
+    return 1;
+}
+static int spv_get(const uint8_t key[8], const char *hex, uint32_t **spv, size_t *ns, char **vkr, size_t *nr) {
+    if (!spv_get_l(key, hex, spv, ns, vkr, nr)) return 0;
+    // Legends: Arceus: no coloured patches on ground and rocks in the shade (nr_spv_rim.h; after the lighter versions, which go by word offsets)
+    static int rim = -1; if (rim < 0) { const char *e = getenv("DM_ARC_RIM"); rim = !(e && *e == '0'); }
+    if (rim && spv_rim_is(hex)) { size_t nw; uint32_t *c = spv_rim(*spv, *ns / 4, &nw);
+        if (c) { free(*spv); *spv = c; *ns = nw * 4; NLOG("shader %s: ground and rocks have their sharp outline in the sun only (DM_ARC_RIM=0: the game's)", hex); }
+        else NLOG("[RED] shader %s: the outline's reads are not as expected: the game's own", hex); }
     return 1;
 }
 
