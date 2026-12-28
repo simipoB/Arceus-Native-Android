@@ -191,13 +191,13 @@ public final class GameActivity extends NativeActivity implements InputManager.I
                 String line = perfLine(); t.setText(line);
                 int drawn = 0;
                 try { android.graphics.Bitmap b = perfBitmap(line); byte[] px = new byte[b.getByteCount()]; b.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(px));
-                      drawn = nativePerfText(px, b.getWidth(), b.getHeight(), 16, 16); b.recycle(); } catch (UnsatisfiedLinkError | RuntimeException e) { }
+                      drawn = nativePerfText(px, b.getWidth(), b.getHeight(), perfLeft(b.getHeight()), PERF_Y); b.recycle(); } catch (UnsatisfiedLinkError | RuntimeException e) { }
                 if (drawn == 1) { perfMiss = 0; if (perf != null) { perf.dismiss(); perf = null; } }
                 else if (perfFrames >= 0 && ++perfMiss >= 2 && perf == null) {   // (the engine draws, and not the line: an older renderer)
                     perf = new android.widget.PopupWindow(t, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, false);
                     perf.setTouchable(false);
                     android.view.View root = getWindow().getDecorView();
-                    try { perf.showAtLocation(root, android.view.Gravity.TOP | android.view.Gravity.START, 16, 16); } catch (RuntimeException e) { perf = null; } }
+                    try { perf.showAtLocation(root, android.view.Gravity.TOP | android.view.Gravity.START, perfLeft(t.getLineHeight() + 8), PERF_Y); } catch (RuntimeException e) { perf = null; } }
                 perfH.postDelayed(this, 1000); } });
         });
     }
@@ -233,6 +233,26 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         });
     }
     // the line as the popup shows it (11 sp white with a shadow, on 40 % black, 12 x 4 px padding), premultiplied RGBA (ARGB_8888's bytes in memory)
+    // Where the line starts: past the screen's rounded corner, which hid the fps on a Poco X8 Pro Max (#221: the line always started 16 px from the edge), and past
+    //   a camera hole in that corner. Asked every second, so it follows a turned phone
+    private static final int PERF_X = 16, PERF_Y = 16, PERF_PAD_X = 12, PERF_PAD_Y = 4;   // (the padding is perfBitmap's)
+    private int perfLeft(int h) {
+        android.view.View v = getWindow().getDecorView(); android.view.WindowInsets in = v.getRootWindowInsets(); if (in == null || v.getWidth() <= 0) return PERF_X;
+        android.view.RoundedCorner c = in.getRoundedCorner(android.view.RoundedCorner.POSITION_TOP_LEFT);
+        int r = Math.min(v.getWidth(), v.getHeight()) / 12;   // (the phone names no corner: a usual one, as it may be round all the same)
+        int x = c != null ? cornerLeft(c.getCenter().x, c.getCenter().y, c.getRadius()) : cornerLeft(r, r, r);
+        android.view.DisplayCutout dc = in.getDisplayCutout();
+        if (dc != null) for (android.graphics.Rect q : dc.getBoundingRects())
+            if (q.top < PERF_Y + h && q.bottom > PERF_Y && q.right > x && q.right < v.getWidth() / 4) x = q.right + 8;
+        return x;
+    }
+    // the first x at which the text's top left is inside a corner of radius r around cx, cy (window pixels), with an eighth of r to spare: phones' corners are a little
+    //   fuller than a circle
+    static int cornerLeft(int cx, int cy, int r) {
+        int dy = cy - (PERF_Y + PERF_PAD_Y); if (r <= 0 || dy <= 0) return PERF_X;
+        double in = dy < r ? Math.sqrt((double) r * r - (double) dy * dy) : 0;
+        return Math.max(PERF_X, (int) Math.ceil(cx - in + r / 8.0) - PERF_PAD_X);
+    }
     private android.graphics.Bitmap perfBitmap(String line) {
         android.text.TextPaint p = new android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG); p.setColor(0xFFFFFFFF);
         p.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, 11, getResources().getDisplayMetrics())); p.setShadowLayer(3, 0, 0, 0xFF000000);
