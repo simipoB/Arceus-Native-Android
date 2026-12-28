@@ -306,6 +306,7 @@ typedef struct nr_shader {
     int8_t sidx[64]; uint8_t nsidx;             // each texture / image binding's place among the support buffer's render scales (the translator's descriptor order: textures by
                                                 // binding, then images; -1 none, 100 past the table) and how many there are (nr_exec.c sup_prepare: resolution scale)
     uint64_t fnv;                               // (fragment shaders: FNV-1a of the SPIR-V before DM_NR_FS_RELAXED, nr_mm.c's name for it when that is off; gr_vk.c DM_GR_HALF)
+    struct nr_shader *plain;                    // (nr_shader.c shader_plain: without the float rules, for a pipeline that crashed the driver; NULL until asked for)
 } nr_shader;
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {

@@ -9,6 +9,7 @@
 #define PROP_VALUE_MAX 92
 #endif
 #include <stdatomic.h>
+#include "nr_badpipe.h"
 #include "nr.h"
 #include "../../host/cpu_roles.h"   // (thread roles by the phone's cores)
 #include "dmsh_chain.h"
@@ -324,7 +325,9 @@ static void nc_put(const uint8_t key[8], uint32_t gl, uint32_t inh, uint32_t inw
     g_nc_end += 24 + (long)nw * 4;
 }
 // spv_norm through the cache: gl 1 for the GL-depth variant (the same key, other code)
+static __thread int t_plain;   // (shader_plain below: this load keeps the translator's code)
 static void spv_norm_c(uint32_t **code, size_t *ns, const char *hex, const uint8_t key[8], uint32_t gl) {
+    if (t_plain) return;
     unsigned m = norm_mask(); if (!m) return;
     if (!g_nc_st) nc_open(m);
     if (g_nc_st < 0) { spv_norm(code, ns, hex); return; }
@@ -459,6 +462,13 @@ static nr_shader *shader_get(const uint8_t key[8]) {
         pthread_mutex_lock(&g_shmu); e->next = g_sh[h]; g_sh[h] = e; pthread_mutex_unlock(&g_shmu); }   // (a missing one is remembered too)
     pthread_mutex_unlock(&g_shload);
     return s;
+}
+// A shader without the float rules, for a pipeline that crashed the driver with them (nr_badpipe.h): the same bindings, stage and names, other code. Made once, kept
+static nr_shader *shader_plain(nr_shader *s) {
+    if (!s) return NULL;
+    pthread_mutex_lock(&g_shload);
+    if (!s->plain) { t_plain = 1; s->plain = shader_load(s->key); t_plain = 0; }
+    nr_shader *p = s->plain; pthread_mutex_unlock(&g_shload); return p;
 }
 // Shaders the game builds in memory (the profile's /nvn_capture/ slots; Shield: 46) match no game file, so a setup cannot translate them from the dump. The first
 //   time the game hands one over that the pack lacks, its 0x880-byte control section and its code are saved in DM_NVN_CAPTURE, as the older engine does (nvn_vk.c
@@ -640,29 +650,30 @@ static int pcache_path(char *out, size_t n) {
 }
 // ---------- Pipelines that crashed the driver (Paldea #23 / #5, Lumiose #1: Qualcomm's shader compiler, libllvm-qgl CreateQGLCShader, at every start): the thread
 //   making a pipeline keeps its shaders' names; the crash handler (crash.c dm_crash_extra) adds them to nr_bad_pipelines.txt beside the pipeline cache, and later
-//   starts leave that pipeline out (its draws are skipped) instead of crashing in the same place again. Deleting the file, or DM_NR_BADPIPE=0, tries them again
+//   starts make that pipeline in a plainer form, or at last leave it out (nr_badpipe.h), instead of crashing in the same place again. Deleting the file, or DM_NR_BADPIPE=0, tries them again
 // The whole file is taken (Arceus #205): it only grows (each crash appends what was being built, up to NBUSY names when a driver's compiler thread crashed), and
 //   only its first 32 lines were read, so once a phone had crashed often enough the newest names, the pipelines it had just crashed on, were never skipped again
-static __thread const char *t_bv, *t_bf; static char g_bad_path[1100], g_cc_path[1100]; static char (*g_bad)[36]; static int g_nbad;
+static __thread const char *t_bv, *t_bf; static char g_bad_path[1100], g_cc_path[1100]; static bp_list g_bad;
 static void bad_load(void) {
     const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL; if (!sl) return;
     { char b[64]; snprintf(g_bad_path, sizeof g_bad_path, "%.*s/%s.txt", (int)(sl - pc), pc, vkdrv_mark(b, sizeof b, "nr_bad_pipelines")); }   // (a driver package's crashes are its own: vk_driver_open.h)
     snprintf(g_cc_path, sizeof g_cc_path, "%.*s/nr_compiler_crash", (int)(sl - pc), pc);   // (nr_fallback.h nr_fallback_compiler: counted with lost GPUs at the next start)
     const char *e = getenv("DM_NR_BADPIPE"); if (e && !strcmp(e, "0")) return;
     FILE *f = fopen(g_bad_path, "r"); char ln[80]; if (!f) return;
-    int cap = 0, lines = 0;
-    while (fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\r\n")] = 0; if (!*ln) continue; lines++;
-        int dup = 0; for (int i = 0; i < g_nbad && !dup; i++) dup = !strcmp(g_bad[i], ln); if (dup) continue;   // (a name written at more than one crash)
-        if (g_nbad == cap) { int nc = cap ? cap * 2 : 64; void *nb = nc <= 4096 ? realloc(g_bad, (size_t)nc * sizeof *g_bad) : NULL; if (!nb) break; g_bad = nb; cap = nc; }
-        snprintf(g_bad[g_nbad++], sizeof g_bad[0], "%s", ln);
-        if (g_nbad <= 16) NLOG("[RED] pipeline %s crashed the driver at an earlier start: left out (its draws skipped; DM_NR_BADPIPE=0 tries it)", ln); }
+    while (fgets(ln, sizeof ln, f)) bp_add(&g_bad, ln);
     fclose(f);
-    if (g_nbad > 16) NLOG("[RED] %d pipelines in all crashed the driver at earlier starts (%d lines in %s): left out", g_nbad, lines, g_bad_path);
+    static const char *W[] = { "", "tried without the float rules", "tried without the float rules and the driver's optimizer", "left out (its draws skipped; DM_NR_BADPIPE=0 tries it)" };
+    int left = 0; for (int i = 0; i < g_bad.n; i++) { int fm = bp_form_n(g_bad.e[i].n, N.props.vendorID == 0x13B5); left += fm == BP_SKIP;
+        if (i < 16) NLOG("[RED] pipeline %s crashed the driver at %d earlier start%s: %s", g_bad.e[i].k, g_bad.e[i].n, g_bad.e[i].n == 1 ? "" : "s", W[fm]); }
+    if (g_bad.n > 16) NLOG("[RED] %d pipelines in all crashed the driver at earlier starts (%d lines in %s): %d left out", g_bad.n, g_bad.lines, g_bad_path, left);
 }
-static int bad_pipe(const char *v, const char *f) {
-    char k[36]; snprintf(k, sizeof k, "%s %s", v ? v : "-", f ? f : "-");
-    for (int i = 0; i < g_nbad; i++) if (!strcmp(g_bad[i], k)) return 1;
-    return 0;
+// the form a pipeline is made in (nr_badpipe.h). DM_NR_BADPIPE_FORM=1 / 2 (a test): every pipeline in that form
+static int bad_form(const char *v, const char *f) {
+    static int all = -1; if (all < 0) { const char *e = getenv("DM_NR_BADPIPE_FORM"); all = e ? atoi(e) : 0; if (all) NLOG("pipelines: all in form %d (DM_NR_BADPIPE_FORM)", all); }
+    return g_bad.n ? bp_form_n(bp_crashes(&g_bad, v, f), N.props.vendorID == 0x13B5) | (all & 3) : all & 3;
+}
+static void bad_made(const char *v, const char *f, int form) {   // (the log says which form a driver takes: nothing else shows it)
+    static _Atomic int n; if (g_bad.n && n++ < 16) NLOG("pipeline %s %s: made %s", v, f ? f : "-", form == BP_PLAIN ? "without the float rules" : "without the float rules and the driver's optimizer");
 }
 // Pipelines being made now, on any thread (Arceus #176 / #177: Arm's Mali driver compiles on its own "mali-compiler" thread while ours waits in vkCreate*Pipelines,
 //   so the crashed thread had no names of its own and the same crash came back at every start). Used only when the crashed thread is a driver's compiler thread
@@ -687,7 +698,10 @@ void nr_crash_pipeline_note(void) {   // (from the crash handler: open / write o
         if (!drv) return; }
     int fd = open(g_bad_path, O_WRONLY | O_APPEND | O_CREAT, 0644); if (fd < 0) return;
     if (t_bv) bad_write(fd, t_bv, t_bf);
-    else for (int i = 0; i < NBUSY; i++) { const char *v = atomic_load(&g_busy[i].v); if (v) bad_write(fd, v, atomic_load(&g_busy[i].f)); }
+    else { const char *sv[NBUSY], *sf[NBUSY]; int ns = 0;   // (a pair being made on two threads counts as one crash)
+        for (int i = 0; i < NBUSY; i++) { const char *v = atomic_load(&g_busy[i].v), *f = atomic_load(&g_busy[i].f); if (!v) continue;
+            int dup = 0; for (int j = 0; j < ns; j++) if (sv[j] == v && sf[j] == f) dup = 1; if (dup) continue;
+            sv[ns] = v; sf[ns++] = f; bad_write(fd, v, f); } }
     close(fd);
     // and a marker for the older-engine fallback (Arceus #192, a Mali-G925 on r49p1: the skip list learns one pipeline a start, and the next one crashed Arm's
     //   compiler at the following start, so the game never got in; the older engine played on that phone before). nr_fallback.h counts it like a lost GPU
@@ -869,7 +883,12 @@ static VkPipeline pso_make(const nr_pkey *k) {
       if (lk) NLOG("pso: cfmt %u %u %u %u dfmt %u topo %u poly %u cull %u front %u clamp %u discard %u dz %u a2c %u blend %#x dt %u dw %u dcmp %u st %u chmask %#x tfcap %u fs %s colors %#x/%u", k->cfmt[0], k->cfmt[1], k->cfmt[2], k->cfmt[3], k->dfmt, k->topo, k->poly, k->cull, k->front, k->clamp, k->discard, k->depth_zero, k->a2c, k->blend_en, k->dt, k->dw, k->dcmp, k->st, k->chmask, k->tfcap, k->prog && k->prog->sh[1] ? k->prog->sh[1]->hex : "-", k->prog && k->prog->sh[1] ? k->prog->sh[1]->color_mask : 0, k->prog && k->prog->sh[1] ? k->prog->sh[1]->color_known : 0); }
     nr_prog *pr = k->prog; nr_shader *vs = pr->sh[0], *fs = k->tfcap ? NULL : pr->sh[1];   // (a capture never runs the game's fragment shader)
     if (!vs) return VK_NULL_HANDLE;
-    int glv = !k->tfcap && !N.clip_control && !k->depth_zero && vs->glmod && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];   // (the vertex stage's GL-depth variant, chosen below)
+    // a pipeline that crashed the driver's compiler at an earlier start (nr_badpipe.h): in a plainer form, or not at all
+    pthread_once(&g_pc_once, pcache_open);
+    int form = bad_form(vs->hex, pr->sh[1] ? pr->sh[1]->hex : NULL); if (form == BP_SKIP) return VK_NULL_HANDLE;
+    nr_shader *sh[5]; for (int i = 0; i < 5; i++) { sh[i] = pr->sh[i]; if (form && sh[i]) { nr_shader *p = shader_plain(sh[i]); if (p) sh[i] = p; } }
+    vs = sh[0]; if (fs) fs = sh[1];
+    int glv = !k->tfcap && !N.clip_control && !k->depth_zero && vs->glmod && !sh[2] && !sh[3] && !sh[4];   // (the vertex stage's GL-depth variant, chosen below)
     const spv_input *vin = glv && vs->nglin > 0 ? vs->glin : vs->in; int nvin = glv && vs->nglin > 0 ? vs->nglin : vs->nin;   // (the inputs of the vertex code used)
     uint32_t raw_u = 0, raw_s = 0;   // (locations whose integer format goes under a float input: the integer-read variant)
     VkVertexInputBindingDescription vb[17]; VkVertexInputAttributeDescription va[32]; VkVertexInputBindingDivisorDescriptionEXT vd[16]; uint32_t nvb = 0, nva = 0, nvd = 0, have = 0;
@@ -921,7 +940,7 @@ static VkPipeline pso_make(const nr_pkey *k) {
     int af = nr_alpha_test_on() && k->pad_[2] >= 1 && k->pad_[2] <= 7 ? k->pad_[2] : 0; uint32_t aref = k->aref; VkSpecializationMapEntry ame = { NR_ALPHA_SPEC, 0, 4 }; VkSpecializationInfo asi = { 1, &ame, 4, &aref };   // (the alpha test's reference)
     uint32_t lval = k->pad_[1] ? (uint32_t)k->pad_[1] - 1 : 0; VkSpecializationMapEntry lme = { NR_LAYER_SPEC, 0, 4 }; VkSpecializationInfo lsi = { 1, &lme, 4, &lval };   // (DM_GR_LAYERED)
     int lgrp = k->pad_[1] >= 0x80; int32_t lbv = (int32_t)(k->pad_[1] & 0x7f) * nr_layer_cap(); VkSpecializationMapEntry lbe = { SPV_LAYER_BIAS_SPEC_ID, 0, 4 }; VkSpecializationInfo lbsi = { 1, &lbe, 4, &lbv };   // (a layered pass's group: nr_layer_cap)
-    for (int i = 2; i <= 4; i++) if (pr->sh[i]) written = pr->sh[i]->out_mask;   // (the last stage before the fragment one)
+    for (int i = 2; i <= 4; i++) if (sh[i]) written = sh[i]->out_mask;   // (the last stage before the fragment one)
     if (k->tfcap == 2) {   // a capture as points (nr_tfp.c): the point variant, and the fragment shader copying its outputs into the targets
         VkShaderModule f = nr_tfp_frag(k->pad_[0]); if (!vs->ptsmod || !f) return VK_NULL_HANDLE;
         st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs->ptsmod, .pName = "main" };
@@ -931,13 +950,13 @@ static VkPipeline pso_make(const nr_pkey *k) {
         if (!vs->tfmod) return VK_NULL_HANDLE;
         st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs->tfmod, .pName = "main" };
     } else
-    for (int i = 0; i < 5; i++) { nr_shader *s = pr->sh[i]; if (!s || (i == 1 && k->discard)) continue;
+    for (int i = 0; i < 5; i++) { nr_shader *s = sh[i]; if (!s || (i == 1 && k->discard)) continue;
         if ((i == 2 && !N.geom) || ((i == 3 || i == 4) && !N.tess)) { NRED_ONCE(44, "a program with a geometry / tessellation stage this device lacks: not drawn"); return VK_NULL_HANDLE; }
         VkShaderModule m = i == 1 ? frag_module(s, written, k->cfmt, af) : s->mod;
         if (i == 0 && glv) m = s->glmod;   // (GL depth on a GPU without clip control: the vertex stage's variant)
-        int lay = i == 0 && k->pad_[1] && !lgrp && !pr->sh[2] && !pr->sh[3] && !pr->sh[4];   // (DM_GR_LAYERED: the draw's layer from the specialization constant)
+        int lay = i == 0 && k->pad_[1] && !lgrp && !sh[2] && !sh[3] && !sh[4];   // (DM_GR_LAYERED: the draw's layer from the specialization constant)
         if (i == 0) { uint64_t vdrop = 0;   // (outputs the fragment stage never reads; a program with tessellation / geometry stages keeps them all)
-            if (vdrop_on() && pr->sh[1] && !k->discard && !pr->sh[2] && !pr->sh[3] && !pr->sh[4]) vdrop = s->out_mask & ~pr->sh[1]->in_mask;
+            if (vdrop_on() && sh[1] && !k->discard && !sh[2] && !sh[3] && !sh[4]) vdrop = s->out_mask & ~sh[1]->in_mask;
             if (raw_u | raw_s | vdrop | lay) { VkShaderModule rm = vraw_module(s, glv, raw_u, raw_s, vdrop, lay); if (rm) m = rm; else if (lay) return VK_NULL_HANDLE; } }   // (its integer-read / fewer-outputs / layer variant)
         if (i == 0 && k->pad_[1] && !lgrp && !lay) { NRED_ONCE(219, "DM_GR_LAYERED: a layered draw with geometry / tessellation stages: not drawn"); return VK_NULL_HANDLE; }
         st[nst++] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = s->vkstage, .module = m, .pName = "main", .pSpecializationInfo = lay ? &lsi : i == 1 && af ? &asi : lgrp && i != 1 ? &lbsi : NULL }; }
@@ -946,21 +965,21 @@ static VkPipeline pso_make(const nr_pkey *k) {
     VkPipelineRenderingCreateInfo ri = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ncb, .pColorAttachmentFormats = cf,
         .depthAttachmentFormat = nr_fmt_depth(dsf) ? dsf : VK_FORMAT_UNDEFINED, .stencilAttachmentFormat = nr_fmt_stencil(dsf) ? dsf : VK_FORMAT_UNDEFINED };
     VkGraphicsPipelineCreateInfo gi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = nst, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-        .pTessellationState = pr->sh[3] ? &ts : NULL, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &bs, .pDynamicState = &dy, .layout = pr->pl };
+        .pTessellationState = sh[3] ? &ts : NULL, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &bs, .pDynamicState = &dy, .layout = pr->pl };
     if (nr_rp_on()) {   // render passes in place of dynamic rendering (nr_rp.c): made against the compatible pass of the same shape
         uint32_t kc[8] = { 0 }; for (uint32_t i = 0; i < ncb; i++) kc[i] = (uint32_t)cf[i];
         gi.pNext = NULL; gi.subpass = 0; gi.renderPass = nr_rp_compat(kc, ncb, (uint32_t)dsf, (uint32_t)ms.rasterizationSamples);
         if (!gi.renderPass) return VK_NULL_HANDLE; }
-    pthread_once(&g_pc_once, pcache_open);
-    if (g_nbad && bad_pipe(vs->hex, pr->sh[1] ? pr->sh[1]->hex : NULL)) return VK_NULL_HANDLE;
-    t_bv = vs->hex; t_bf = pr->sh[1] ? pr->sh[1]->hex : NULL; int busy = busy_enter(t_bv, t_bf);
-    VkPipelineCache pc = g_pcache;   // (vk_quirks.h Q_PCACHE_GAPS_OFF, PowerVR: a pipeline with a colour gap made without the cache, its driver crashes otherwise; the older engine's rule,
+    if (form == BP_NOOPT) gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    t_bv = pr->sh[0]->hex; t_bf = pr->sh[1] ? pr->sh[1]->hex : NULL; int busy = busy_enter(t_bv, t_bf);
+    VkPipelineCache pc = form == BP_NOOPT ? VK_NULL_HANDLE : g_pcache;   // (vk_quirks.h Q_PCACHE_GAPS_OFF, PowerVR: a pipeline with a colour gap made without the cache, its driver crashes otherwise; the older engine's rule,
     //   here with dynamic rendering too, which this renderer uses on PowerVR: Galar #431, BXM-8-256, PVRSRVSubAllocDeviceMemMIW from pso_make. DM_VK_PCACHE_GAPS_OFF decides)
     { static int gaps = -1; if (gaps < 0) { const char *e = getenv("DM_VK_PCACHE_GAPS_OFF"); gaps = nr_qnote(Q_PCACHE_GAPS_OFF, e ? atoi(e) != 0 : nr_q(Q_PCACHE_GAPS_OFF), e != NULL); }
       if (gaps && pc) for (uint32_t i = 0; i < ncb; i++) if (!cf[i]) { pc = VK_NULL_HANDLE; break; } }
     VkPipeline p = VK_NULL_HANDLE; VkResult r = nrv.vkCreateGraphicsPipelines(N.dev, pc, 1, &gi, NULL, &p);
     t_bv = t_bf = NULL; busy_leave(busy);
-    if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, pr->sh[1] ? pr->sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
+    if (r) { NLOG("[RED] pipeline (vertex %s, fragment %s) not made (%d)", vs->hex, sh[1] ? sh[1]->hex : "-", r); return VK_NULL_HANDLE; }
+    if (form) bad_made(vs->hex, sh[1] ? sh[1]->hex : NULL, form);
     return p;
 }
 typedef struct pent { nr_pkey k; VkPipeline p; int pending; struct pent *next; uint64_t last; } pent;   // (pending: a worker is making it, async_push; last: pso_lru.h's stamp, the cap)
@@ -1474,9 +1493,11 @@ VkPipeline nr_cpso_get(nr_prog *pr) {
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = pr->sh[5]->mod, .pName = "main" } };
     pthread_once(&g_pc_once, pcache_open);
     uint64_t t0 = pso_clock();
-    if (g_nbad && bad_pipe(pr->sh[5]->hex, NULL)) { pso_count(t0); return VK_NULL_HANDLE; }
+    int form = bad_form(pr->sh[5]->hex, NULL); if (form == BP_SKIP) { pso_count(t0); return VK_NULL_HANDLE; }
+    if (form) { nr_shader *p = shader_plain(pr->sh[5]); if (p) ci.stage.module = p->mod; if (form == BP_NOOPT) ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT; }
     t_bv = pr->sh[5]->hex; t_bf = NULL; int busy = busy_enter(t_bv, NULL);
-    if (nrv.vkCreateComputePipelines(N.dev, g_pcache, 1, &ci, NULL, &made)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); made = VK_NULL_HANDLE; }
+    if (nrv.vkCreateComputePipelines(N.dev, form == BP_NOOPT ? VK_NULL_HANDLE : g_pcache, 1, &ci, NULL, &made)) { NLOG("[RED] compute pipeline %s not made", pr->sh[5]->hex); made = VK_NULL_HANDLE; }
+    else if (form) bad_made(pr->sh[5]->hex, NULL, form);
     t_bv = NULL; busy_leave(busy);
     pso_count(t0);
     if (!made) return VK_NULL_HANDLE;
