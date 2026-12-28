@@ -211,17 +211,21 @@ fail:
 #endif
 }
 
-// The game freed the pool (after the GPU is done with it: the caller waited): its pages back as ordinary memory with the same content, in one step, then the
-// buffer and the GPU memory go
-void nr_pool_fd_del(const void *mem, uint64_t size, VkBuffer buf, VkDeviceMemory dm) {
+// The game freed the pool: its pages back as ordinary memory with the same content, in one step. 1: they are; 0: they stay mapped to the GPU memory, which must then be kept
+int nr_pool_fd_back(const void *mem, uint64_t size) {
 #ifdef __linux__
     uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)mem & ~(pg - 1), b = ((uintptr_t)mem + size + pg - 1) & ~(pg - 1); size_t n = b - a;
     void *c = pages_copy(a, n);
     if (c == MAP_FAILED) NLOG("[RED] memory pool %p: no memory to give its pages back (errno %d): left mapped to the GPU memory, which is kept", mem, errno);
     else { int s = pp_begin(a, n); pages_back(a, n, c); pp_end(s); }
-    nrv.vkDestroyBuffer(N.dev, buf, NULL);
-    if (c != MAP_FAILED) nrv.vkFreeMemory(N.dev, dm, NULL);
+    return c != MAP_FAILED;
 #else
-    (void)mem; (void)size; (void)buf; (void)dm;
+    (void)mem; (void)size; return 0;
 #endif
+}
+// (after the GPU is done with it: the caller waited) its pages back, then the buffer and the GPU memory go
+void nr_pool_fd_del(const void *mem, uint64_t size, VkBuffer buf, VkDeviceMemory dm) {
+    int back = nr_pool_fd_back(mem, size);
+    nrv.vkDestroyBuffer(N.dev, buf, NULL);
+    if (back) nrv.vkFreeMemory(N.dev, dm, NULL);
 }

@@ -5,6 +5,7 @@
 #include "game_profile.h"   // (DM_GAME_RENDER_COND)
 #include "vk_quirks.h"     // (Q_GPU_TIME_OFF: gputime_mode)
 #include <pthread.h>
+#include "nr_pool_late.h"
 #ifdef DM_GAME_RENDER_COND
 #define NR_RENDER_COND DM_GAME_RENDER_COND
 #else
@@ -367,6 +368,7 @@ static void bc_layer_setup(void) {
 }
 
 // ---------- Game memory pools ----------
+static uint64_t g_fence_next = 1, g_fence_done;   // (the submissions', below)
 enum { PK_IMPORT, PK_FD, PK_OWN };   // pool_ent.fd: imported host memory (the entry owns buffer + memory), nr_pool_fd.c's mapping, our own memory (g_own owns them)
 typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd; } pool_ent;   // fd: PK_*   // shift: base - the imported range's start
 static pool_ent *g_pools; static int g_npools, g_cpools;
@@ -575,6 +577,35 @@ void nr_pool_del(const void *mem) {
     pthread_mutex_unlock(&g_pmu);
     if (gone) nr_tex_pool_gone(gone, gsize);   // (after g_pmu: image making takes g_tmu, then g_pmu)
 }
+// The same without waiting for the GPU (nr_pool_late.h has the story). Two steps, as the game's thread holds gr's submission lock over the first only: the pool leaves
+//   the table, its images go; then, the lock given up, nr_pool_del_pages copies its pages and gives them back. 0: not this one, nr_pool_del as before: another route
+//   than the mapped driver memory (imported pages are the game's own, the GPU would read what it writes next), a result of a submission still to be written into it by
+//   the CPU at that submission's end (sub_done), or too much memory held back already
+static pool_late g_late = POOL_LATE_INIT; static __thread pool_ent t_late;
+static int pool_awaited(const uint8_t *base, uint64_t size);   // (below the submissions)
+static void late_gone(uint64_t b, uint64_t m) { nrv.vkDestroyBuffer(N.dev, (VkBuffer)(uintptr_t)b, NULL); if (m) nrv.vkFreeMemory(N.dev, (VkDeviceMemory)(uintptr_t)m, NULL); }
+int nr_pool_del_late(const void *mem) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_POOL_LATE"); on = !(e && !strcmp(e, "0")); NLOG("memory pools: %s", on ? "given back without waiting for the GPU (DM_NR_POOL_LATE=0: waits)" : "given back once the GPU is idle (DM_NR_POOL_LATE=0)"); }
+    if (!on || !N.dev || t_late.base) return 0;
+    int i = 0, ok = 0; pthread_mutex_lock(&g_pmu);
+    while (i < g_npools && g_pools[i].base != mem) i++;
+    if (i < g_npools && g_pools[i].fd == PK_FD && !pool_awaited(g_pools[i].base, g_pools[i].size) && pl_room(&g_late, g_pools[i].size)) {
+        t_late = g_pools[i]; ok = 1; __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
+        memmove(g_pools + i, g_pools + i + 1, (g_npools - i - 1) * sizeof *g_pools); g_npools--; }
+    pthread_mutex_unlock(&g_pmu);
+    if (ok) nr_tex_pool_gone(t_late.base, t_late.size);
+    return ok;
+}
+void nr_pool_del_pages(void) {
+    pool_ent e = t_late; if (!e.base) return; t_late.base = NULL;
+    uint64_t f = nr_next_fence(); int back = nr_pool_fd_back(e.base, e.size);
+    if (!pl_add(&g_late, (uint64_t)(uintptr_t)e.buf, back ? (uint64_t)(uintptr_t)e.mem : 0, e.size, f)) { nr_finish(); late_gone((uint64_t)(uintptr_t)e.buf, back ? (uint64_t)(uintptr_t)e.mem : 0); }   // (two threads took the last room)
+}
+void nr_pool_late_frame(void) {   // (once a frame, nr_tex.c nr_res_frame)
+    pl_tick(&g_late, __atomic_load_n(&g_fence_done, __ATOMIC_ACQUIRE), late_gone);
+    static uint64_t next = 1; pthread_mutex_lock(&g_late.mu); if (g_late.taken >= next) { NLOG("memory pools: %llu given back without waiting (%.1f MB, at most %.1f MB held back), %llu had no room", (unsigned long long)g_late.taken, g_late.bytes / 1048576.0, g_late.peak / 1048576.0, (unsigned long long)g_late.refused); next = g_late.taken < 512 ? 512 : g_late.taken * 2; }
+    pthread_mutex_unlock(&g_late.mu);
+}
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left) {
     uint64_t gen = __atomic_load_n(&g_pgen, __ATOMIC_ACQUIRE);
     if (t_plast.gen == gen && addr - t_plast.base < t_plast.size) { uint64_t o = addr - t_plast.base; *b = t_plast.buf; *off = t_plast.shift + o; if (left) *left = t_plast.size - o; return 1; }
@@ -592,7 +623,13 @@ int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *lef
 // ---------- Submissions ----------
 enum { NSUB = 4, CHUNK = 32u << 20 };
 static nr_sub g_subs[NSUB]; static int g_subi;
-static uint64_t g_fence_next = 1, g_fence_done;
+// Grown without giving the old list back (a few KB in all, it doubles): pool_awaited reads it on a loading thread, which must never find it freed
+static void cw_grow(nr_sub *s) { int c = s->capcw ? 2 * s->capcw : 64; nr_cpu_write *n = malloc((size_t)c * sizeof *n); if (!n) abort(); if (s->ncw) memcpy(n, s->cw, (size_t)s->ncw * sizeof *n); __atomic_store_n(&s->cw, n, __ATOMIC_RELEASE); s->capcw = c; }
+static int pool_awaited(const uint8_t *base, uint64_t size) {   // a submission not finished yet will write into it (nr_cpu_write_at_end)
+    for (int i = 0; i < NSUB; i++) { const nr_sub *s = &g_subs[i]; int n = __atomic_load_n(&s->ncw, __ATOMIC_ACQUIRE); const nr_cpu_write *w = __atomic_load_n(&s->cw, __ATOMIC_ACQUIRE);   // (the count first: a list is at least as long as any count read before it)
+        for (int k = 0; k < n; k++) if ((uint64_t)((const uint8_t *)w[k].ptr - base) < size) return 1; }
+    return 0;
+}
 static uint64_t g_pre_up;   // (texture bytes in the current set-up command buffer: nr_pre_uploaded)
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_nr_qmu = PTHREAD_MUTEX_INITIALIZER;
@@ -933,7 +970,7 @@ static void sub_done(nr_sub *s) {   // its fence passed: the CPU side of its eve
             if (q && s->rq) { if (!rvf) { rvf = 1; rt_fetch(s, &rv); } t = report_time(s, &rv, q, t); } if (t < g_rt_last) t = g_rt_last; g_rt_last = t;
             uint64_t r[2] = { type == 1 /* SAMPLES_PASSED */ ? 0xffffu : (type == 0 || type == 0x10) && !NR_RENDER_COND ? t : 0, t }; memcpy(w->ptr, r, 16); }
         else __atomic_store_n((uint32_t *)w->ptr, w->value, __ATOMIC_SEQ_CST); }
-    s->ncw = 0; s->busy = 0; if (s->value > g_fence_done) g_fence_done = s->value;
+    __atomic_store_n(&s->ncw, 0, __ATOMIC_RELEASE); s->busy = 0; if (s->value > g_fence_done) __atomic_store_n(&g_fence_done, s->value, __ATOMIC_RELEASE);
 }
 static int sub_poll(nr_sub *s, uint64_t timeout) {
     if (!s->busy) return 1;
@@ -1103,7 +1140,7 @@ uint64_t nr_sub_commit(void) {
     pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, s->fence); pthread_mutex_unlock(&g_nr_qmu);
     if (r) NLOG("[RED] vkQueueSubmit failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("the frame's submission", r);
     else if (gputime_mode() == 2) fence_time_push(s->frame);
-    s->value = g_fence_next++; s->busy = r ? 2 : 1; g_nr_sub = NULL;   // (2: the driver refused it (out of memory), so its fence never signals: the slot's next use waited
+    s->value = __atomic_fetch_add(&g_fence_next, 1, __ATOMIC_ACQ_REL); s->busy = r ? 2 : 1; g_nr_sub = NULL;   // (2: the driver refused it (out of memory), so its fence never signals: the slot's next use waited
                                                                         //   for it without end. Its CPU-side events still happen, sub_poll)
     if (!r && areset_on()) reset_queue(s);   // (a failed submit never signals its fence: reset at the next use instead)
     pthread_mutex_unlock(&g_smu);
@@ -1116,10 +1153,10 @@ int nr_wait(uint64_t fence, uint64_t timeout_ns) {
 }
 void nr_finish(void) { for (int i = 0; i < NSUB; i++) if (g_subs[i].busy) sub_poll(&g_subs[i], UINT64_MAX); }
 uint64_t nr_last_fence(void) { return g_fence_next - 1; }
-uint64_t nr_next_fence(void) { return g_fence_next; }
+uint64_t nr_next_fence(void) { return __atomic_load_n(&g_fence_next, __ATOMIC_ACQUIRE); }
 void nr_cpu_write_at_end(void *ptr, uint32_t mode, uint32_t value) {
     nr_sub *s = g_nr_sub; if (!s || !ptr) return;
-    if (s->ncw == s->capcw) { s->capcw = s->capcw ? 2 * s->capcw : 64; s->cw = realloc(s->cw, s->capcw * sizeof *s->cw); }
+    if (s->ncw == s->capcw) cw_grow(s);
     s->cw[s->ncw++] = (nr_cpu_write){ ptr, mode, value };
 }
 
