@@ -8,7 +8,7 @@
 > **Only Snapdragon (Adreno) and Exynos phones with an Xclipse GPU (2200, 1480 and newer) are supported.** Mali and PowerVR phones are not, and that includes older Exynos chips with a Mali GPU, MediaTek and Google Tensor. 1.2.0's engine was only played on a Snapdragon phone. If 1.1.16 runs well on your unsupported phone, stay on it: Android does not let you go back to an older version without uninstalling the app, which also removes its data. Export your save first if you try 1.2.0 anyway.
 
 > [!NOTE]
-> **Version 1.2.3** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). 1.1.16 was announced as the last release; 1.2.0 was an extra one on top of it, with a lot of work on speed, heat and crashes, and 1.2.1 adds a fix for online rooms and a new settings menu. 1.2.2 adds the **BUG CAPTURE** button. 1.2.3 removes coloured patches from shaded ground and rocks. There is no promise of more.
+> **Version 1.2.3** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). 1.1.16 was announced as the last release; 1.2.0 was an extra one on top of it, with a lot of work on speed, heat and crashes, and 1.2.1 adds a fix for online rooms and a new settings menu. 1.2.2 adds the **BUG CAPTURE** button. 1.2.3 removes coloured patches from shaded ground and rocks, and keeps the performance overlay clear of rounded screen corners. There is no promise of more.
 
 > [!IMPORTANT]
 > **No game files, code, shaders or keys are included.** You need your own copy of the game.
