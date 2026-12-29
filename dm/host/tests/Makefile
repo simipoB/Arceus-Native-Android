@@ -101,3 +101,9 @@ linux-thread: $(B)/t_condvar_linux $(B)/t_condvar_old_linux $(B)/t_svc_wake_linu
 	grep '^=' $(B)/svc_wake_noretake.txt | diff $(B)/svc_wake_after.eq -
 	diff $(B)/svc_wake_locked.eq $(B)/svc_wake_after.eq && echo "t_svc_wake: both wake paths give the same results"
 .PHONY: linux-thread
+# the phone's audio stuck (hle_audio.c on a fake AudioUnit): no gap in the game's buffers, one consumer at a time (Paldea #50)
+$(B)/t_audio_stall_linux: t_audio_stall.c ../hle_audio.c ../hle.h ../dm.h t_linux_prelude.h $(LGEN)/game_profile.h
+	$(LCC) -o $@ t_audio_stall.c
+linux-audio: $(B)/t_audio_stall_linux
+	$(B)/t_audio_stall_linux
+.PHONY: linux-audio

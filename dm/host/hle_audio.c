@@ -35,6 +35,8 @@ typedef struct {
     uint64_t st_calls, st_qsum, st_u0, st_ub0; uint32_t st_fmin, st_fmax;   // sound card callback statistics (read and written only on the callback thread)
     _Atomic uint64_t cb_n;             // device callbacks of this output (the watchdog's evidence that the device still plays it)
     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock)
+    _Atomic int dev_on, busy;          // dev_on: the device's callbacks may take from the queue (off: they play silence). busy: a consumer is inside pull (never two at once)
+    int job;                           // JOB_*: a thread is starting / stopping the AudioUnit without g_aos_lock (under g_aos_lock; job_wait before touching a->au)
     int stalled, retry_ms; uint64_t retry_at;   // the device stopped calling back (or would not start): the silent sink stands in and the watchdog retries the AudioUnit at retry_at, backing off
 } aout;
 
@@ -44,6 +46,7 @@ typedef struct {
 #define AOMAX 8
 static aout *g_aos[AOMAX];
 static pthread_mutex_t g_aos_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_aos_cv = PTHREAD_COND_INITIALIZER;   // a device job has ended (aout.job)
 static int g_suspended;
 static aout *ao(const void *g) { aout *a = objmap_get(g); if (!a) die("AudioOut %p was not created by the host", g); return a; }
 // the call site as "module+offset"; "host" when the host itself calls (in-process audio renderer)
@@ -92,7 +95,8 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
         gbuf *b = a->q[qh & (QMAX - 1)];
         // a buffer with no memory, an impossible size, or read past its end (Arceus #148: memcpy from a wild pointer on the audio thread, PanVK G720): silence for
         //   it, and it goes back to the game as played. (Not a check of the address range: the host's own renderer plays from host memory)
-        { int bad = (uintptr_t)b->ptr < 0x10000 || b->size > (64u << 20) || a->pos > b->size;
+        //   An address no process can have (bits 47-55; the top byte may be a heap tag) is a buffer the game has freed (Paldea #50)
+        { int bad = (uintptr_t)b->ptr < 0x10000 || ((uintptr_t)b->ptr & 0x00ff800000000000ull) || b->size > (64u << 20) || a->pos > b->size;
           if (bad) { static int said; if (!said++) LOG("[RED] audio: a buffer at %p (%llu bytes, at %llu) is not in the game's memory: played as silence", b->ptr, (unsigned long long)b->size, (unsigned long long)a->pos);
               uint64_t k0 = b->size > a->pos ? b->size - a->pos : 0; if (k0 > n) k0 = n; memset(dst, 0, k0); dst += k0; n -= k0; a->pos = b->size; goto done_buf; } }
         uint64_t k = b->size - a->pos; if (k > n) k = n;
@@ -116,6 +120,16 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
     }
 }
 
+// pull for one consumer at a time: a device callback that comes late, after the silent sink took over, must not take blocks beside it. Neither side waits (the callback is real-time):
+// the one that finds the other inside plays silence / skips its 5 ms
+static int pull_one(aout *a, uint8_t *dst, uint64_t n, int dev) {
+    if (atomic_exchange_explicit(&a->busy, 1, memory_order_seq_cst)) return 0;
+    int ok = !dev || atomic_load_explicit(&a->dev_on, memory_order_seq_cst);
+    if (ok) pull(a, dst, n);
+    atomic_store_explicit(&a->busy, 0, memory_order_release);
+    return ok;
+}
+
 static _Atomic uint64_t g_render_calls;   // Cumulative sound card callbacks (lifecycle verification: must keep growing after resume)
 uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_calls, memory_order_relaxed); }
 static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl) {
@@ -130,7 +144,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         if (++a->st_calls % 2000 == 0) { uint64_t un = atomic_load(&a->under_n), ubb = atomic_load(&a->under_b);
             LOG("audio #%d device callbacks %llu: %u–%u frames each, %.1f blocks queued on average at callback; in these 2000, %llu underruns, %.1f ms zero-padded", a->id, (unsigned long long)a->st_calls, a->st_fmin, a->st_fmax, a->st_qsum / 2000.0,
                 (unsigned long long)(un - a->st_u0), (ubb - a->st_ub0) / (2.0 * a->ch) / (RATE / 1000.0)); a->st_fmin = ~0u; a->st_fmax = 0; a->st_qsum = 0; a->st_u0 = un; a->st_ub0 = ubb; } }
-    pull(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
+    if (!pull_one(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize, 1)) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     { static int mute = -1; if (mute < 0) { const char *e = getenv("DM_AUDIO_MUTE"); mute = e && atoi(e); }   // diagnostic: the whole real-output path (AudioUnit callback pacing, background take-over) but with the output silenced (lifecycle tests on the Mac without noise)
       if (mute) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize); }
     return noErr;
@@ -170,24 +184,63 @@ static void *null_sink(void *p) {
     while (atomic_load_explicit(&a->null_run, memory_order_acquire)) {
         t += 5000000; uint64_t now = now_ns();
         if (t > now) usleep((useconds_t)((t - now) / 1000)); else if (now - t > 100000000) t = now;
-        pull(a, scratch, bytes);
+        pull_one(a, scratch, bytes, 0);
     }
     return NULL;
 }
 // Backend changes; callers hold g_aos_lock. pull() takes no lock, so joining a sink under it cannot deadlock
 static void null_start(aout *a) { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); a->backend = BK_NULL; }
 static void null_stop(aout *a) { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); a->backend = BK_NONE; }
+// The device is started and stopped on a thread of its own, without g_aos_lock: with the phone's audio stuck, AAudio's pause blocked for a second and more per output, and the lock with it.
+// Nothing took the game's buffers meanwhile, the game gave the output up after 3 s and opened another, and the silent sink that came at last read buffers already freed (Paldea #50, Galaxy S24+).
+// So the silent sink runs from the moment the stall is seen, through the stop and through every restart, until the device really plays
+enum { JOB_NONE, JOB_STOP, JOB_START };
+static void job_wait(aout *a) { while (a->job) pthread_cond_wait(&g_aos_cv, &g_aos_lock); }   // (callers hold g_aos_lock; it is free while waiting)
+static void retry_later(aout *a, uint64_t now) {
+    a->stalled = 1; a->retry_ms = a->retry_ms ? (a->retry_ms < 8000 ? a->retry_ms * 2 : 8000) : 1000; a->retry_at = now + (uint64_t)a->retry_ms * 1000000;
+}
+static void *dev_job(void *p) {
+    aout *a = p;
+    pthread_mutex_lock(&g_aos_lock); int start = a->job == JOB_START; pthread_mutex_unlock(&g_aos_lock);
+    OSStatus st = start ? AudioOutputUnitStart(a->au) : AudioOutputUnitStop(a->au);
+    pthread_mutex_lock(&g_aos_lock);
+    if (start) {
+        if (a->backend != BK_NULL || g_suspended) {   // (stopped or sent to the background meanwhile)
+            if (!st) { pthread_mutex_unlock(&g_aos_lock); AudioOutputUnitStop(a->au); pthread_mutex_lock(&g_aos_lock); }
+        } else if (st) retry_later(a, now_ns());
+        else {
+            null_stop(a);
+            a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_relaxed); a->wd_t = now_ns();
+            a->backend = BK_AU; a->stalled = 0; atomic_store_explicit(&a->dev_on, 1, memory_order_seq_cst);
+            LOG("audio #%d: AudioUnit restarted", a->id);
+        }
+    }
+    a->job = JOB_NONE; pthread_cond_broadcast(&g_aos_cv);   // (a may be freed once the lock is let go)
+    pthread_mutex_unlock(&g_aos_lock);
+    return NULL;
+}
+static void job_go(aout *a, int job) {   // (callers hold g_aos_lock, no job running)
+    pthread_t t; a->job = job;
+    if (!pthread_create(&t, NULL, dev_job, a)) { pthread_detach(t); return; }
+    a->job = JOB_NONE; if (job == JOB_START) retry_later(a, now_ns());   // (a unit left running only plays silence: dev_on is off)
+}
+// From the device to the silent sink without a gap: the sink first, then the stop
+static void au_to_null(aout *a) { atomic_store_explicit(&a->dev_on, 0, memory_order_seq_cst); null_start(a); job_go(a, JOB_STOP); }
 static void backend_stop(aout *a) {
-    if (a->backend == BK_AU) { AudioOutputUnitStop(a->au); a->backend = BK_NONE; }
-    else if (a->backend == BK_NULL) null_stop(a);
+    if (a->backend == BK_AU) {
+        atomic_store_explicit(&a->dev_on, 0, memory_order_seq_cst); a->backend = BK_NONE;
+        while (atomic_load_explicit(&a->busy, memory_order_seq_cst)) usleep(100);   // a callback inside pull: the buffers are the game's again once Stop returns
+        job_go(a, JOB_STOP); job_wait(a);
+    } else if (a->backend == BK_NULL) null_stop(a);
 }
 static int real_audio(void) { const char *e = getenv("DM_AUDIO"); return e ? atoi(e) != 0 : TARGET_OS_IPHONE; }
-// Start the AudioUnit of an output whose backend is BK_NONE (callers hold g_aos_lock). When the device refuses (the session is held by a call, or is being reset), the silent sink stands in and the watchdog retries
+// Start the AudioUnit of an output whose backend is BK_NONE and that has no job running (callers hold g_aos_lock). When the device refuses (the session is held by a call, or is being reset), the silent sink stands in and the watchdog retries
 static void au_go(aout *a, uint64_t now) {
+    atomic_store_explicit(&a->dev_on, 1, memory_order_seq_cst);
     OSStatus st = a->au ? AudioOutputUnitStart(a->au) : -1;
     a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_relaxed); a->wd_t = now;
     if (!st) { a->backend = BK_AU; a->stalled = 0; return; }
-    null_start(a);
+    atomic_store_explicit(&a->dev_on, 0, memory_order_seq_cst); null_start(a);
     if (!a->stalled) { a->stalled = 1; a->retry_ms = 1000; LOG("[RED] audio #%d: the AudioUnit did not start (status %d): the silent sink stands in, retrying", a->id, (int)st); }
     else if (a->retry_ms < 8000) a->retry_ms *= 2;
     a->retry_at = now + (uint64_t)a->retry_ms * 1000000;
@@ -199,8 +252,9 @@ enum { WD_TICK_MS = 50, WD_STALL_MS = 200 };
 static void *au_watchdog(void *p) {
     (void)p; uint64_t last = now_ns();
     for (;;) {
-        usleep(WD_TICK_MS * 1000); uint64_t t = now_ns(), gap = t - last; last = t;
+        usleep(WD_TICK_MS * 1000);
         pthread_mutex_lock(&g_aos_lock);
+        uint64_t t = now_ns(), gap = t - last; last = t;   // (read under the lock: a start on another thread sets wd_t, and a time later than t would look like an endless stall)
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i]; if (!a || !a->au) continue;
             uint64_t n = atomic_load_explicit(&a->cb_n, memory_order_relaxed);
@@ -209,13 +263,9 @@ static void *au_watchdog(void *p) {
                 a->wd_n = n; a->wd_t = t;
             } else if (t - a->wd_t > WD_STALL_MS * 1000000ull) {
                 LOG("[RED] audio #%d: the device has not called back for %.0f ms while playing: the silent sink stands in, retrying the AudioUnit", a->id, (t - a->wd_t) / 1e6);
-                AudioOutputUnitStop(a->au); a->backend = BK_NONE; null_start(a);
-                a->stalled = 1; a->retry_ms = a->retry_ms ? (a->retry_ms < 8000 ? a->retry_ms * 2 : 8000) : 1000; a->retry_at = t + (uint64_t)a->retry_ms * 1000000;
+                au_to_null(a); retry_later(a, t);
             }
-            if (a->stalled && a->backend == BK_NULL && !g_suspended && t >= a->retry_at) {
-                null_stop(a); au_go(a, t);
-                if (a->backend == BK_AU) LOG("audio #%d: AudioUnit restarted", a->id);
-            }
+            if (a->stalled && a->backend == BK_NULL && !g_suspended && !a->job && t >= a->retry_at) job_go(a, JOB_START);
         }
         pthread_mutex_unlock(&g_aos_lock);
     }
@@ -267,7 +317,7 @@ HLE_FORCE_BIG("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOut
           Result, h_au_OpenDef0, void *g, const uint8_t *param) { return au_open_at(g, NULL, NULL, param, HLE_CALLER()); }
 static Result au_start_at(void *g, void *lr) {
     aout *a = ao(g);
-    pthread_mutex_lock(&g_aos_lock);
+    pthread_mutex_lock(&g_aos_lock); job_wait(a);
     int was = atomic_exchange_explicit(&a->state, STATE_STARTED, memory_order_acq_rel);
     au_note(a, was == STATE_STARTED ? "Start (already playing)" : g_suspended ? "Start (app in the background: the silent sink takes over for now)" : "Start", lr);
     if (was != STATE_STARTED) {
@@ -294,7 +344,7 @@ static void au_close(void *g, void *lr) {
     atomic_store_explicit(&a->notify_run, 0, memory_order_release);
     dispatch_semaphore_signal(a->notify_sem);
     pthread_join(a->notify_th, NULL);
-    pthread_mutex_lock(&g_aos_lock);
+    pthread_mutex_lock(&g_aos_lock); job_wait(a);
     for (int i = 0; i < AOMAX; i++) if (g_aos[i] == a) g_aos[i] = NULL;
     pthread_mutex_unlock(&g_aos_lock);
     if (a->au) { AudioUnitUninitialize(a->au); AudioComponentInstanceDispose(a->au); }
@@ -362,17 +412,17 @@ void *dm_pcmout_released(void *k) { return h_au_Released(k); }
 void dm_audio_suspend(int on) {
     pthread_mutex_lock(&g_aos_lock);
     if (g_suspended != on) {
-        g_suspended = on; int failed = 0;
+        g_suspended = on;
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i];
             if (!a || !a->au) continue;
             // While suspended the silent sink consumes in real time instead: otherwise buffers are no longer released, the FMOD output thread waits forever and the game's audio pacing stalls (same for an incoming call interruption)
-            if (on) { if (a->backend == BK_AU) { AudioOutputUnitStop(a->au); null_start(a); } }
+            if (on) { if (a->backend == BK_AU) au_to_null(a); }
             else if (a->backend == BK_NULL) {
                 // The session may still be held by someone else (back in the game with a call not yet hung up): not fatal, the silent sink keeps covering and the watchdog retries
-                null_stop(a); a->stalled = 0; au_go(a, now_ns()); failed |= a->backend != BK_AU; }
+                a->stalled = 1; a->retry_ms = 0; a->retry_at = now_ns(); if (!a->job) job_go(a, JOB_START); }
         }
-        LOG("audio %s", on ? "suspended (background / interruption)" : failed ? "resumed, an AudioUnit still refuses to start (retrying)" : "resumed (foreground / interruption ended)");
+        LOG("audio %s", on ? "suspended (background / interruption)" : "resumed (foreground / interruption ended)");
     }
     pthread_mutex_unlock(&g_aos_lock);
 }
@@ -380,9 +430,10 @@ void dm_audio_suspend(int on) {
 void dm_audio_reset(void) {
     pthread_mutex_lock(&g_aos_lock);
     for (int i = 0; i < AOMAX; i++) {
-        aout *a = g_aos[i]; if (!a || !a->au) continue;
+        aout *a = g_aos[i]; if (!a) continue;
+        job_wait(a); if (g_aos[i] != a || !a->au) continue;   // (closed while waiting)
         int playing = a->backend == BK_AU;
-        if (playing) { AudioOutputUnitStop(a->au); a->backend = BK_NONE; }
+        if (playing) { atomic_store_explicit(&a->dev_on, 0, memory_order_seq_cst); AudioOutputUnitStop(a->au); a->backend = BK_NONE; }
         AudioUnitUninitialize(a->au); AudioComponentInstanceDispose(a->au);
         OSStatus st = au_create(a);
         if (st) LOG("[RED] audio #%d: no AudioUnit after the media services reset (status %d): this output stays silent", a->id, (int)st);
