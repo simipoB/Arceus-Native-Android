@@ -849,6 +849,22 @@ static int arc_gpu_pool(module_t *m, unsigned pool_mb, int64_t p0, int64_t p1) {
     LOG("%s: GPU memory for the bigger render size: render-target pool %u MB (was 250), GFX2 heap %u MB (was 800)", m->name, pool_mb, 800 + pool_mb - 250);
     return 1;
 }
+// The targets the game makes at a fixed half or quarter of 1080p, whatever the render size: the half-size light buffers and the depth / stencil copy under them
+//   (960x540), the quarter-size depth and ambient occlusion (480x270), and the depth copy into the quarter one (its destination's size). Every place in the renderer's
+//   code that names those sizes. With another render size they must move with it: at 720p the lights were drawn in the top left 640x360 of a 960x540 buffer whose
+//   depth and stencil were filled over the whole of it, so a second, 1.5 times bigger cut-out of the player and of animals was lit beside them (#131, "the
+//   character separates and forms a mirror"); at 1440p and at the screen's own shape the buffers were too small for what is drawn in them. put 0: only check
+static int arc_parts(module_t *m, uint32_t W, uint32_t H, int put, int64_t p0, int64_t p1) {
+    static const struct { uint64_t off; uint32_t orig; int div, h; } P[] = {
+    { 0x29f0864, 0x52807808u, 2, 0 }, { 0x29f0868, 0x52804389u, 2, 1 }, { 0x29f18f4, 0x52807808u, 2, 0 }, { 0x29f18f8, 0x52804389u, 2, 1 },
+    { 0x29f2f1c, 0x52807808u, 2, 0 }, { 0x29f2f20, 0x52804389u, 2, 1 }, { 0x29f37a8, 0x52807808u, 2, 0 }, { 0x29f37ac, 0x52804389u, 2, 1 },
+    { 0x29e1a84, 0x52807809u, 2, 0 }, { 0x29e1a88, 0x5280438au, 2, 1 }, { 0x29f0d44, 0x52803c08u, 4, 0 }, { 0x29f0d48, 0x528021c9u, 4, 1 },
+    { 0x29f51fc, 0x52803c08u, 4, 0 }, { 0x29f5200, 0x528021c9u, 4, 1 }, { 0x29fbdb0, 0xd2803c08u, 4, 0 }, { 0x29fbdb4, 0xf2c021c8u, 4, 1 } };
+    for (unsigned i = 0; i < sizeof P / sizeof *P; i++) { uint32_t w; memcpy(&w, m->base + P[i].off, 4);
+        if (!put && (P[i].off + 4 > m->text_end || w != P[i].orig || overlaps_rewrite(m, P[i].off, 4, p0, p1))) { LOG("[RED] %s: the half and quarter size targets' code differs at +%#llx", m->name, (unsigned long long)P[i].off); return 0; }
+        if (put) { w = (P[i].orig & ~(0xffffu << 5)) | ((P[i].h ? H : W) / (uint32_t)P[i].div) << 5; memcpy(m->base + P[i].off, &w, 4); } }
+    return (int)(sizeof P / sizeof *P);
+}
 // 1440p for Legends: Arceus 1.1.1 (DM_ARC_RES=1440, the menu's Graphics → Resolution; off by default): the game's TV-mode render size, 1920x1080, becomes
 //   2560x1440 at the five places it is set (after Fl4sh's "2560x1440" mod for 1.1.1): sharper, and heavier on the GPU. Handheld mode keeps its own 720p.
 //   Each word is checked first (MOV / MOVK of 0x780 or 0x438 into the register the game uses); a build or code that differs is left alone
@@ -864,10 +880,11 @@ static int arc_res(module_t *m, int64_t p0, int64_t p1) {
         { 0x29e99e8, 0xf2c0f008u, 0 }, { 0x29e99f4, 0xf2c08708u, 1 } };
     for (unsigned i = 0; i < sizeof R / sizeof *R; i++) { uint32_t w; memcpy(&w, m->base + R[i].off, 4);
         if (R[i].off + 4 > m->text_end || w != R[i].orig || overlaps_rewrite(m, R[i].off, 4, p0, p1)) { LOG("[RED] %s: %dp not applied (Legends: Arceus 1.1.1's render size code differs at +%#llx)", m->name, res, (unsigned long long)R[i].off); return 0; } }
+    if (!arc_parts(m, W, H, 0, p0, p1)) { LOG("[RED] %s: %dp not applied", m->name, res); return 0; }
     for (unsigned i = 0; i < sizeof R / sizeof *R; i++) { uint32_t w = (R[i].orig & ~(0xffffu << 5)) | (R[i].h ? H : W) << 5; memcpy(m->base + R[i].off, &w, 4); }
-    int g = res == 1440 ? arc_gpu_pool(m, 400, p0, p1) : 1;
-    LOG("%s: resolution: the TV-mode render size is %ux%u (DM_ARC_RES)%s", m->name, W, H, res != 1440 ? "" : g ? "; render-target pool 400 MB (was 250), GFX2 heap +150 MB" : "; [RED] the GPU memory sizes differ: left as they are");
-    return (int)(sizeof R / sizeof *R);
+    int np = arc_parts(m, W, H, 1, p0, p1), g = res == 1440 ? arc_gpu_pool(m, 440, p0, p1) : 1;   // (440: 400 held the full-size targets on the S25+; the half-size ones now grow too, about 15 MB)
+    LOG("%s: resolution: the TV-mode render size is %ux%u, its half and quarter size targets with it (DM_ARC_RES)%s", m->name, W, H, res != 1440 ? "" : g ? "; render-target pool 440 MB (was 250), GFX2 heap +190 MB" : "; [RED] the GPU memory sizes differ: left as they are");
+    return (int)(sizeof R / sizeof *R) + np;
 }
 // True aspect ratio for Legends: Arceus 1.1.1 (experimental, DM_WIDE_RENDER=1 with Widescreen): the game renders at the screen's own shape instead of 16:9 stretched to
 //   it. The render widths arc_res moves for 1440p: the five TV-mode 1920s (MOV W8 / W9, #0x780, and the MOVK X8, #0x780, LSL #32 of the pair at +0x29e99e4) become
@@ -879,15 +896,17 @@ static int arc_wide_render(module_t *m, int64_t p0, int64_t p1) {
     if (!e || atoi(e) <= 0 || !a || strcmp(a, "wide")) return 0;
     double ratio = r ? atof(r) : 0; if (ratio < 16.0 / 9.0 + 0.01) return 0;
     if (ratio > 2.4) ratio = 2.4;
-    uint32_t w1080 = (uint32_t)(1080 * ratio / 2 + 0.5) * 2, w720 = (uint32_t)(720 * ratio / 2 + 0.5) * 2;
+    uint32_t w1080 = (uint32_t)(1080 * ratio / 4 + 0.5) * 4, w720 = (uint32_t)(720 * ratio / 2 + 0.5) * 2;
     static const struct { uint64_t off; uint32_t orig; int tv; } S[] = {
         { 0x29f0650, 0x5280f008u, 1 }, { 0x29f0410, 0x5280f008u, 1 }, { 0x2b9a5fc, 0x5280f008u, 1 }, { 0x277bd44, 0x5280f009u, 1 }, { 0x29e99e8, 0xf2c0f008u, 1 }, { 0x29e99e4, 0xd280a008u, 0 } };
     for (unsigned i = 0; i < sizeof S / sizeof *S; i++) { uint32_t w; memcpy(&w, m->base + S[i].off, 4);
         if (S[i].off + 4 > m->text_end || w != S[i].orig || overlaps_rewrite(m, S[i].off, 4, p0, p1)) { LOG("[RED] %s: true aspect ratio not applied (the render size code differs at +%#llx, or 1440p is on)", m->name, (unsigned long long)S[i].off); return 0; } }
+    if (!arc_parts(m, w1080, 1080, 0, p0, p1)) { LOG("[RED] %s: true aspect ratio not applied", m->name); return 0; }
     for (unsigned i = 0; i < sizeof S / sizeof *S; i++) { uint32_t w = (S[i].orig & ~(0xffffu << 5)) | (S[i].tv ? w1080 : w720) << 5; memcpy(m->base + S[i].off, &w, 4); }
+    int np = arc_parts(m, w1080, 1080, 1, p0, p1);
     arc_gpu_pool(m, (unsigned)(250.0 * w1080 / 1920.0 + 0.999), p0, p1);   // (the render targets grow with the width)
     LOG("%s: true aspect ratio for Legends: Arceus 1.1.1: the game renders %ux1080 in TV mode, %ux720 handheld (screen %.4f), instead of 16:9 stretched", m->name, w1080, w720, ratio);
-    return (int)(sizeof S / sizeof *S);
+    return (int)(sizeof S / sizeof *S) + np;
 }
 // Crash #3 (Legends: Arceus 1.1.1, on by default; DM_ARC_POOL_RETRY=0 leaves it out): the CPU-mapped buffer allocator's function at main+0x2a8d6ec (vtable main+0x4185e58
 //   slot +0x28) looks a block up on its list (bl find main+0x2a919bc at +0x2a8d714, x0 = list, x1 / x2 its arguments). When that fails it flushes the list (main+0x2a92624)
