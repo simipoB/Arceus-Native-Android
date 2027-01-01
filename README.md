@@ -8,7 +8,7 @@
 > **Only Snapdragon (Adreno) and Exynos phones with an Xclipse GPU (2200, 1480 and newer) are supported.** Mali and PowerVR phones are not, and that includes older Exynos chips with a Mali GPU, MediaTek and Google Tensor. 1.2.0's engine was only played on a Snapdragon phone. If 1.1.16 runs well on your unsupported phone, stay on it: Android does not let you go back to an older version without uninstalling the app, which also removes its data. Export your save first if you try 1.2.0 anyway.
 
 > [!NOTE]
-> **Version 1.2.5** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). 1.1.16 was announced as the last release; 1.2.0 was an extra one on top of it, with a lot of work on speed, heat and crashes, and 1.2.1 adds a fix for online rooms and a new settings menu. 1.2.2 adds the **BUG CAPTURE** button. 1.2.3 removes coloured patches from shaded ground and rocks, and keeps the performance overlay clear of rounded screen corners. 1.2.4 keeps the game running when the phone's audio gets stuck and tries graphics that crashed the driver again in a simpler form before leaving them out. 1.2.5 puts effects such as Flame Wheel, mist and glow back in the right place with Resolution set to 720p or 1440p. **It is the final version: no more updates are planned.**
+> **Version 1.2.6** is current: [download it](https://github.com/simipoB/Arceus-Native-Android/releases/latest). 1.1.16 was announced as the last release; 1.2.0 was an extra one on top of it, with a lot of work on speed, heat and crashes, and 1.2.1 adds a fix for online rooms and a new settings menu. 1.2.2 adds the **BUG CAPTURE** button. 1.2.3 removes coloured patches from shaded ground and rocks, and keeps the performance overlay clear of rounded screen corners. 1.2.4 keeps the game running when the phone's audio gets stuck and tries graphics that crashed the driver again in a simpler form before leaving them out. 1.2.5 puts effects such as Flame Wheel, mist and glow back in the right place with Resolution set to 720p or 1440p. 1.2.6 brings over the fixes made for Paldea Native since then (picture faults, 60 fps, memory, Exynos, Mali and PowerVR) and makes playing with friends simpler: **Play together** in ☰ → Online. **It is the final version: no more updates are planned.**
 
 > [!IMPORTANT]
 > **No game files, code, shaders or keys are included.** You need your own copy of the game.
@@ -54,6 +54,8 @@ Any other build shows "Unofficial build". The in-app updater only installs build
 - **Save backups while you play:** a copy every 20 minutes once the game has saved, on top of the one made at each start.
 - **New control settings:** invert camera, vibration strength, aiming and gyro sensitivity. The touch stick follows the finger properly on 1440p screens.
 - **Exynos (Xclipse):** a fix for a graphics hang. We have no such phone, so it is untested.
+- **60 fps comes back** (1.2.6) about a second after a hitch or a loading screen, and the automatic resolution goes back up after a heavy scene or a warm phone.
+- **Play together** (1.2.6, ☰ → Online): one tap makes a room, and friends join with its code. You see who is there, write short messages, and keep your place when the connection drops for a moment.
 
 Each version's full notes are on the [releases page](https://github.com/simipoB/Arceus-Native-Android/releases).
 
@@ -106,7 +108,7 @@ Settings marked "next start" are applied the next time the game starts. ☰ → 
 | | Steady picture | Off, On (spots that flicker every frame are held steady) |
 | Controls | | Button layout, remapping, rumble, stick and camera sensitivity, touch camera (look, drag or stick), invert camera, gyro aiming, aiming sensitivity, vibration strength, touch gestures, menu taps, edge-run, ride button, fixed or floating sticks, L3 / R3, vibrate on press, touch control size, opacity and position |
 | Mods, Cheats, Saves | | See [Mods and cheats](#mods-and-cheats); save export / import |
-| Online | Local play | Off, On, a friend's VPN address and online play in rooms on a room server (see [Local play](#local-play)) |
+| Online | Local play | Off, On, a friend's VPN address, and **Play together**: rooms for players anywhere (see [Local play](#local-play)) |
 | System | | Language, pause or keep playing in the background, graphics driver, debug report, About (version, official / unofficial build, Updates) |
 
 **Auto** rates your phone's CPU, GPU and memory and picks settings to match. While you play, it keeps the frame rate steady and the phone cool. The menu shows what Auto picked. Your own choices always take priority.
@@ -125,12 +127,12 @@ Choose the package's `.zip` in that menu; the app ships and downloads none. A pa
 Link trades work as on a Switch, with:
 
 - **Phones on the same Wi-Fi:** turn on ☰ → Online → **Local play** on each phone, then use the game's own local play menus. The phones find each other by themselves.
-- **Friends anywhere, over a VPN (free, no server):** install a VPN app such as [Tailscale](https://tailscale.com) on each phone and sign in to the same network (the free plan is enough). In ☰ → Online → **Play with friends over a VPN**, enter your friend's address as the VPN app shows it (like `100.101.102.103`); they enter yours. Restart the game, then play as on the same Wi-Fi.
-- **Players anywhere, online (free):** in ☰ → Online → **Online play**, enter a room server's address and restart the game once. Then **Find rooms** lists the open rooms for this game, or **Make a room** (with a password if you like) and give your friends its code. In a room, use the game's own local link options: the others in the room are the players nearby. Works on mobile data too. Anyone can host the server for free on Cloudflare in about 5 minutes ([how](dm/server/cloudflare/README.md)), or on a PC ([dm/server](dm/server/README.md)).
+- **Friends anywhere, over a VPN (free, no server):** install a VPN app such as [Tailscale](https://tailscale.com) on each phone and sign in to the same network (the free plan is enough). In ☰ → Online → **Play with friends over a VPN**, enter your friend's address as the VPN app shows it (like `100.101.102.103`); they enter yours. Then play as on the same Wi-Fi.
+- **Players anywhere, online (free):** in ☰ → Online → **Play together**, tap **Make a room** and send your friends the invitation; they enter its code under **Join with a code**. In the room, trade at the village's trading post as usual, with someone nearby: the others in the room are the players nearby. It uses the project's free room server unless you set your own; **Find rooms** lists the open rooms for this game. Works on mobile data too. Anyone can host the server for free on Cloudflare in about 5 minutes ([how](dm/server/cloudflare/README.md)), or on a PC ([dm/server](dm/server/README.md)).
 
 Good to know:
 
-- Everyone needs the same game version, and the same app version (versions from 12-17 on use a new local play protocol and don't see older ones).
+- Everyone needs the same game version, and best the same app version (versions from 12-17 on use a new local play protocol and don't see older ones).
 - Mods and cheats stay on in local play if you have them on: it's up to you. Play with the same mods as the others (or none): different game data can desync or crash a link battle, trade or raid.
 - Local play uses Wi-Fi or the VPN, never mobile data on its own. Online play works on any connection.
 - Anyone on the same Wi-Fi or VPN network can see your game's room, as a Switch nearby could; the game's own link codes and passwords decide who joins. A listed online room can be joined by anyone using the same server: give it a password, or make it **Code only**, to keep it to your friends. Play with people you know: their game sends data that yours reads.
