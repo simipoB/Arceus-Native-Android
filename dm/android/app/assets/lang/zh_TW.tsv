@@ -925,3 +925,61 @@ Recording 10 seconds in a moment: keep playing where the problem shows.	馬上�
 The recording stopped early: %s	記錄提前停止：%s
 BUG CAPTURE button	BUG CAPTURE 按鈕
 On: at the top right of the game, one tap records a bug	開：顯示在遊戲右上角，點一下即可記錄問題
+Auto: on when you open Link Play. Trades and link battles with phones on the same Wi-Fi.	自動：開啟遊戲的連線功能時啟用。可與同一 Wi-Fi 下的手機交換和對戰。
+Plays with ZA Recomp on PC too (Pokémon Legends: Z-A 2.0.2): on the same Wi-Fi, Link Play > Nearby Players finds each other. Over a VPN, enter the PC's VPN address below; nothing needs setting on the PC.	也能與 PC 上的 ZA Recomp 連線（寶可夢傳說 Z-A 2.0.2）：在同一 Wi-Fi 下，透過「連線遊玩」>「附近的玩家」即可找到對方。使用 VPN 時，在下方輸入 PC 的 VPN 位址；PC 端不需設定。
+%d of %d players	%d / %d 名玩家
+%s is not in the session any more.	%s 已不在連線中。
+%s joined the room	%s 加入了房間
+%s was removed.	已移除 %s。
+%s: other mods or cheats than yours	%s：模組或作弊碼與你不同
+A short notice when someone in the room writes or joins.	房間裡有人發言或加入時顯示簡短提示。
+Auto: starts when you press Y (the Y-Comm) and stops 10 minutes after you last used it. For a Max Raid's Invite Others, press Y once before, or choose On.	自動：按 Y（Y-Comm）時啟動，最後一次使用 10 分鐘後停止。極巨團體戰要「邀請其他人」時，請先按一次 Y，或選擇「開啟」。
+Games open now	目前開放的遊戲
+In the game	在遊戲中
+Invite	邀請
+Join from inside the game: Link Play, then Nearby Players.	在遊戲中加入：「連線遊玩」>「附近的玩家」。
+Join from inside the game: open the Y-Comm (Y).	在遊戲中加入：開啟 Y-Comm（Y）。
+Join from inside the game: talk to Simona at the Trading Post.	在遊戲中加入：與村裡交換所的負責人對話。
+Link battles and trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.	透過房間伺服器，與任何地方的玩家進行連線對戰和交換。完全免費：幾分鐘就能在 Cloudflare 上架設自己的伺服器（專案的 dm/server 資料夾裡有說明），也可以用朋友的。行動數據也能用。
+Trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.	透過房間伺服器，與任何地方的玩家進行交換。完全免費：幾分鐘就能在 Cloudflare 上架設自己的伺服器（專案的 dm/server 資料夾裡有說明），也可以用朋友的。行動數據也能用。
+Link session	連線工作階段
+Your link session	你的連線工作階段
+Local play is off (above): turn it on, or the game won't see the room.	本地連線已關閉（見上方）：請開啟，否則遊戲看不到房間。
+Make a room with a name or password	建立有名稱或密碼的房間
+Max Raid: one player picks Invite Others at the den; the others press Y and pick the raid from the list.	極巨團體戰：一名玩家在巢穴選擇「邀請其他人」，其他人按 Y 並從清單中選擇該團體戰。
+Messages	訊息
+Nobody else is here yet: send the invitation to your friends.	還沒有其他人：把邀請傳給朋友吧。
+Not sent: no connection to the room.	未送出：沒有連線到房間。
+On: trades and link battles with phones on the same Wi-Fi.	開啟：可與同一 Wi-Fi 下的手機交換和對戰。
+On: trades with phones on the same Wi-Fi.	開啟：可與同一 Wi-Fi 下的手機交換。
+One moment	稍等
+Online play starts with the next start of the game: restart it, then come back here to find or make a room.	線上遊玩從下次啟動遊戲時開始：請重新啟動遊戲，再回到這裡尋找或建立房間。
+Other mods can make a battle or raid drift apart or stop. If that happens, use the same mods on every phone.	模組不同可能導致對戰或團體戰不同步或中斷。遇到這種情況，請在所有手機上使用相同的模組。
+Other mods can make a trade fail. If that happens, use the same mods on both phones.	模組不同可能導致交換失敗。遇到這種情況，請在兩支手機上使用相同的模組。
+Play %s with me! In the app: menu, Online, Join with a code: %s	和我一起玩%s吧！在應用程式中：選單 > 線上 > 用代碼加入：%s
+Play online with friends	與朋友線上遊玩
+Play together	一起玩
+Raid open!	團體戰已開！
+Ready	準備好了
+Remove	移除
+Remove %s from your session? They can't come back for a minute.	要把 %s 移出你的連線嗎？對方一分鐘內無法再加入。
+Room server and open rooms	房間伺服器與公開房間
+Send	傳送
+Show messages over the game	在遊戲畫面上顯示訊息
+Thanks!	謝謝！
+Trade Pokémon with friends anywhere. Make a room and send its code, or enter a friend's.	與任何地方的朋友交換寶可夢。建立房間並傳送代碼，或輸入朋友的代碼。
+Trade or battle: both players open Link Play in the game's menu, pick Nearby Players (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.	交換或對戰：雙方都在遊戲選單中開啟「連線遊玩」，選擇「附近的玩家」（朋友在遠處也一樣：房間會讓你們成為鄰居），並輸入相同的連線密碼。
+Trade or battle: everyone presses Y and picks Link Trade or Link Battle, with the same Link Code.	交換或對戰：所有人按 Y，選擇連線交換或連線對戰，並使用相同的連線密碼。
+Trade: both players talk to Simona at the Trading Post in Jubilife Village, choose to trade with someone nearby (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.	交換：雙方都與村裡交換所的負責人對話，選擇與附近的人交換（朋友在遠處也一樣：房間會讓你們成為鄰居），並輸入相同的連線密碼。
+Trade?	交換嗎？
+Trades and link battles with friends anywhere. Make a room and send its code, or enter a friend's.	與任何地方的朋友交換和對戰。建立房間並傳送代碼，或輸入朋友的代碼。
+Trades, battles and Max Raids with friends anywhere. Make a room and send its code, or enter a friend's.	與任何地方的朋友交換、對戰和進行極巨團體戰。建立房間並傳送代碼，或輸入朋友的代碼。
+Uses the project's free room server (%s). Your room name, messages and the game's link traffic pass through it.	使用專案的免費房間伺服器（%s）。你的房間暱稱、訊息和遊戲連線資料都會經過它。
+Wi-Fi	Wi-Fi
+good connection	連線良好
+fair connection	連線普通
+slow connection	連線較慢
+message to the room	傳給房間的訊息
+online room	線上房間
+password	密碼
+room code, or the whole invitation	房間代碼，或整則邀請

@@ -1002,3 +1002,61 @@ Recording 10 seconds in a moment: keep playing where the problem shows.	Em insta
 The recording stopped early: %s	A gravação parou antes da hora: %s
 BUG CAPTURE button	Botão BUG CAPTURE
 On: at the top right of the game, one tap records a bug	Sim: no canto superior direito do jogo, um toque grava um erro
+Auto: on when you open Link Play. Trades and link battles with phones on the same Wi-Fi.	Automático: ativado ao abrir o jogo em conexão. Trocas e batalhas com telefones na mesma rede Wi-Fi.
+Plays with ZA Recomp on PC too (Pokémon Legends: Z-A 2.0.2): on the same Wi-Fi, Link Play > Nearby Players finds each other. Over a VPN, enter the PC's VPN address below; nothing needs setting on the PC.	Também joga com o ZA Recomp no PC (Pokémon Legends: Z-A 2.0.2): na mesma Wi-Fi, Jogo em conexão > Jogadores próximos encontra vocês. Por VPN, digite abaixo o endereço VPN do PC; não é preciso configurar nada no PC.
+%d of %d players	%d de %d jogadores
+%s is not in the session any more.	%s não está mais na sessão.
+%s joined the room	%s entrou na sala
+%s was removed.	%s foi removido.
+%s: other mods or cheats than yours	%s: mods ou trapaças diferentes dos seus
+A short notice when someone in the room writes or joins.	Um aviso breve quando alguém da sala escreve ou entra.
+Auto: starts when you press Y (the Y-Comm) and stops 10 minutes after you last used it. For a Max Raid's Invite Others, press Y once before, or choose On.	Automático: começa ao apertar Y (Y-Comm) e para 10 minutos depois do último uso. Para "Convidar outros" numa reide Dynamax, aperte Y uma vez antes ou escolha Ativado.
+Games open now	Jogos abertos agora
+In the game	No jogo
+Invite	Convidar
+Join from inside the game: Link Play, then Nearby Players.	Entre pelo jogo: Jogo em conexão e depois Jogadores próximos.
+Join from inside the game: open the Y-Comm (Y).	Entre pelo jogo: abra o Y-Comm (Y).
+Join from inside the game: talk to Simona at the Trading Post.	Entre pelo jogo: fale com a atendente do posto de trocas da vila.
+Link battles and trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.	Batalhas e trocas em conexão com jogadores de qualquer lugar, por meio de um servidor de salas. É grátis: hospede o seu na Cloudflare em poucos minutos (a pasta dm/server do projeto explica como) ou use o de um amigo. Funciona também com dados móveis.
+Trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.	Trocas com jogadores de qualquer lugar, por meio de um servidor de salas. É grátis: hospede o seu na Cloudflare em poucos minutos (a pasta dm/server do projeto explica como) ou use o de um amigo. Funciona também com dados móveis.
+Link session	Sessão em conexão
+Your link session	Sua sessão em conexão
+Local play is off (above): turn it on, or the game won't see the room.	O jogo local está desativado (acima): ative-o ou o jogo não verá a sala.
+Make a room with a name or password	Criar uma sala com nome ou senha
+Max Raid: one player picks Invite Others at the den; the others press Y and pick the raid from the list.	Reide Dynamax: um jogador escolhe "Convidar outros" no covil; os outros apertam Y e escolhem a reide na lista.
+Messages	Mensagens
+Nobody else is here yet: send the invitation to your friends.	Ainda não há mais ninguém aqui: envie o convite aos seus amigos.
+Not sent: no connection to the room.	Não enviado: sem conexão com a sala.
+On: trades and link battles with phones on the same Wi-Fi.	Ativado: trocas e batalhas com celulares na mesma Wi-Fi.
+On: trades with phones on the same Wi-Fi.	Ativado: trocas com celulares na mesma Wi-Fi.
+One moment	Um momento
+Online play starts with the next start of the game: restart it, then come back here to find or make a room.	O jogo online começa no próximo início do jogo: reinicie-o e volte aqui para encontrar ou criar uma sala.
+Other mods can make a battle or raid drift apart or stop. If that happens, use the same mods on every phone.	Com mods diferentes, uma batalha ou reide pode perder a sincronia ou parar. Se acontecer, usem os mesmos mods em todos os celulares.
+Other mods can make a trade fail. If that happens, use the same mods on both phones.	Com mods diferentes, uma troca pode falhar. Se acontecer, usem os mesmos mods nos dois celulares.
+Play %s with me! In the app: menu, Online, Join with a code: %s	Jogue %s comigo! No app: menu, Online, Entrar com um código: %s
+Play online with friends	Jogue online com amigos
+Play together	Jogar juntos
+Raid open!	Reide aberta!
+Ready	Pronto
+Remove	Remover
+Remove %s from your session? They can't come back for a minute.	Remover %s da sua sessão? Não poderá voltar por um minuto.
+Room server and open rooms	Servidor de salas e salas abertas
+Send	Enviar
+Show messages over the game	Mostrar mensagens sobre o jogo
+Thanks!	Obrigado!
+Trade Pokémon with friends anywhere. Make a room and send its code, or enter a friend's.	Troque Pokémon com amigos de qualquer lugar. Crie uma sala e envie o código, ou digite o de um amigo.
+Trade or battle: both players open Link Play in the game's menu, pick Nearby Players (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.	Troca ou batalha: os dois abrem Jogo em conexão no menu do jogo, escolhem Jogadores próximos (mesmo com o amigo longe: a sala torna vocês vizinhos) e digitam o mesmo código de conexão.
+Trade or battle: everyone presses Y and picks Link Trade or Link Battle, with the same Link Code.	Troca ou batalha: todos apertam Y e escolhem troca ou batalha em conexão, com o mesmo código de conexão.
+Trade: both players talk to Simona at the Trading Post in Jubilife Village, choose to trade with someone nearby (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.	Troca: os dois falam com a atendente do posto de trocas da vila, escolhem trocar com alguém próximo (mesmo com o amigo longe: a sala torna vocês vizinhos) e digitam o mesmo código de conexão.
+Trade?	Vamos trocar?
+Trades and link battles with friends anywhere. Make a room and send its code, or enter a friend's.	Trocas e batalhas com amigos de qualquer lugar. Crie uma sala e envie o código, ou digite o de um amigo.
+Trades, battles and Max Raids with friends anywhere. Make a room and send its code, or enter a friend's.	Trocas, batalhas e reides Dynamax com amigos de qualquer lugar. Crie uma sala e envie o código, ou digite o de um amigo.
+Uses the project's free room server (%s). Your room name, messages and the game's link traffic pass through it.	Usa o servidor de salas gratuito do projeto (%s). Seu nome na sala, as mensagens e o tráfego de conexão do jogo passam por ele.
+Wi-Fi	Wi-Fi
+good connection	boa conexão
+fair connection	conexão razoável
+slow connection	conexão lenta
+message to the room	mensagem para a sala
+online room	sala online
+password	senha
+room code, or the whole invitation	código da sala ou o convite inteiro

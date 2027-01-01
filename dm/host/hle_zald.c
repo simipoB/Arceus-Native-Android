@@ -29,16 +29,23 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "ldn_info.h"
 
 enum { ST_NONE, ST_INIT, ST_AP, ST_AP_CREATED, ST_STATION, ST_CONNECTED, ST_ERROR };   // nn::ldn::State
 enum { NI_SIZE = 0x480, LDN = 0x50, NODES = LDN + 0x18, NODE = 0x40, MAXN = 8, ADVSIZE = LDN + 0x21a, ADV = LDN + 0x21c };
-enum { TP_ADV = 1, TP_CONNECT, TP_ACCEPT, TP_REFUSE, TP_NETINFO, TP_LEAVE, TP_CLOSE, TP_DATA, TP_PROBE, TP_FRAG };
+enum { TP_ADV = 1, TP_CONNECT, TP_ACCEPT, TP_REFUSE, TP_NETINFO, TP_LEAVE, TP_CLOSE, TP_DATA, TP_PROBE, TP_FRAG, TP_ALIVE };
 #define TP_PORT 47810
 #define TP_MAGIC 0x444C415Au   // "ZALD"
 #define VIP_BASE 0x0A720000u   // 10.114.0.0/24, numeric (a.b.c.d = a << 24 | ...)
 #define VIP_BCAST (VIP_BASE | 0xFFu)
 #define FRAG_MAX 1100
 #define HOST_TIMEOUT_MS 5000
+#define ROOM_TIMEOUT_MS 15000   // through an online room (OnlineBridge.java): a phone that changes networks is back within a few seconds, its place in the room kept
+#define ALIVE_MS 1000
+#define MUTE_MS 30000        // a player who joined and never sent anything (not one of ours: no TP_ALIVE): the seat is freed
+#define QUIET_MS 120000      // and one without TP_ALIVE who fell silent
+#define HEARD_MS 1500        // a network heard this recently is still around (a host announces 5 times a second)
+#define ROOM_HEARD_MS 3500   // through an online room: once a second at most, and the way there is longer
 typedef struct { uint32_t magic, from; uint8_t type, node; uint16_t len; } TpHdr;
 typedef struct sockaddr_in Addr;
 
@@ -48,7 +55,14 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cv 
 static int g_st = ST_NONE, g_reason, g_node = -1, g_tp = -1, g_answer, g_lan;   // g_answer: a join's reply (0 waiting, 1 accepted, -1 refused)
 static uint16_t g_port; static uint32_t g_id, g_vip;
 static uint8_t g_ni[NI_SIZE], g_pass[2 + 0x40];     // the network (ours as host, the one joined as station); the game's passphrase (size u16, bytes), checked when a station sends one
-static Addr g_member[MAXN], g_host; static uint64_t g_host_heard;
+static Addr g_member[MAXN], g_host; static uint64_t g_host_heard; static uint32_t g_member_id[MAXN]; static uint64_t g_joined_at[MAXN]; static int g_joining;   // g_joining: a join waits for its answer (zald_connect)
+// A member's sign of life (TP_ALIVE, ours only: ZA Recomp and our 1.2.0 ignore it, and send none): once a second to the host. A member that has sent one and then
+//   falls silent is gone (its app killed, its battery empty: no TP_LEAVE ever came): its place in the raid is freed. One that never sent any gets far longer (MUTE_MS, QUIET_MS)
+static uint64_t g_heard_at[MAXN]; static uint8_t g_beats[MAXN]; static uint64_t g_missing;   // g_missing: since when the host's list has lacked us
+static uint64_t g_mods, g_mods_of[MAXN]; static uint8_t g_mods_known[MAXN];   // each player's mods and cheats as one value (Together.java; 0: none), carried by TP_ALIVE both ways: only told to the players, never a reason to refuse
+static struct { Addr a; uint64_t until; } g_sent_away[8];   // players the host removed (dm_ldn_kick): not let in again for a minute (the game asks again by itself at once)
+static uint64_t g_comm;   // the game's own LocalCommunicationId, once it has hosted or searched
+static char g_peers[1024]; static int g_peers_set;   // the friends' addresses, set while playing (else DM_LDN_PEERS)
 static struct { uint8_t ni[NI_SIZE]; Addr from; uint64_t at; } g_heard[8];
 static Addr g_tgt[48]; static int g_ntgt;   // where announcements go
 static struct { uint64_t tx, rx, frag_tx, frag_rx, bad; } g_stat;
@@ -58,6 +72,10 @@ static int same(const Addr *a, const Addr *b) { return a->sin_addr.s_addr == b->
 static const char *astr(const Addr *a) { static __thread char s[2][32]; static __thread int k; k ^= 1; char ip[20]; inet_ntop(AF_INET, &a->sin_addr, ip, sizeof ip); snprintf(s[k], sizeof s[k], "%s:%u", ip, ntohs(a->sin_port)); return s[k]; }
 static uint8_t *node_at(uint8_t *ni, int k) { return ni + NODES + NODE * k; }
 static int node_on(const uint8_t *ni, int k) { return ni[NODES + NODE * k + 0xb] != 0; }
+static int by_room(const Addr *a) { unsigned p = ntohs(a->sin_port); return a->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && (p < TP_PORT || p >= TP_PORT + 8); }   // (OnlineBridge's socket for a player)
+// (the player the host removed: by address, so another port does not let them in again; through an online room every player has the same address and a port of their own)
+static int same_player(const Addr *a, const Addr *b) { return a->sin_addr.s_addr == b->sin_addr.s_addr && (a->sin_addr.s_addr != htonl(INADDR_LOOPBACK) || a->sin_port == b->sin_port); }
+static uint64_t silence(const Addr *a) { return by_room(a) ? ROOM_TIMEOUT_MS : HOST_TIMEOUT_MS; }
 static void recount(uint8_t *ni) { int c = 0; for (int k = 0; k < MAXN; k++) c += node_on(ni, k); ni[LDN + 0x17] = (uint8_t)c; }
 // NodeInfo 0x40: Ipv4 u32, Mac 6, NodeId +0xa, IsConnected +0xb, UserName 0x21 +0xc, LocalCommunicationVersion s16 +0x2e (ZA Recomp writes it at +0x30: both, so either side reads it)
 static void node_fill(uint8_t *ni, int k, const uint8_t *name, uint16_t ver) {
@@ -171,6 +189,7 @@ static void tp_send(const Addr *to, int type, int node, const void *body, size_t
     TpHdr h = { TP_MAGIC, g_id, (uint8_t)type, (uint8_t)node, (uint16_t)len }; memcpy(buf, &h, sizeof h); if (len) memcpy(buf + sizeof h, body, len);
     sendto(g_tp, buf, sizeof h + len, MSG_DONTWAIT | MSG_NOSIGNAL, (const struct sockaddr *)to, sizeof *to);
 }
+static void tp_send2(const Addr *to, int type, int node) { tp_send(to, type, node, NULL, 0); tp_send(to, type, node, NULL, 0); }   // a last word (TP_LEAVE, TP_CLOSE): nobody asks for it again, so twice, against a lost packet
 static void tp_send_all(int type, const void *body, size_t len) { for (int i = 0; i < g_ntgt; i++) tp_send(&g_tgt[i], type, 0, body, len); }
 static void announce(void) {   // (mu held) the network to every target and to each member (a VPN friend need not be in our list to keep hearing its host)
     tp_send_all(TP_ADV, g_ni, NI_SIZE);
@@ -187,18 +206,18 @@ static void send_data(const Addr *to, const uint8_t *b, size_t n) {
         tp_send(to, TP_FRAG, 0, piece, 4 + len); g_stat.frag_tx++;
     }
 }
-static struct { Addr from; uint16_t id; uint8_t count, got; size_t len[8]; uint8_t data[8 * FRAG_MAX]; uint64_t at; } g_re[4];
+static struct { Addr from; uint16_t id; uint8_t count, got; size_t len[8]; uint8_t data[8 * FRAG_MAX]; uint64_t at; } g_re[16];   // (a host hears up to 7 players at once, their pieces mixed; at 0: free)
 static size_t frag_add(const Addr *from, const uint8_t *p, size_t n, const uint8_t **out) {   // a piece → the whole message once every piece is in, else 0
     if (n < 4) return 0;
     uint16_t id; memcpy(&id, p, 2); int idx = p[2], count = p[3];
     if (count < 1 || count > 8 || idx >= count || n - 4 > FRAG_MAX) return 0;
     int slot = -1, old = 0;
-    for (int i = 0; i < 4; i++) { if (g_re[i].id == id && same(&g_re[i].from, from)) slot = i; if (g_re[i].at < g_re[old].at) old = i; }
-    if (slot < 0) { slot = old; memset(&g_re[slot], 0, sizeof g_re[slot]); g_re[slot].from = *from; g_re[slot].id = id; g_re[slot].count = (uint8_t)count; }
+    for (int i = 0; i < 16; i++) { if (g_re[i].at && g_re[i].id == id && same(&g_re[i].from, from)) slot = i; if (g_re[i].at < g_re[old].at) old = i; }
+    if (slot < 0) { slot = old; g_re[slot].got = 0; memset(g_re[slot].len, 0, sizeof g_re[slot].len); g_re[slot].from = *from; g_re[slot].id = id; g_re[slot].count = (uint8_t)count; g_re[slot].at = now_ms(); }
     if (count != g_re[slot].count || (idx < count - 1 && n - 4 != FRAG_MAX)) return 0;
     g_re[slot].at = now_ms(); memcpy(g_re[slot].data + (size_t)idx * FRAG_MAX, p + 4, n - 4); g_re[slot].len[idx] = n - 4; g_re[slot].got |= (uint8_t)(1u << idx); g_stat.frag_rx++;
     if (g_re[slot].got != (uint8_t)((1u << count) - 1)) return 0;
-    size_t total = (size_t)(count - 1) * FRAG_MAX + g_re[slot].len[count - 1]; g_re[slot].got = 0; g_re[slot].id = 0; *out = g_re[slot].data; return total;
+    size_t total = (size_t)(count - 1) * FRAG_MAX + g_re[slot].len[count - 1]; g_re[slot].at = 0; *out = g_re[slot].data; return total;
 }
 static void route(const uint8_t *b, size_t n, int from_node) {   // (mu held) a game datagram: delivered here, and passed on by the host
     if (n < 12) return;
@@ -213,16 +232,49 @@ static void tp_recv(const uint8_t *buf, int n, const Addr *from) {
     if (h.magic != TP_MAGIC || h.from == g_id || (int)(sizeof h + h.len) > n) return;
     const uint8_t *b = buf + sizeof h;
     pthread_mutex_lock(&mu);
-    if (g_st == ST_CONNECTED && same(from, &g_host)) g_host_heard = now_ms();
+    static uint8_t info[NI_SIZE]; if (h.len == NI_SIZE && (h.type == TP_ADV || h.type == TP_ACCEPT || h.type == TP_NETINFO)) { memcpy(info, b, NI_SIZE); ldn_info_clean(info); b = info; }   // (mu held)
+    // signs of life: only what a phone in this session sends. One that left (its "I left" lost) and searches on, or hosts something new, would otherwise count as here for ever
+    int data = h.type == TP_DATA || h.type == TP_FRAG || h.type == TP_ALIVE;
+    if (g_st == ST_CONNECTED && same(from, &g_host) && (data || h.type == TP_NETINFO || (h.type == TP_ADV && h.len == NI_SIZE && !memcmp(b + 0x10, g_ni + 0x10, 0x10)))) g_host_heard = now_ms();
+    if (data && g_st == ST_AP_CREATED) for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k) && same(&g_member[k], from)) g_heard_at[k] = now_ms();
+    // someone still plays in a session of ours that is over for it (our "closed" lost, a new one opened, or it was gone too long): told so again. Versions up to 1.2.1 stayed
+    //   in the old session for ever, as whatever we send counted as a sign of life there
+    if (data && !(g_st == ST_CONNECTED && same(from, &g_host))) {
+        int member = 0; if (g_st == ST_AP_CREATED) for (int k = 1; k < MAXN; k++) member |= node_on(g_ni, k) && same(&g_member[k], from);
+        static uint64_t told; if (!member && now_ms() - told >= 50) { told = now_ms(); tp_send(from, TP_CLOSE, 0, NULL, 0); } }
     switch (h.type) {
     case TP_ADV: {
         if (h.len != NI_SIZE) break;
         int slot = 0;
+        for (int i = 0; i < 8; i++) if (g_heard[i].at && same(&g_heard[i].from, from) && memcmp(g_heard[i].ni + 0x10, b + 0x10, 0x10)) g_heard[i].at = 0;   // (a phone hosts one network at a time: its earlier one is over, no longer offered)
         for (int i = 0; i < 8; i++) { if (!memcmp(g_heard[i].ni + 0x10, b + 0x10, 0x10)) { slot = i; break; } if (g_heard[i].at < g_heard[slot].at) slot = i; }
-        if (!g_heard[slot].at || memcmp(g_heard[slot].ni + 0x10, b + 0x10, 0x10)) LOG("[ldn] heard a network from %s (%u/%u players)", astr(from), b[LDN + 0x17], b[LDN + 0x16]);
-        memcpy(g_heard[slot].ni, b, NI_SIZE); g_heard[slot].from = *from; g_heard[slot].at = now_ms();
+        // a network we know is taken from where we hear it: the same one from another address counts only once the first has gone silent (else whoever repeats a host's
+        //   announcement gets its players). Straight on the Wi-Fi goes before the way through an online room. Another game's network never pushes out one of ours
+        uint64_t quiet = now_ms() - g_heard[slot].at; int known = g_heard[slot].at && !memcmp(g_heard[slot].ni + 0x10, b + 0x10, 0x10), room = by_room(&g_heard[slot].from);
+        int keep = known ? !same(&g_heard[slot].from, from) && quiet <= (room ? ROOM_HEARD_MS : HEARD_MS) && !(room && !by_room(from))
+            : g_comm && g_heard[slot].at && quiet <= HEARD_MS && memcmp(b, &g_comm, 8) && !memcmp(g_heard[slot].ni, &g_comm, 8);
+        if (!keep && !known) LOG("[ldn] heard a network from %s (%u/%u players)", astr(from), b[LDN + 0x17], b[LDN + 0x16]);
+        if (!keep) { memcpy(g_heard[slot].ni, b, NI_SIZE); g_heard[slot].from = *from; g_heard[slot].at = now_ms(); }
+        // our host's own announcement carries its player list: taken when it differs, as the TP_NETINFO that said so may have been lost (a third or fourth raider
+        //   the others never saw). A list without us for 3 s: the host dropped us and its word of it was lost
+        if (g_st == ST_CONNECTED && same(from, &g_host) && !memcmp(b + 0x10, g_ni + 0x10, 0x10)) {
+            uint32_t ip; memcpy(&ip, b + NODES + NODE * g_node, 4); int us = node_on(b, g_node) && ip == g_vip && !memcmp(b + NODES + NODE * g_node + 0xc, node_at(g_ni, g_node) + 0xc, 0x20);
+            if (us) { g_missing = 0; if (memcmp(g_ni, b, NI_SIZE)) { memcpy(g_ni, b, NI_SIZE); ldn_signal_event(); } }
+            else if (!g_missing) g_missing = now_ms();
+            else if (now_ms() - g_missing > 3000) { LOG("[ldn] the host's list no longer has this player: the network is lost"); g_reason = 6; socks_down(); g_node = -1; set_state(ST_STATION); } }
         break; }
-    case TP_PROBE: if (g_st == ST_AP_CREATED) tp_send(from, TP_ADV, 0, g_ni, NI_SIZE); break;
+    case TP_ALIVE:
+        if (g_st == ST_CONNECTED && same(from, &g_host) && h.len >= 8) { memcpy(&g_mods_of[0], b, 8); g_mods_known[0] = 1; }
+        if (g_st != ST_AP_CREATED) break;
+        for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k) && same(&g_member[k], from)) { g_beats[k] = 1; if (h.len >= 8) { memcpy(&g_mods_of[k], b, 8); g_mods_known[k] = 1; } }
+        break;
+    case TP_PROBE: {   // (12 bytes in, 1164 out: each asker at most 10 times a second, 64 answers a second in all, so nobody can aim us at someone else)
+        static struct { Addr a; uint64_t at; } asked[8]; static int next, n; static uint64_t sec; uint64_t t = now_ms(); if (g_st != ST_AP_CREATED) break;
+        if (t - sec >= 1000) sec = t, n = 0;
+        int k = -1; for (int i = 0; i < 8; i++) if (asked[i].at && same(&asked[i].a, from)) k = i;
+        if (n >= 64 || (k >= 0 && t - asked[k].at < 100)) break;
+        if (k < 0) { k = next; next = (next + 1) % 8; asked[k].a = *from; }
+        asked[k].at = t; n++; tp_send(from, TP_ADV, 0, g_ni, NI_SIZE); break; }
     case TP_CONNECT: {
         if (h.len < 0x32 || g_st != ST_AP_CREATED || memcmp(b, g_ni + 0x10, 0x10)) { tp_send(from, TP_REFUSE, 0, NULL, 0); break; }
         uint16_t pl = 0; if (h.len >= 0x32 + sizeof g_pass) memcpy(&pl, b + 0x32, 2);
@@ -230,38 +282,46 @@ static void tp_recv(const uint8_t *buf, int n, const Addr *from) {
             uint16_t hl; memcpy(&hl, g_pass, 2);
             if (pl != hl || memcmp(b + 0x34, g_pass + 2, pl < 0x40 ? pl : 0x40)) { LOG("[ldn] refused a player (another passphrase: another game version?)"); tp_send(from, TP_REFUSE, 0, NULL, 0); break; }
         }
+        { int away = 0; for (int i = 0; i < 8; i++) if (g_sent_away[i].until > now_ms() && same_player(&g_sent_away[i].a, from)) away = 1;
+          if (away) { tp_send(from, TP_REFUSE, 0, NULL, 0); break; } }
         int id = -1;
         for (int k = 1; k < MAXN && id < 0; k++) if (node_on(g_ni, k) && same(&g_member[k], from)) id = k;   // (the same game asking again: its node)
+        // the same question again before our answer got there (a slow connection: asked every half second): answered again, nothing new for the game
+        if (id > 0 && g_member_id[id] == h.from && now_ms() - g_joined_at[id] < 4000 && !memcmp(node_at(g_ni, id) + 0xc, b + 0x10, 0x20)) { tp_send(from, TP_ACCEPT, id, g_ni, NI_SIZE); break; }
         for (int k = 1; k < g_ni[LDN + 0x16] && k < MAXN && id < 0; k++) if (!node_on(g_ni, k)) id = k;
         if (id < 0 || g_ni[LDN + 0x12] == 1) { LOG("[ldn] refused a player (%s)", id < 0 ? "the network is full" : "accept policy"); tp_send(from, TP_REFUSE, 0, NULL, 0); break; }
         uint16_t ver; memcpy(&ver, b + 0x30, 2);
-        node_fill(g_ni, id, b + 0x10, ver); recount(g_ni); g_member[id] = *from;
+        node_fill(g_ni, id, b + 0x10, ver); recount(g_ni); g_member[id] = *from; g_heard_at[id] = g_joined_at[id] = now_ms(); g_member_id[id] = h.from; g_beats[id] = 0; g_mods_known[id] = 0;
         LOG("[ldn] player \"%.32s\" joined as node %d (%s)", (const char *)(b + 0x10), id, astr(from));
         tp_send(from, TP_ACCEPT, id, g_ni, NI_SIZE); send_netinfo(); ldn_signal_event();
         break; }
     case TP_ACCEPT: case TP_REFUSE:
+        // let in, but we no longer wait for it (the answer took too long, or the player went back): said so at once, else the host keeps an empty seat for us
+        if (h.type == TP_ACCEPT && !g_joining && !(g_st == ST_CONNECTED && same(from, &g_host))) { tp_send2(from, TP_LEAVE, h.node); break; }
         if (g_st != ST_STATION || g_answer || !same(from, &g_host)) break;
-        if (h.type == TP_ACCEPT && h.len == NI_SIZE) { memcpy(g_ni, b, NI_SIZE); g_node = h.node; g_vip = VIP_BASE | (uint32_t)(h.node + 1); g_answer = 1; }
+        if (h.type == TP_ACCEPT && h.len == NI_SIZE && h.node >= 1 && h.node < MAXN) { memcpy(g_ni, b, NI_SIZE); g_node = h.node; g_vip = VIP_BASE | (uint32_t)(h.node + 1); g_answer = 1; }
         else g_answer = -1;
         pthread_cond_broadcast(&cv);
         break;
     case TP_NETINFO:
         if (g_st != ST_CONNECTED || h.len != NI_SIZE || !same(from, &g_host)) break;
-        memcpy(g_ni, b, NI_SIZE); ldn_signal_event();
+        if (memcmp(g_ni, b, NI_SIZE)) { memcpy(g_ni, b, NI_SIZE); ldn_signal_event(); }
         break;
     case TP_LEAVE:
         if (g_st != ST_AP_CREATED || h.node < 1 || h.node >= MAXN || !node_on(g_ni, h.node) || !same(from, &g_member[h.node])) break;
         LOG("[ldn] node %d left", h.node); memset(node_at(g_ni, h.node), 0, NODE); recount(g_ni); send_netinfo(); ldn_signal_event();
         break;
     case TP_CLOSE:
+        for (int i = 0; i < 8; i++) if (same(&g_heard[i].from, from)) g_heard[i].at = 0;
         if (g_st != ST_CONNECTED || !same(from, &g_host)) break;
         LOG("[ldn] the host closed the network"); g_reason = 3; socks_down(); g_node = -1; set_state(ST_STATION);
         break;
     case TP_DATA: case TP_FRAG: {
         if (g_st != ST_AP_CREATED && g_st != ST_CONNECTED) break;
         const uint8_t *m = b; size_t len = h.len;
-        if (h.type == TP_FRAG && !(len = frag_add(from, b, h.len, &m))) break;
         int fn = 0; if (g_st == ST_AP_CREATED) for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k) && same(&g_member[k], from)) fn = k;
+        if (g_st == ST_AP_CREATED ? !fn : !same(from, &g_host)) { g_stat.bad++; break; }   // (before the pieces are put together: a stranger's would push out the players' own)
+        if (h.type == TP_FRAG && !(len = frag_add(from, b, h.len, &m))) break;
         uint32_t src = 0; if (len >= 12) memcpy(&src, m, 4);
         // a host takes data from its stations only, each with its own address as the sender; a station from its host only (who passes on the others')
         if (g_st == ST_AP_CREATED && (!fn || len < 12 || src != (VIP_BASE | (uint32_t)(fn + 1)))) { g_stat.bad++; break; }
@@ -272,7 +332,7 @@ static void tp_recv(const uint8_t *buf, int n, const Addr *from) {
     pthread_mutex_unlock(&mu);
 }
 static void *tp_main(void *arg) {
-    (void)arg; static uint8_t buf[0x800]; uint64_t last_adv = 0, rate_t = 0, last_stat = 0, logged = 0; int rate_n = 0;
+    (void)arg; static uint8_t buf[0x800]; uint64_t last_adv = 0, last_alive = 0, rate_t = 0, last_stat = 0, logged = 0; int rate_n = 0;
     for (;;) {
         struct pollfd pf = { g_tp, POLLIN, 0 };
         if (poll(&pf, 1, 50) > 0) {
@@ -286,7 +346,13 @@ static void *tp_main(void *arg) {
         last_adv = t;
         pthread_mutex_lock(&mu);
         if (g_st == ST_AP_CREATED) announce();
-        if (g_st == ST_CONNECTED && t - g_host_heard > HOST_TIMEOUT_MS) {   // the host silent for 5 s: lost (the Switch says "signal lost"; the game would wait forever otherwise)
+        if ((g_st == ST_CONNECTED || g_st == ST_AP_CREATED) && t - last_alive >= ALIVE_MS) { last_alive = t; if (g_st == ST_CONNECTED) tp_send(&g_host, TP_ALIVE, g_node, &g_mods, 8);
+            else for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k)) tp_send(&g_member[k], TP_ALIVE, 0, &g_mods, 8); }
+        if (g_st == ST_AP_CREATED) { int gone = 0;
+            for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k) && t - g_heard_at[k] > (g_beats[k] ? silence(&g_member[k]) : g_heard_at[k] == g_joined_at[k] ? MUTE_MS : QUIET_MS)) {
+                LOG("[ldn] nothing from node %d for %llu ms: it is gone", k, (unsigned long long)(t - g_heard_at[k])); memset(node_at(g_ni, k), 0, NODE); g_beats[k] = 0; gone = 1; }
+            if (gone) { recount(g_ni); send_netinfo(); ldn_signal_event(); } }
+        if (g_st == ST_CONNECTED && t - g_host_heard > silence(&g_host)) {   // the host silent for 5 s (15 s in an online room): lost (the Switch says "signal lost"; the game would wait forever otherwise)
             LOG("[ldn] nothing from the host for %llu ms: the network is lost", (unsigned long long)(t - g_host_heard));
             g_reason = 6; socks_down(); g_node = -1; set_state(ST_STATION);
         }
@@ -318,7 +384,7 @@ static int lan_targets(void) {
     freeifaddrs(ia); return n;
 }
 static int peer_targets(void) {   // DM_LDN_PEERS: the friends' addresses (a VPN: Tailscale's 100.x, ZeroTier, ...), "ip[:port]" separated by commas or spaces
-    const char *p = getenv("DM_LDN_PEERS"); int n = 0;
+    const char *p = g_peers_set ? g_peers : getenv("DM_LDN_PEERS"); int n = 0;
     while (p && *p) {
         while (*p == ',' || *p == ' ' || *p == ';' || *p == '\n') p++;
         if (!*p) break;
@@ -355,16 +421,50 @@ int zald_init(void) {   // 0 ok
     pthread_mutex_lock(&mu);
     g_ntgt = 0; int lan = lan_targets(), peers = peer_targets();
     const char *lo = getenv("DM_LDN_LOOPBACK");   // (tests: two copies on one phone, no Wi-Fi)
-    if (!lan && !peers && !(lo && atoi(lo) > 0)) { static int said; if (!said++) LOG("[ldn] no Wi-Fi network and no friend's address: local play needs the phone on Wi-Fi, or a friend's VPN address (mobile data is not used for it)"); pthread_mutex_unlock(&mu); return -1; }
+    if (!lan && !peers && !(lo && atoi(lo) > 0)) { static int said; if (!said++) LOG("[ldn] no Wi-Fi network and no friend's address: local play needs the phone on Wi-Fi, or a friend's VPN address (mobile data is not used for it)"); pthread_mutex_unlock(&mu); return -2; }   // (-2: nobody to reach)
     if (!tp_start()) { pthread_mutex_unlock(&mu); return -1; }
     for (int i = 0; i < 8; i++) if (TP_PORT + i != g_port) add_tgt(htonl(INADDR_LOOPBACK), (uint16_t)(TP_PORT + i));
     g_lan = lan; g_active = 1; g_reason = 0; g_node = -1; g_vip = 0; set_state(ST_INIT);
     LOG("[ldn] local play ready: %d network(s), %d friend(s), %d announce targets", lan, peers, g_ntgt);
     pthread_mutex_unlock(&mu); return 0;
 }
+void dm_ldn_set_peers(const char *p) {   // the friends' addresses changed while playing (the menu; an online room's bridge): at once, no restart
+    pthread_mutex_lock(&mu); snprintf(g_peers, sizeof g_peers, "%s", p ? p : ""); g_peers_set = 1;
+    if (g_active) { g_ntgt = 0; lan_targets(); peer_targets(); for (int i = 0; i < 8; i++) if (TP_PORT + i != g_port) add_tgt(htonl(INADDR_LOOPBACK), (uint16_t)(TP_PORT + i)); }
+    pthread_mutex_unlock(&mu); }
+// ---------- for the menu's Play together page (GameMenu.java, Together.java) ----------
+// what others typed as their name: no control characters (the lines' own tab and newline among them); at most 32 bytes, a character cut off at the end dropped
+static void clean_name(char out[33], const uint8_t *in) {
+    int n = 0; while (n < 32 && in[n]) { out[n] = in[n] < 0x20 || in[n] == 0x7f ? ' ' : (char)in[n]; n++; }
+    int c = n; while (c > 0 && ((uint8_t)out[c - 1] & 0xC0) == 0x80) c--;
+    if (c > 0 && (uint8_t)out[c - 1] >= 0xC0) { uint8_t l = (uint8_t)out[c - 1]; int need = l >= 0xF0 ? 4 : l >= 0xE0 ? 3 : 2; if (n - (c - 1) < need) n = c - 1; } else if (c == 0) n = 0;
+    out[n] = 0; }
+// The session as lines: "role host|member", "players n max", "mods <hex>" (ours), "node <k> <1: us> <mods hex, - not known> <name>" for each player, the host first;
+//   and "near <players> <max> <1: through the online room> <name>" for each game around that is not this one. Fields are separated by tabs. "" while local play is not running
+size_t dm_ldn_room(char *out, size_t cap) {
+    if (!cap) return 0; size_t n = 0; out[0] = 0; char nm[33];
+#define ADDL(...) do { int w_ = snprintf(out + n, cap - n, __VA_ARGS__); if (w_ < 0 || (size_t)w_ >= cap - n) { out[n] = 0; goto done; } n += (size_t)w_; } while (0)
+    pthread_mutex_lock(&mu); uint64_t t = now_ms(); if (!g_active) goto done;
+    int in = g_st == ST_AP_CREATED || g_st == ST_CONNECTED;
+    if (in) { ADDL("role\t%s\nplayers\t%d\t%d\nmods\t%016llx\n", g_st == ST_AP_CREATED ? "host" : "member", g_ni[LDN + 0x17], g_ni[LDN + 0x16], (unsigned long long)g_mods);
+        for (int k = 0; k < MAXN; k++) if (node_on(g_ni, k)) { clean_name(nm, node_at(g_ni, k) + 0xc); int us = k == g_node; char md[20] = "-";
+            if (us || g_mods_known[k]) snprintf(md, sizeof md, "%016llx", (unsigned long long)(us ? g_mods : g_mods_of[k])); ADDL("node\t%d\t%d\t%s\t%s\n", k, us, md, nm); } }
+    for (int i = 0; i < 8; i++) { const uint8_t *h = g_heard[i].ni; if (!g_heard[i].at || t - g_heard[i].at > 3000 || (g_comm && memcmp(h, &g_comm, 8)) || (in && !memcmp(h + 0x10, g_ni + 0x10, 16))) continue;
+        clean_name(nm, h + NODES + 0xc); ADDL("near\t%u\t%u\t%d\t%s\n", h[LDN + 0x17], h[LDN + 0x16], by_room(&g_heard[i].from), nm); }
+done: pthread_mutex_unlock(&mu); return n;
+#undef ADDL
+}
+int dm_ldn_kick(int k) {   // the host removes a player: 1 done
+    int ok = 0; pthread_mutex_lock(&mu);
+    if (g_st == ST_AP_CREATED && k >= 1 && k < MAXN && node_on(g_ni, k)) { int s = 0; for (int i = 0; i < 8; i++) if (g_sent_away[i].until < g_sent_away[s].until) s = i;
+        g_sent_away[s].a = g_member[k]; g_sent_away[s].until = now_ms() + 60000; tp_send2(&g_member[k], TP_CLOSE, k); LOG("[ldn] node %d removed by the player", k);
+        memset(node_at(g_ni, k), 0, NODE); recount(g_ni); send_netinfo(); ldn_signal_event(); ok = 1; }
+    pthread_mutex_unlock(&mu); return ok; }
+void dm_ldn_set_mods(const char *hex) { pthread_mutex_lock(&mu); g_mods = hex ? strtoull(hex, NULL, 16) : 0; pthread_mutex_unlock(&mu); }
+int zald_others(void) { int s = g_st; return (s == ST_AP_CREATED || s == ST_CONNECTED) && g_ni[LDN + 0x17] > 1; }   // (someone else in the session)
 static void leave_locked(void) {   // a station leaves / the host closes its network
-    if (g_st == ST_CONNECTED) tp_send(&g_host, TP_LEAVE, g_node, NULL, 0);
-    if (g_st == ST_AP_CREATED) for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k)) tp_send(&g_member[k], TP_CLOSE, k, NULL, 0);
+    if (g_st == ST_CONNECTED) tp_send2(&g_host, TP_LEAVE, g_node);
+    if (g_st == ST_AP_CREATED) for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k)) tp_send2(&g_member[k], TP_CLOSE, k);
 }
 void zald_fini(void) { pthread_mutex_lock(&mu); leave_locked(); g_active = 0; g_node = -1; set_state(ST_NONE); pthread_mutex_unlock(&mu); }
 int zald_state(void) { return g_st; }
@@ -377,7 +477,7 @@ Result zald_create(const uint8_t *nc, const uint8_t *sc, const uint8_t *uc) {
     pthread_mutex_lock(&mu);
     if (g_st != ST_AP) { pthread_mutex_unlock(&mu); return RES_FAIL; }
     uint16_t advn; memcpy(&advn, g_ni + ADVSIZE, 2); uint8_t adv[0x180]; memcpy(adv, g_ni + ADV, sizeof adv);   // (advertise data set before the network: kept)
-    memset(g_ni, 0, NI_SIZE); memcpy(g_ni, nc, 0x10);                                                    // IntentId
+    memset(g_ni, 0, NI_SIZE); memcpy(g_ni, nc, 0x10); memcpy(&g_comm, nc, 8);                                                    // IntentId
     int fr = open("/dev/urandom", O_RDONLY | O_CLOEXEC); uint8_t rnd[32] = {0}; if (fr >= 0) { if (read(fr, rnd, 32) != 32) memset(rnd, 0, 32); close(fr); }
     for (int i = 0; i < 32; i++) if (!rnd[i]) rnd[i] = (uint8_t)(now_ms() * 131u + (unsigned)i * 7u + g_id);
     memcpy(g_ni + 0x10, rnd, 16); memcpy(g_ni + LDN, rnd + 16, 16);                                       // SessionId, ServerRandom
@@ -402,7 +502,7 @@ Result zald_adv(const void *d, uint64_t n) {
 Result zald_policy(int p) { LOCKED(1, g_ni[LDN + 0x12] = (uint8_t)p); }
 Result zald_reject(uint32_t ip) {
     LOCKED(1, { for (int k = 1; k < MAXN; k++) if (node_on(g_ni, k) && (VIP_BASE | (uint32_t)(k + 1)) == ip) {
-        tp_send(&g_member[k], TP_CLOSE, k, NULL, 0); memset(node_at(g_ni, k), 0, NODE); recount(g_ni); LOG("[ldn] node %d sent away", k); send_netinfo(); ldn_signal_event(); } });
+        tp_send2(&g_member[k], TP_CLOSE, k); memset(node_at(g_ni, k), 0, NODE); recount(g_ni); LOG("[ldn] node %d sent away", k); send_netinfo(); ldn_signal_event(); } });
 }
 Result zald_open_sta(void) { LOCKED(g_st == ST_INIT || g_st == ST_STATION, set_state(ST_STATION)); }
 Result zald_close_sta(void) { LOCKED(1, { if (g_st == ST_CONNECTED) leave_locked(); g_node = -1; set_state(ST_INIT); }); }
@@ -421,13 +521,14 @@ Result zald_scan(uint8_t *out, int *count, int max, const uint8_t *filter) {
     pthread_mutex_lock(&mu);
     // a host may scan too (nn::ldn takes a Scan in the access-point-created state: Sword / Shield look for other hosts while hosting)
     if (g_st != ST_STATION && g_st != ST_AP && g_st != ST_AP_CREATED) { pthread_mutex_unlock(&mu); return RES_FAIL; }
+    if (filter) { uint32_t fl; memcpy(&fl, filter + 0x5c, 4); if (fl & (1 | 64 | 128)) memcpy(&g_comm, filter, 8); }
     tp_send_all(TP_PROBE, NULL, 0);   // every host answers now ("Nearby Players" may scan once, before an announcement could arrive)
     pthread_mutex_unlock(&mu);
     struct timespec ts = { 0, 300 * 1000000L }; nanosleep(&ts, NULL);
     pthread_mutex_lock(&mu);
     int n = 0; uint64_t t = now_ms();
     for (int i = 0; i < 8 && n < max && out; i++) {
-        if (!g_heard[i].at || t - g_heard[i].at > 1500 || (filter && !passes(g_heard[i].ni, filter))) continue;
+        if (!g_heard[i].at || t - g_heard[i].at > (by_room(&g_heard[i].from) ? ROOM_HEARD_MS : HEARD_MS) || (filter && !passes(g_heard[i].ni, filter))) continue;
         if (g_st == ST_AP_CREATED && !memcmp(g_heard[i].ni + 0x10, g_ni + 0x10, 16)) continue;
         memcpy(out + (size_t)n * NI_SIZE, g_heard[i].ni, NI_SIZE); n++;
     }
@@ -442,14 +543,15 @@ Result zald_connect(const uint8_t *want, const uint8_t *sc, const uint8_t *uc, i
     int found = -1; for (int i = 0; i < 8; i++) if (g_heard[i].at && !memcmp(g_heard[i].ni + 0x10, want + 0x10, 16)) found = i;
     if (found < 0) { LOG("[ldn] join: that network isn't around any more"); pthread_mutex_unlock(&mu); return RES_FAIL; }
     uint8_t body[0x32 + 2 + 0x40] = {0}; memcpy(body, want + 0x10, 16); memcpy(body + 0x10, uc, 0x20); uint16_t v = (uint16_t)ver; memcpy(body + 0x30, &v, 2); memcpy(body + 0x32, sc + 2, 2 + 0x40);
-    g_answer = 0; g_host = g_heard[found].from;
+    g_answer = 0; g_joining = 1; g_host = g_heard[found].from;
     for (int tries = 0; tries < 6 && !g_answer; tries++) {
         tp_send(&g_host, TP_CONNECT, 0, body, sizeof body);
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 500 * 1000000L; if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
         while (!g_answer && pthread_cond_timedwait(&cv, &mu, &until) == 0) {}
     }
-    if (g_answer != 1) { LOG("[ldn] join %s: %s", astr(&g_host), g_answer ? "refused by the host" : "no answer from the host"); pthread_mutex_unlock(&mu); return RES_FAIL; }
-    g_reason = 0; g_host_heard = now_ms();
+    g_joining = 0;
+    if (g_answer != 1) { if (g_answer) g_heard[found].at = 0;   /* (refused: not shown again until it announces itself) */ LOG("[ldn] join %s: %s", astr(&g_host), g_answer ? "refused by the host" : "no answer from the host"); pthread_mutex_unlock(&mu); return RES_FAIL; }
+    g_reason = 0; g_host_heard = now_ms(); g_missing = 0; memset(g_mods_known, 0, sizeof g_mods_known);
     LOG("[ldn] joined %s as node %d (10.114.0.%d), %u players", astr(&g_host), g_node, g_node + 1, g_ni[LDN + 0x17]);
     set_state(ST_CONNECTED);
     pthread_mutex_unlock(&mu); return RES_OK;

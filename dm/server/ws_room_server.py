@@ -7,7 +7,8 @@
 import asyncio, base64, hashlib, json, os, re, secrets, struct, sys, time
 
 MAX_PLAYERS = 8; GRACE_S = 30; EMPTY_ROOM_S = 600; MAX_DATAGRAM = 1600; BROADCAST = 0xFFFFFFFF; ZALD = b'ZALD'
-RATE_MSGS = 400; RATE_BYTES = 400000; MAX_ROOMS = 2000; MAX_MSG = 64 * 1024; MAX_BUFFERED = 1 << 20
+RATE_MSGS = 1500; RATE_BYTES = 1500000; MAX_ROOMS = 2000; MAX_MSG = 64 * 1024; MAX_BUFFERED = 1 << 20
+MAX_CONNS = 800   # all connections together (Linux gives a program 1024 open files)
 CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 rooms = {}   # code → Room
@@ -43,10 +44,12 @@ class Room:
         if not self.members and rooms.get(self.code) is self: del rooms[self.code]; log(f'room {self.code} empty: closed')
 
 class WS:   # one WebSocket connection, server side
-    def __init__(self, r, w): self.r, self.w, self.closed = r, w, False
+    def __init__(self, r, w): self.r, self.w, self.closed, self.sec = r, w, False, [0, 0]
     def frame(self, op, data):
         if self.closed: return
-        if op == 2 and self.w.transport.get_write_buffer_size() > MAX_BUFFERED: return   # (a slow phone: datagrams dropped, as on a busy network)
+        full = self.w.transport.get_write_buffer_size()
+        if op == 2 and full > MAX_BUFFERED: return   # (a slow phone: datagrams dropped, as on a busy network)
+        if full > 4 * MAX_BUFFERED: self.closed = True; self.w.transport.abort(); return   # (one that reads nothing at all: what waits for it would grow without end)
         n = len(data); h = bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack('>H', n) if n < 65536 else bytes([127]) + struct.pack('>Q', n))
         try: self.w.write(h + data)
         except Exception: self.closed = True
@@ -63,6 +66,11 @@ class WS:   # one WebSocket connection, server side
             if n == 126: n = struct.unpack('>H', await self.r.readexactly(2))[0]
             elif n == 127: n = struct.unpack('>Q', await self.r.readexactly(8))[0]
             if n > MAX_MSG or len(buf) + n > MAX_MSG: raise ValueError('message too big')
+            if op >= 8 and n > 125: raise ValueError('bad frame')
+            now = time.monotonic()
+            if now - self.sec[0] >= 1: self.sec[:] = [now, 0]
+            self.sec[1] += 1
+            if self.sec[1] > 4 * RATE_MSGS: raise ValueError('flood')   # (far over what any game sends: it only costs the others)
             mask = await self.r.readexactly(4) if masked else b'\0\0\0\0'
             d = await self.r.readexactly(n)
             if masked and n: d = (int.from_bytes(d, 'big') ^ int.from_bytes((mask * (n // 4 + 1))[:n], 'big')).to_bytes(n, 'big')   # (the client's mask, all at once)
@@ -85,7 +93,7 @@ async def player(ws, room):
         first = await asyncio.wait_for(ws.recv(), 30)
         if not first or first[0] != 1: return
         v = json.loads(first[1])
-        if v.get('t') != 'hello': return
+        if not isinstance(v, dict) or v.get('t') != 'hello': return
         def fail(code, msg): ws.send_text(json.dumps({'t': 'error', 'code': code, 'message': msg})); ws.close(4000, code)
         if rooms.get(room.code) is not room: return fail('gone', 'This room is closed.')
         if family(v.get('game')) != room.game: return fail('game', 'This room is for another game.')
@@ -116,6 +124,7 @@ async def player(ws, room):
                 continue
             try: v = json.loads(d)
             except ValueError: continue
+            if not isinstance(v, dict): continue
             t = v.get('t')
             if t == 'ping': ws.send_text('{"t":"pong"}')
             elif t == 'chat':
@@ -129,8 +138,11 @@ async def player(ws, room):
             me.away = asyncio.get_running_loop().call_later(GRACE_S, room.gone, me, 'connection lost')
         ws.close()
 
+conns = 0
 async def http(r, w):
+    global conns; conns += 1
     try:
+        if conns > MAX_CONNS: return
         head = await asyncio.wait_for(r.readuntil(b'\r\n\r\n'), 15)
         if len(head) > 8192: return
         lines = head.decode('latin-1').split('\r\n'); method, target = lines[0].split(' ')[:2]
@@ -149,7 +161,8 @@ async def http(r, w):
                                  if r_.public and r_.members and len(r_.members) < MAX_PLAYERS and (not g or r_.game == g)), key=lambda e: -e['created'])[:100])
         if path == '/rooms' and method == 'POST':
             try: b = json.loads(body or b'{}')
-            except ValueError: return reply({'error': 'bad request'}, 400)
+            except ValueError: b = None
+            if not isinstance(b, dict): return reply({'error': 'bad request'}, 400)
             meta = {'name': clean(b.get('name'), 32) or 'Room', 'game': family(b.get('game')), 'version': clean(b.get('version'), 24), 'public': b.get('public') is not False, 'password': clean(b.get('password'), 64)}
             if not meta['game']: return reply({'error': 'no game'}, 400)
             if len(rooms) >= MAX_ROOMS: return reply({'error': 'the server is full'}, 503)
@@ -169,7 +182,8 @@ async def http(r, w):
         return reply({'error': 'not found'}, 404)
     except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError, ValueError, OSError): pass
     finally:
-        try: await w.drain(); w.close()
+        conns -= 1
+        try: await asyncio.wait_for(w.drain(), 10); w.close()
         except Exception: pass
 
 async def main():

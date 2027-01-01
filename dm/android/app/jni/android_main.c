@@ -479,6 +479,13 @@ JNIEXPORT jboolean JNICALL Java_com_nxnative_GameMenu_nativeSetting(JNIEnv *env,
         if (v) setenv("DM_SCALER_AA", v, 1); else unsetenv("DM_SCALER_AA"); }   // nvn_vk.c scale_draw, nr_scale.c (the menu's Sharpness slider: 0 to 2)
     else if (!strcmp(k, "DM_STEADY")) { extern volatile int dm_steady; dm_steady = v && (!strcmp(v, "on") || !strcmp(v, "1"));   // nvn_vk.c / nr_scale.c steady_on (☰ → Display → Steady picture)
         if (v) setenv("DM_STEADY", v, 1); else unsetenv("DM_STEADY"); }
+    else if (!strcmp(k, "DM_LDN")) {
+        extern void dm_ldn_set_mode(const char *) __attribute__((weak));
+        if (&dm_ldn_set_mode) dm_ldn_set_mode(v); else now = 0;
+    }
+    else if (!strcmp(k, "DM_LDN_PEERS")) { extern void dm_ldn_set_peers(const char *) __attribute__((weak)); if (dm_ldn_set_peers) dm_ldn_set_peers(v); else now = 0; }   // hle_zald.c: friends' addresses and the online room's bridge
+    else if (!strcmp(k, "DM_LDN_MODS")) { extern void dm_ldn_set_mods(const char *) __attribute__((weak)); if (dm_ldn_set_mods) dm_ldn_set_mods(v); else now = 0; }   // (this start's mods and cheats as one value: Together.java)
+    else if (!strcmp(k, "DM_LDN_ROOM")) { extern void dm_ldn_set_room(int) __attribute__((weak)); if (dm_ldn_set_room) dm_ldn_set_room(v && atoi(v) > 0); else now = 0; }   // (this session only: OnlineBridge joined / left a room)
     else if (!strcmp(k, "DM_CHEATS")) { void dm_cheats_reload(void); dm_cheats_reload(); }   // the menu changed the cheat files or their switches: read again, applied at once
     else if (!strcmp(k, "DM_PAD_LAYOUT") || !strcmp(k, "DM_PAD_MAPPING")) {
         pthread_mutex_lock(&g_padset_mu);
@@ -511,6 +518,10 @@ JNIEXPORT jint JNICALL Java_com_nxnative_GameMenu_nativeQuick(JNIEnv *env, jclas
     if (what == 3) { if (!dm_photo_available || !dm_photo_available()) return -1; if (set >= 0) { dm_photo_set(set ? 1 : 0); fprintf(stderr, "photo mode: %s (menu)\n", set ? "on" : "off"); } return dm_photo_get(); }
     return -1;
 }
+size_t dm_ldn_room(char *out, size_t cap) __attribute__((weak)); int dm_ldn_kick(int node) __attribute__((weak));   // hle_zald.c: the menu's Play together page
+JNIEXPORT jbyteArray JNICALL Java_com_nxnative_GameMenu_nativeRoom(JNIEnv *env, jclass c) { (void)c; char b[2048]; size_t n = dm_ldn_room ? dm_ldn_room(b, sizeof b) : 0;
+    jbyteArray r = (*env)->NewByteArray(env, (jsize)n); if (r && n) (*env)->SetByteArrayRegion(env, r, 0, (jsize)n, (const jbyte *)b); return r; }
+JNIEXPORT jboolean JNICALL Java_com_nxnative_GameMenu_nativeKick(JNIEnv *env, jclass c, jint node) { (void)env; (void)c; return dm_ldn_kick && dm_ldn_kick(node) ? JNI_TRUE : JNI_FALSE; }
 JNIEXPORT void JNICALL Java_com_nxnative_GameMenu_nativeEditTouch(JNIEnv *env, jclass c) { (void)env; (void)c; touch_ui_edit(); }   // "Move the touch controls"
 // the menu's Touch test (GameMenu.java touchTest): the controls as laid out now, and what a finger at (x, y) would hold (touch_ui.c; read only)
 int touch_ui_probe(char *out, int n); const char *touch_ui_target_name(float x, float y);
@@ -2380,14 +2391,15 @@ static void pace_frame(uint64_t busy_ns, uint64_t period_ns, double gpu_ms) {
     if (pp_frame(&g_pace, took / 1e6, period_ns / 1e6, busy_ns / 1e6, gpu_ms, lim)) { static int said;
         if (g_pace.pct != was && said < 60) { said++; fprintf(stderr, "[power] clock target %d %% of the %.1f ms frame%s\n", g_pace.pct, period_ns / 1e6, g_pace.pct > was ? "" : pp_fast(period_ns / 1e6) ? " (late frames: more room asked for)" : lim ? " (picture or frame rate lowered)" : " (late frames or little room)"); } }
 }
-// Battery saver: 85 % (12-31, DM_HINT_SAVER=<percent>, 100: as before). It was the whole frame: every picture then takes all of it, light scenes too, and the automatic resolution
-//   (down over 95 %, nr_res_judge.h and host/pal_res.c) went down to the smallest picture and stayed there
+// battery saver's (power_pace.h pp_saver). DM_HINT_SAVER=<percent>: that much of every frame; 100: all of it, as until 12-31
+static int hint_saver(uint64_t period_ns) {
+    static int v = -1; if (v < 0) { const char *e = getenv("DM_HINT_SAVER"); v = e ? atoi(e) : 0; if (v < 30 || v > 100) v = 0; fprintf(stderr, "[power] battery saver: the clocks aim at %d %% of the frame%s\n", v ? v : PP_SAVER, v ? " (DM_HINT_SAVER)" : " (DM_HINT_SAVER=100: all of it, as before)"); }
+    return v ? v : pp_saver(period_ns / 1e6, g_pace.pct, eco_clocks());
+}
 static int64_t hint_target(uint64_t period_ns) {
-    static int pct = -1, saver, was; if (pct < 0) { const char *e = getenv("DM_HINT_SAVER"); saver = e ? atoi(e) : 85; if (saver < 30 || saver > 100) saver = 85;
-        e = getenv("DM_HINT_TARGET"); pct = e ? atoi(e) : 75; if (pct < 30 || pct > 100) pct = 75; }
+    static int pct = -1; if (pct < 0) { const char *e = getenv("DM_HINT_TARGET"); pct = e ? atoi(e) : 75; if (pct < 30 || pct > 100) pct = 75; }
     if (eco_clocks() && !power_saver() && dm_ab("hint") < 0) { int s = dm_ab("eco"); return (int64_t)period_ns * (s == 0 ? PP_LOW : g_pace.pct) / 100; }
-    int ab = dm_ab("hint"), sv = ab < 0 && power_saver(); int p = ab < 0 ? (sv ? saver : pct) : ab ? 75 : 100;
-    if (g_hint && ab < 0 && was != p + 1000 * sv) { static int said; was = p + 1000 * sv; if (said++ < 20) fprintf(stderr, "[cpu] the clocks aim at %d %% of a frame%s\n", p, sv ? " (battery saver; DM_HINT_SAVER=100: all of it, as before)" : ""); }
+    int ab = dm_ab("hint"); int p = ab < 0 ? (power_saver() ? hint_saver(period_ns) : pct) : ab ? 75 : 100;
     return (int64_t)period_ns * p / 100;
 }
 double dm_clock_target_ms(void) { return __atomic_load_n(&g_hint, __ATOMIC_RELAXED) ? (double)__atomic_load_n(&g_hint_target, __ATOMIC_RELAXED) / 1e6 : 0; }   // (what the clocks aim at; 0: nobody asks. nr_tex.c's judge)

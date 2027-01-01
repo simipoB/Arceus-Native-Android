@@ -55,6 +55,8 @@ public final class GameMenu {
     private static native boolean nativeSetting(String key, String value);
     static void live(String key, String value) { try { nativeSetting(key, value); } catch (UnsatisfiedLinkError e) { } }   // a setting for this session only (GameActivity: low battery)
     private static native void nativeEditTouch();
+    private static native byte[] nativeRoom();   // hle_zald.c dm_ldn_room: the local play session as lines (Together.parse)
+    private static native boolean nativeKick(int node);   // the host removes a player
     private static native String nativeTouchLayout();   // android_main.c → touch_ui.c touch_ui_probe: "name x y radius shown" lines
     private static native String nativeTouchTarget(float x, float y);   // touch_ui.c: what a finger landing there would hold
     private static native String nativeInEffect();   // android_main.c: what this start runs with, "key=value" lines
@@ -1401,23 +1403,28 @@ public final class GameMenu {
     // The Online page: local play (Wi-Fi), friends over a VPN, and online play through a room server (OnlineBridge.java, dm/server). The older online room (hle_relay.c)
     //   keeps a card only while one is still set, to leave it: online play replaces it
     private static void online(Activity a) {
+        together(a);
         heading(a, t(a, "Local play"));
-        String[][] ldn = { { "", t(a, "Off"), t(a, "Off: the game says local play is unavailable.") },
+        String[][] ldn = { { "", t(a, "Auto"), t(a, "Auto: starts when you press Y (the Y-Comm) and stops 10 minutes after you last used it. For a Max Raid's Invite Others, press Y once before, or choose On.") },
+            { "off", t(a, "Off"), t(a, "Off: the game says local play is unavailable.") },
             { "solo", t(a, "Solo (den skip)"), t(a, "Solo (den skip): \"Invite Others\" at a Max Raid Den opens a lobby on this phone only, with no Wi-Fi, and mods may stay on. Use it with the clock's +1 day (System).") },
-            { "1", t(a, "On"), t(a, "On: link battles, trades and raids with phones on the same Wi-Fi.") } };
-        choice(a, "DM_LDN", t(a, "Local play"), GameSettings.galar(a) ? ldn : new String[][] { ldn[0], ldn[2] });   // (Solo: Sword / Shield's den lobby, hle_ldn.c)
+            { "1", t(a, "On"), GameSettings.galar(a) ? t(a, "On: link battles, trades and raids with phones on the same Wi-Fi.") : za(a) ? t(a, "On: trades and link battles with phones on the same Wi-Fi.") : t(a, "On: trades with phones on the same Wi-Fi.") } };
+        if (za(a)) { if (GameSettings.get(a, "DM_LDN").equals("1")) GameSettings.set(a, "DM_LDN", "");   // (Z-A: on is the default now, hle_ldn.c is_za)
+            ldn[0][2] = t(a, "Auto: on when you open Link Play. Trades and link battles with phones on the same Wi-Fi."); }
+        choice(a, "DM_LDN", t(a, "Local play"), GameSettings.galar(a) ? ldn : za(a) ? new String[][] { ldn[0], ldn[1] } : new String[][] { { "", ldn[1][1], ldn[1][2] }, ldn[3] });   // (Solo: Sword / Shield's den lobby, hle_ldn.c)
         // Friends over a VPN (DM_LDN_PEERS, hle_ldn.c peers): Tailscale, ZeroTier and the like give each phone an address the other can reach from anywhere; with the
         //   friends' addresses here, local play runs over that network with them (announcements and broadcasts sent to them straight). Applies from the next start
         heading(a, t(a, "Play with friends over a VPN"));
         note(a, t(a, "Local play with friends anywhere, without a server: install a VPN app such as Tailscale on both phones, sign in to the same network, and enter your friend's address here (as the VPN app shows it, like 100.101.102.103). Local play must be on. Separate more than one address with commas."));
         { String pe = GameSettings.get(a, "DM_LDN_PEERS"); LinearLayout c2 = card(a);
-          titleRow(a, c2, pe.isEmpty() ? t(a, "No friend's address (Wi-Fi only)") : t(a, "Friends: %s", pe), RESTART.contains("DM_LDN_PEERS") ? t(a, "Applies next start") : null);
+          titleRow(a, c2, pe.isEmpty() ? t(a, "No friend's address (Wi-Fi only)") : t(a, "Friends: %s", pe), null);
           EditText ad = field(a, c2, t(a, "friend's address (100.x.y.z)")); ad.setText(pe);
           LinearLayout r2 = new LinearLayout(a); c2.addView(r2);
           button(a, r2, t(a, "Save"), true, () -> { String v = ad.getText().toString().trim().replaceAll("[\\s;]+", ",");
               if (!v.isEmpty() && !v.matches("[0-9.,:]+")) { say(t(a, "Enter the address as numbers, like 100.101.102.103.")); return; }
-              GameSettings.set(a, "DM_LDN_PEERS", v); RESTART.add("DM_LDN_PEERS"); go("online"); });
-          if (!pe.isEmpty()) button(a, r2, t(a, "Clear"), false, () -> { GameSettings.set(a, "DM_LDN_PEERS", ""); RESTART.add("DM_LDN_PEERS"); go("online"); }); }
+              GameSettings.set(a, "DM_LDN_PEERS", v); peersNow(a); go("online"); });
+          if (!pe.isEmpty()) button(a, r2, t(a, "Clear"), false, () -> { GameSettings.set(a, "DM_LDN_PEERS", ""); peersNow(a); go("online"); }); }
+        if (za(a)) note(a, t(a, "Plays with ZA Recomp on PC too (Pokémon Legends: Z-A 2.0.2): on the same Wi-Fi, Link Play > Nearby Players finds each other. Over a VPN, enter the PC's VPN address below; nothing needs setting on the PC.").replace("below", "above"));   // (hle_zald.c)
         onlinePlay(a);
         // the older online room (hle_relay.c), while one is still set: online play above replaces it (GameActivity turns it off while a room server is set)
         String room = GameSettings.get(a, "DM_RELAY_ROOM");
@@ -1452,59 +1459,152 @@ public final class GameMenu {
     static String onlinePass(android.content.Context c) { return c.getSharedPreferences("online", 0).getString("pass", ""); }
     static void onlineJoin(android.content.Context c, String code, String pass) {
         GameSettings.set(c, "DM_ONLINE_ROOM", code); c.getSharedPreferences("online", 0).edit().putString("pass", pass).apply();
-        OnlineBridge.get().join(GameSettings.get(c, "DM_ONLINE_SERVER"), code, pass, onlineName(c), OnlineBridge.family(GameSettings.game(c)[0]), GameSettings.version(c));
+        OnlineBridge.inRoom = in -> live("DM_LDN_ROOM", in ? "1" : "0");   // (local play's Auto: on while in a room)
+        android.content.Context app = c.getApplicationContext(); OnlineBridge.onSaid = (n, x) -> new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> said(app, n, x));
+        OnlineBridge.get().join(GameSettings.get(c, "DM_ONLINE_SERVER"), code, pass, onlineName(c), OnlineBridge.family(GameSettings.game(c)[0]), Together.withMods(GameSettings.version(c), modsNow(c)));
     }
+    // the friends' addresses and the online bridge's to the running engine: at once
+    private static boolean peersNow(Activity a) { String pe = GameActivity.onlinePeers(a); if (pe == null) return false; try { return nativeSetting("DM_LDN_PEERS", pe); } catch (UnsatisfiedLinkError e) { return false; } }
+    private static boolean ldnOn(Activity a) { String m = GameSettings.get(a, "DM_LDN"); return m.equals("1") || m.isEmpty() && (GameSettings.galar(a) || za(a)); }   // (Auto: on while in a room; Z-A: always)
     private static void onlineLeave(Activity a) { OnlineBridge.get().leave(); GameSettings.set(a, "DM_ONLINE_ROOM", ""); a.getSharedPreferences("online", 0).edit().remove("pass").apply(); }
+    // ---------- Play together: the Online page's first part (Together.java) ----------
+    // One tap makes a room on the room server (the project's own while none is set) and joins it; a friend's code joins theirs. Then who is in the room, its messages, and
+    //   the game's own session as the engine sees it (nativeRoom): who plays, who has other mods, Remove for the host, and the games around while in none. Looked at
+    //   again once a second while the page is open, drawn again only when something changed and nobody types
+    private static List<String> modLines; private static String drawnOnline = ""; private static TextView talkView; private static long toldAt; private static boolean making;
+    static synchronized String modsNow(android.content.Context c) {   // the mods of this start (a mod switched on later applies from the next one) and the cheats as they are now
+        File d = GameSettings.dir(c); if (modLines == null) modLines = Together.mods(new File(d, "mods"));
+        return Together.value(modLines, new File(d, "cheats"));
+    }
+    static void tellMods(android.content.Context c) { android.content.Context app = c.getApplicationContext(); new Thread(() -> live("DM_LDN_MODS", modsNow(app)), "online-mods").start(); }
+    private static String roomNow() { try { byte[] b = nativeRoom(); return b == null ? "" : new String(b, java.nio.charset.StandardCharsets.UTF_8); } catch (UnsatisfiedLinkError e) { return ""; } }
+    static boolean inSession() { return roomNow().startsWith("role\t"); }   // (hosting or joined: hle_zald.c)
+    private static String way(Activity a) { int r = OnlineBridge.get().rtt(); return r < 0 ? "" : r < 150 ? t(a, "good connection") : r < 350 ? t(a, "fair connection") : t(a, "slow connection"); }   // (to the room server and back)
+    private static String onlineNow() { OnlineBridge b = OnlineBridge.get(); StringBuilder s = new StringBuilder(roomNow()).append(b.state()).append(b.error()).append(b.code()).append(making).append(b.rtt() < 0 ? 0 : b.rtt() < 150 ? 1 : b.rtt() < 350 ? 2 : 3);
+        for (OnlineBridge.Member m : b.members()) s.append('\n').append(m.id).append(m.name).append(m.version).append(m.away); return s.toString(); }
+    private static boolean typing() {   // a text field with the keyboard open: a redraw would close it
+        View f = dlg == null ? null : dlg.getCurrentFocus(); if (!(f instanceof EditText)) return false; if (android.os.Build.VERSION.SDK_INT < 30) return true;
+        android.view.WindowInsets w = f.getRootWindowInsets(); return w != null && w.isVisible(android.view.WindowInsets.Type.ime()); }
+    private static void freshOnline() { if (dlg == null || !dlg.isShowing() || !page.equals("online")) return; showTalk(); if (ask == null && !typing() && !onlineNow().equals(drawnOnline)) redraw(); }
+    private static void showTalk() {   // the room's last messages, in place: also while the player types one
+        TextView v = talkView; if (v == null) return; List<OnlineBridge.Said> l = OnlineBridge.get().said(); StringBuilder s = new StringBuilder();
+        for (OnlineBridge.Said m : l.subList(Math.max(0, l.size() - 6), l.size())) s.append(s.length() == 0 ? "" : "\n").append(short_(m.name, 24)).append(": ").append(short_(m.text, 200));
+        if (!s.toString().contentEquals(v.getText())) v.setText(s); v.setVisibility(s.length() == 0 ? View.GONE : View.VISIBLE); }
+    private static String short_(String s, int n) { s = s.replaceAll("\\p{Cntrl}+", " ").trim(); return s.length() > n ? s.substring(0, n) + "…" : s; }
+    // a message from the room (text null: that player joined): over the game a short notice, one in 3 s at most, unless switched off; in the menu its status line
+    private static void said(android.content.Context c, String name, String text) {
+        String l = text == null ? T.t(c, "%s joined the room", short_(name, 24)) : short_(name, 24) + ": " + short_(text, 100);
+        if (dlg != null && dlg.isShowing()) { if (!page.equals("online")) say(l); return; }
+        long t = android.os.SystemClock.uptimeMillis(); if (GameSettings.get(c, "DM_ONLINE_TALK").equals("off") || toldAt != 0 && t - toldAt < 3000) return; toldAt = t;
+        android.widget.Toast.makeText(c, l, android.widget.Toast.LENGTH_LONG).show();
+    }
+    private static void useServer(Activity a, String v) {   // a room server set (or another one), to the running engine at once
+        if (!GameSettings.get(a, "DM_ONLINE_SERVER").isEmpty()) onlineLeave(a);
+        GameSettings.set(a, "DM_ONLINE_SERVER", v); String old = GameSettings.get(a, "DM_RELAY_ROOM"); GameSettings.set(a, "DM_RELAY_ROOM", "");   // (the older online room would take local play over: set at this start, gone from the next)
+        if (!peersNow(a) || !old.isEmpty()) RESTART.add("DM_ONLINE_SERVER"); browsed = null; browseNote = ""; needLdn(a);
+    }
+    private static void needLdn(Activity a) { if (!ldnOn(a)) { set(a, "DM_LDN", GameSettings.galar(a) || za(a) ? "" : "1"); say(t(a, "Local play is on now: online play runs through it.")); } }
+    private static void ready(Activity a) { if (GameSettings.get(a, "DM_ONLINE_SERVER").isEmpty()) useServer(a, OnlineBridge.OFFICIAL); else needLdn(a); }
+    private static void makeRoom(Activity a, String name, String pass, boolean pub) {
+        if (making) return; making = true; say(t(a, "Making the room…"));
+        String srv = GameSettings.get(a, "DM_ONLINE_SERVER"), fam = OnlineBridge.family(GameSettings.game(a)[0]), ver = GameSettings.version(a), n = name.isEmpty() ? t(a, "%s's room", onlineName(a)) : name;
+        new Thread(() -> { String code = null, why = null;
+            try { code = OnlineBridge.create(srv, n, fam, ver, pass, pub); } catch (Exception e) { why = String.valueOf(e.getMessage()); }
+            final String cd = code, w = why;
+            a.runOnUiThread(() -> { making = false; if (cd == null) { say(t(a, "Can't reach the server (%s).", w)); freshOnline(); return; }
+                draft.remove("rname"); draft.remove("rpass"); onlineJoin(a, cd, pass); say(t(a, "Room made. Its code is %s: give it to your friends.", cd)); if (page.equals("online")) go("online"); }); }, "online-make").start();
+    }
+    private static void flat(View b) { ((LinearLayout.LayoutParams) b.getLayoutParams()).topMargin = 0; }   // a button beside text, centred: its margin above would push it out of the row
+    private static void line(Activity a, LinearLayout c, String s, int color) { TextView v = text(a, s, 14, color, false); v.setPadding(0, dp(a, 4), 0, 0); c.addView(v); }
+    private static void together(Activity a) {
+        OnlineBridge b = OnlineBridge.get(); OnlineBridge.State st = b.state(); OnlineBridge.Room rm = b.room(); String err = b.error(); Together g = Together.parse(roomNow()); drawnOnline = onlineNow(); talkView = null;
+        OnlineBridge.listener = () -> a.runOnUiThread(GameMenu::freshOnline); tellMods(a);
+        heading(a, t(a, "Play together"));
+        LinearLayout c = card(a); c.postDelayed(new Runnable() { public void run() { if (c.isAttachedToWindow()) { freshOnline(); c.postDelayed(this, 1000); } } }, 1000);
+        if (st == OnlineBridge.State.OFF) {
+            titleRow(a, c, t(a, "Play online with friends"), null);
+            under(a, c, GameSettings.galar(a) ? t(a, "Trades, battles and Max Raids with friends anywhere. Make a room and send its code, or enter a friend's.") : za(a) ? t(a, "Trades and link battles with friends anywhere. Make a room and send its code, or enter a friend's.") : t(a, "Trade Pokémon with friends anywhere. Make a room and send its code, or enter a friend's."));
+            if (GameSettings.get(a, "DM_ONLINE_SERVER").isEmpty()) under(a, c, t(a, "Uses the project's free room server (%s). Your room name, messages and the game's link traffic pass through it.", OnlineBridge.OFFICIAL));
+            LinearLayout r = new LinearLayout(a); c.addView(r);
+            button(a, r, making ? t(a, "Making the room…") : t(a, "Make a room"), true, () -> { ready(a); makeRoom(a, "", "", false); redraw(); });
+            LinearLayout jc = card(a); titleRow(a, jc, t(a, "Join with a code"), null);
+            EditText cd = draftField(a, jc, t(a, "room code, or the whole invitation"), "jcode", ""), pw = draftField(a, jc, t(a, "password (if it has one)"), "jpass", "");
+            LinearLayout jr = new LinearLayout(a); jc.addView(jr);
+            button(a, jr, t(a, "Join"), true, () -> { String v = Together.code(cd.getText().toString()); if (v.isEmpty()) { say(t(a, "Enter the room's code, like K7QX2M.")); return; }
+                String p = pw.getText().toString(); draft.remove("jcode"); draft.remove("jpass"); ready(a); onlineJoin(a, v, p); go("online"); });
+        } else {
+            boolean in = st == OnlineBridge.State.IN_ROOM; String code = b.code().isEmpty() ? GameSettings.get(a, "DM_ONLINE_ROOM") : b.code(), title;
+            if (in && rm != null) title = t(a, "Room \"%s\" · code %s", rm.name, rm.code);
+            else if (st == OnlineBridge.State.RETRYING) title = err.equals("lost") ? t(a, "Connection lost: connecting again…") : t(a, "Can't reach the server: trying again…");
+            else if (st == OnlineBridge.State.REFUSED) title = err.equals("password") ? t(a, "Wrong password.") : err.equals("full") ? t(a, "The room is full.")
+                : err.equals("game") ? t(a, "That room is for another game.") : err.equals("gone") ? t(a, "That room doesn't exist any more.") : t(a, "The server turned the room down.");
+            else title = t(a, "Connecting to the server…");
+            List<OnlineBridge.Member> ms = b.members(); titleRow(a, c, title, in ? t(a, "%d of %d players", ms.size(), rm == null ? 8 : rm.max) + (way(a).isEmpty() ? "" : " · " + way(a)) : null);
+            if (in) { String mine = GameSettings.version(a); for (OnlineBridge.Member m : ms) if (m.id == b.myId()) mine = m.version;
+                for (OnlineBridge.Member m : ms) { boolean us = m.id == b.myId(), ver = !m.version.isEmpty() && !Together.version(m.version).equals(Together.version(mine)), mod = !ver && !m.version.isEmpty() && !Together.sameMods(m.version, mine);
+                    line(a, c, "• " + (us ? t(a, "%s (you)", m.name) : m.away ? t(a, "%s: connection lost, waiting for them", m.name) : ver ? t(a, "%s: another game version (%s)", m.name, Together.version(m.version))
+                        : mod ? t(a, "%s: other mods or cheats than yours", m.name) : m.name), !us && (ver || mod || m.away) ? WARN : TEXT); }
+                if (ms.size() < 2) under(a, c, t(a, "Nobody else is here yet: send the invitation to your friends.")); }
+            LinearLayout r = new LinearLayout(a); c.addView(r);
+            if (in) { button(a, r, t(a, "Invite"), true, () -> { String inv = t(a, "Play %s with me! In the app: menu, Online, Join with a code: %s", GameSettings.game(a)[1], code);
+                    try { a.startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, inv), null)); } catch (Exception e) { say(t(a, "Room code %s copied.", code)); } });
+                button(a, r, t(a, "Copy code"), false, () -> { android.content.ClipboardManager cm = (android.content.ClipboardManager) a.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("room", code)); say(t(a, "Room code %s copied.", code)); }); }
+            if (st == OnlineBridge.State.REFUSED && !code.isEmpty() && !err.equals("gone")) {
+                EditText pw = err.equals("password") ? draftField(a, c, t(a, "password"), "jpass", "") : null;
+                button(a, r, t(a, "Try again"), true, () -> { String p = pw == null ? onlinePass(a) : pw.getText().toString(); draft.remove("jpass"); onlineJoin(a, code, p); go("online"); }); }
+            button(a, r, t(a, "Leave room"), false, () -> { onlineLeave(a); go("online"); });
+            if (in) {
+                LinearLayout tc = card(a); titleRow(a, tc, t(a, "Messages"), null); talkView = text(a, "", 14, TEXT, false); talkView.setPadding(0, dp(a, 4), 0, 0); tc.addView(talkView); showTalk();
+                LinearLayout q = null; int qn = 0;   // (two on a line: they fit in every language)
+                for (String s : new String[] { GameSettings.galar(a) ? t(a, "Raid open!") : t(a, "Trade?"), t(a, "Ready"), t(a, "One moment"), t(a, "Thanks!") }) { if (qn++ % 2 == 0) { q = new LinearLayout(a); tc.addView(q); } button(a, q, s, false, () -> { if (!b.say(s)) say(t(a, "Not sent: no connection to the room.")); }); }
+                EditText m = draftField(a, tc, t(a, "message to the room"), "talk", ""); m.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(200) });
+                LinearLayout s = new LinearLayout(a); tc.addView(s);
+                Runnable send = () -> { if (m.getText().toString().trim().isEmpty()) return; if (b.say(m.getText().toString())) m.setText(""); else say(t(a, "Not sent: no connection to the room.")); };
+                m.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND); m.setOnEditorActionListener((v, id, e) -> { if (id != android.view.inputmethod.EditorInfo.IME_ACTION_SEND) return false; send.run(); return true; });
+                button(a, s, t(a, "Send"), true, send);
+                boolean tell = !GameSettings.get(a, "DM_ONLINE_TALK").equals("off");
+                toggle(a, t(a, "Show messages over the game"), t(a, "A short notice when someone in the room writes or joins."), tell, () -> { GameSettings.set(a, "DM_ONLINE_TALK", tell ? "off" : ""); redraw(); });
+            }
+        }
+        // the game's own session, by Wi-Fi or room alike
+        if (g.in) { LinearLayout sc = card(a); titleRow(a, sc, g.host ? t(a, "Your link session") : t(a, "Link session"), t(a, "%d of %d players", g.players, g.max));
+            for (Together.Player p : g.list) { LinearLayout row = new LinearLayout(a); row.setGravity(Gravity.CENTER_VERTICAL); boolean o = g.otherMods(p); String n = p.name.isEmpty() ? t(a, "Player %d", p.node + 1) : p.name;
+                row.addView(text(a, "• " + (p.us ? t(a, "%s (you)", n) : o ? t(a, "%s: other mods or cheats than yours", n) : n), 14, o ? WARN : TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+                if (g.host && !p.us) flat(button(a, row, t(a, "Remove"), false, () -> confirm(a, t(a, "Remove %s from your session? They can't come back for a minute.", n), t(a, "Remove"), () -> { boolean ok = false; try { ok = nativeKick(p.node); } catch (UnsatisfiedLinkError e) { }
+                    say(ok ? t(a, "%s was removed.", n) : t(a, "%s is not in the session any more.", n)); redraw(); })));
+                sc.addView(row); }
+            for (Together.Player p : g.list) if (g.otherMods(p)) { under(a, sc, GameSettings.galar(a) ? t(a, "Other mods can make a battle or raid drift apart or stop. If that happens, use the same mods on every phone.") : t(a, "Other mods can make a trade fail. If that happens, use the same mods on both phones.")); break; }
+        } else if (!g.near.isEmpty()) { LinearLayout nc = card(a); titleRow(a, nc, t(a, "Games open now"), null);
+            for (Together.Near n : g.near) line(a, nc, "• " + (n.name.isEmpty() ? "?" : n.name) + " · " + t(a, "%d of %d players", n.players, n.max) + " · " + (n.online ? t(a, "online room") : t(a, "Wi-Fi")), TEXT);
+            under(a, nc, GameSettings.galar(a) ? t(a, "Join from inside the game: open the Y-Comm (Y).") : za(a) ? t(a, "Join from inside the game: Link Play, then Nearby Players.") : t(a, "Join from inside the game: talk to Simona at the Trading Post.")); }
+        if (GameSettings.galar(a)) { LinearLayout h = card(a); titleRow(a, h, t(a, "In the game"), null);
+            under(a, h, t(a, "Trade or battle: everyone presses Y and picks Link Trade or Link Battle, with the same Link Code."));
+            under(a, h, t(a, "Max Raid: one player picks Invite Others at the den; the others press Y and pick the raid from the list.")); }
+        else if (za(a)) { LinearLayout h = card(a); titleRow(a, h, t(a, "In the game"), null);
+            under(a, h, t(a, "Trade or battle: both players open Link Play in the game's menu, pick Nearby Players (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.")); }
+        else if (GameSettings.arceus(a)) { LinearLayout h = card(a); titleRow(a, h, t(a, "In the game"), null);
+            under(a, h, t(a, "Trade: both players talk to Simona at the Trading Post in Jubilife Village, choose to trade with someone nearby (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.")); }
+    }
     private static void onlinePlay(Activity a) {
-        heading(a, t(a, "Online play"));
-        note(a, t(a, "Link battles, trades and raids with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too."));
+        heading(a, t(a, "Room server and open rooms"));
+        note(a, GameSettings.galar(a) ? t(a, "Link battles, trades and raids with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.") : za(a) ? t(a, "Link battles and trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.") : t(a, "Trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too."));
         OnlineBridge b = OnlineBridge.get(); String srv = GameSettings.get(a, "DM_ONLINE_SERVER"); boolean up = b.port() > 0;
-        // (the bridge tells the page when the room changes; not while the player types in a field, which a redraw would empty)
-        OnlineBridge.listener = () -> a.runOnUiThread(() -> { if (dlg != null && dlg.isShowing() && page.equals("online") && !(a.getCurrentFocus() instanceof EditText)) redraw(); });
         { LinearLayout c = card(a);
           titleRow(a, c, srv.isEmpty() ? t(a, "No room server") : t(a, "Server: %s", srv), RESTART.contains("DM_ONLINE_SERVER") ? t(a, "Applies next start") : null);
           EditText sv = draftField(a, c, t(a, "server address (like name.workers.dev)"), "server", srv.isEmpty() ? OnlineBridge.OFFICIAL : srv);   // (the project's own server offered; nothing connects until Save)
           LinearLayout r = new LinearLayout(a); c.addView(r);
           button(a, r, t(a, "Save"), true, () -> { String v = sv.getText().toString().trim().replaceAll("/+$", ""); draft.remove("server");
               if (v.isEmpty() || v.equals(srv)) { go("online"); return; }
-              if (!srv.isEmpty()) onlineLeave(a);
-              GameSettings.set(a, "DM_ONLINE_SERVER", v); GameSettings.set(a, "DM_RELAY_ROOM", "");   // (the older online room would take local play over)
-              if (!GameSettings.get(a, "DM_LDN").equals("1")) { GameSettings.set(a, "DM_LDN", "1"); RESTART.add("DM_LDN"); say(t(a, "Local play is on now: online play runs through it.")); }
-              if (!up) RESTART.add("DM_ONLINE_SERVER"); browsed = null; browseNote = ""; go("online"); });
-          if (!srv.isEmpty()) button(a, r, t(a, "Clear"), false, () -> { onlineLeave(a); GameSettings.set(a, "DM_ONLINE_SERVER", ""); draft.remove("server"); browsed = null; RESTART.add("DM_ONLINE_SERVER"); go("online"); }); }
+              useServer(a, v); go("online"); });
+          if (!srv.isEmpty()) button(a, r, t(a, "Clear"), false, () -> { onlineLeave(a); GameSettings.set(a, "DM_ONLINE_SERVER", ""); draft.remove("server"); browsed = null; peersNow(a); go("online"); }); }
         if (srv.isEmpty()) return;
         { LinearLayout c = card(a); titleRow(a, c, t(a, "Your name in rooms"), null);
           EditText nm = draftField(a, c, t(a, "your name"), "name", onlineName(a));
           LinearLayout r = new LinearLayout(a); c.addView(r);
           button(a, r, t(a, "Save"), false, () -> { String v = nm.getText().toString().trim(); if (!v.isEmpty()) GameSettings.set(a, "DM_ONLINE_NAME", v.length() > 32 ? v.substring(0, 32) : v); draft.remove("name"); go("online"); }); }
-        if (!up) { note(a, t(a, "Online play starts with the next start of the game: restart it (the card at the top), then come back here to find or make a room.")); return; }
-        if (!GameSettings.get(a, "DM_LDN").equals("1")) note(a, t(a, "Local play is off (above): turn it on and restart the game, or the game won't see the room."));
-        // the room this phone is in, and who else is
-        { LinearLayout c = card(a); OnlineBridge.State st = b.state(); OnlineBridge.Room rm = b.room(); String err = b.error();
-          String title, tag = null;
-          if (st == OnlineBridge.State.IN_ROOM && rm != null) { title = t(a, "Room \"%s\" · code %s", rm.name, rm.code); tag = t(a, "%d players", b.members().size()); }
-          else if (st == OnlineBridge.State.CONNECTING) title = t(a, "Connecting to the server…");
-          else if (st == OnlineBridge.State.RETRYING) title = err.equals("lost") ? t(a, "Connection lost: connecting again…") : t(a, "Can't reach the server: trying again…");
-          else if (st == OnlineBridge.State.REFUSED) title = err.equals("password") ? t(a, "Wrong password.") : err.equals("full") ? t(a, "The room is full.")
-              : err.equals("game") ? t(a, "That room is for another game.") : err.equals("gone") ? t(a, "That room doesn't exist any more.") : t(a, "The server turned the room down.");
-          else title = t(a, "Not in a room");
-          titleRow(a, c, title, tag);
-          if (st == OnlineBridge.State.IN_ROOM) {
-              String ver = GameSettings.version(a);
-              for (OnlineBridge.Member m : b.members()) {
-                  String l = m.id == b.myId() ? t(a, "%s (you)", m.name) : m.away ? t(a, "%s: connection lost, waiting for them", m.name)
-                      : !m.version.isEmpty() && !m.version.equals(ver) ? t(a, "%s: another game version (%s)", m.name, m.version) : m.name;
-                  TextView mt = text(a, "• " + l, 14, TEXT, false); mt.setPadding(0, dp(a, 4), 0, 0); c.addView(mt);
-              }
-              TextView h = text(a, t(a, "Now use the game's own local link options (link trades, link battles, raids): the others in the room are the players nearby."), 13, SUB, false);
-              h.setPadding(0, dp(a, 8), 0, 0); c.addView(h);
-          }
-          LinearLayout r = new LinearLayout(a); c.addView(r);
-          String code = b.code().isEmpty() ? GameSettings.get(a, "DM_ONLINE_ROOM") : b.code();
-          if (st == OnlineBridge.State.IN_ROOM) button(a, r, t(a, "Copy code"), false, () -> { android.content.ClipboardManager cm = (android.content.ClipboardManager) a.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-              if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("room", code)); say(t(a, "Room code %s copied.", code)); });
-          if (st == OnlineBridge.State.REFUSED && !code.isEmpty() && !err.equals("gone")) button(a, r, t(a, "Try again"), true, () -> { onlineJoin(a, code, onlinePass(a)); go("online"); });
-          if (st != OnlineBridge.State.OFF) button(a, r, t(a, "Leave room"), false, () -> { onlineLeave(a); go("online"); }); }
+        if (!up) { note(a, t(a, "Online play starts with the next start of the game: restart it, then come back here to find or make a room.")); return; }
+        if (!ldnOn(a)) note(a, t(a, "Local play is off (above): turn it on, or the game won't see the room."));
         // the open rooms of this game (Sword and Shield together, Scarlet and Violet together: OnlineBridge.family)
         { LinearLayout c = card(a); titleRow(a, c, t(a, "Open rooms"), null);
           if (!browseNote.isEmpty()) { TextView n = text(a, browseNote, 13, SUB, false); n.setPadding(0, dp(a, 4), 0, 0); c.addView(n); }
@@ -1513,9 +1613,9 @@ public final class GameMenu {
               LinearLayout row = new LinearLayout(a); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(0, dp(a, 6), 0, 0);
               TextView rt = text(a, (rm.password ? "🔒 " : "") + rm.name + "\n" + t(a, "%d of %d players · version %s", rm.players, rm.max, rm.version.isEmpty() ? "?" : rm.version), 14, TEXT, false);
               row.addView(rt, new LinearLayout.LayoutParams(0, -2, 1));
-              button(a, row, t(a, "Join"), true, () -> { String p = pw == null ? "" : pw.getText().toString();
+              flat(button(a, row, t(a, "Join"), true, () -> { String p = pw == null ? "" : pw.getText().toString();
                   if (rm.password && p.isEmpty()) { say(t(a, "This room has a password: enter it above Join.")); return; }
-                  onlineJoin(a, rm.code, rm.password ? p : ""); go("online"); });
+                  onlineJoin(a, rm.code, rm.password ? p : ""); go("online"); }));
               c.addView(row);
           }
           LinearLayout r = new LinearLayout(a); c.addView(r);
@@ -1527,7 +1627,7 @@ public final class GameMenu {
                   final List<OnlineBridge.Room> got = l; final String n = note;
                   a.runOnUiThread(() -> { browsed = got; browseNote = n; if (dlg != null && dlg.isShowing() && page.equals("online")) redraw(); }); }, "online-rooms").start(); }); }
         // a new room: its name, a password if wanted, listed or not
-        { LinearLayout c = card(a); titleRow(a, c, t(a, "Make a room"), null);
+        { LinearLayout c = card(a); titleRow(a, c, t(a, "Make a room with a name or password"), null);
           EditText nm = draftField(a, c, t(a, "room name"), "rname", t(a, "%s's room", onlineName(a)));
           EditText pw = draftField(a, c, t(a, "password (optional)"), "rpass", "");
           LinearLayout chips = new LinearLayout(a); chips.setPadding(0, dp(a, 10), 0, 0); c.addView(chips);
@@ -1536,20 +1636,7 @@ public final class GameMenu {
           TextView d = text(a, createPublic ? t(a, "Listed: everyone playing this game sees it under Open rooms.") : t(a, "Code only: only players you give the code to can join."), 13, SUB, false);
           d.setPadding(0, dp(a, 6), 0, 0); c.addView(d);
           LinearLayout r = new LinearLayout(a); c.addView(r);
-          button(a, r, t(a, "Make the room"), true, () -> { String n = nm.getText().toString().trim(), p = pw.getText().toString(); boolean pub = createPublic;
-              String fam = OnlineBridge.family(GameSettings.game(a)[0]), ver = GameSettings.version(a); say(t(a, "Making the room…"));
-              new Thread(() -> { String code = null, why = null;
-                  try { code = OnlineBridge.create(srv, n.isEmpty() ? t(a, "%s's room", onlineName(a)) : n, fam, ver, p, pub); } catch (Exception e) { why = String.valueOf(e.getMessage()); }
-                  final String cd = code, w = why;
-                  a.runOnUiThread(() -> { if (cd == null) { say(t(a, "Can't reach the server (%s).", w)); return; }
-                      draft.remove("rname"); draft.remove("rpass"); onlineJoin(a, cd, p); say(t(a, "Room made. Its code is %s: give it to your friends.", cd)); go("online"); }); }, "online-make").start(); }); }
-        // a friend's room, by its code
-        { LinearLayout c = card(a); titleRow(a, c, t(a, "Join with a code"), null);
-          EditText cd = draftField(a, c, t(a, "room code"), "jcode", ""); EditText pw = draftField(a, c, t(a, "password (if it has one)"), "jpass", "");
-          LinearLayout r = new LinearLayout(a); c.addView(r);
-          button(a, r, t(a, "Join"), true, () -> { String v = cd.getText().toString().replaceAll("\\s+", "").toUpperCase(java.util.Locale.ROOT);
-              if (!v.matches("[A-Z0-9]{4,12}")) { say(t(a, "Enter the room's code, like K7QX2M.")); return; }
-              draft.remove("jcode"); draft.remove("jpass"); onlineJoin(a, v, pw.getText().toString()); go("online"); }); }
+          button(a, r, t(a, "Make the room"), true, () -> { needLdn(a); makeRoom(a, nm.getText().toString().trim(), pw.getText().toString(), createPublic); }); }
     }
     // About: whether this copy is an official build (BuildSigner: signed with the release key), the credits, and the licences the APK carries (assets/licenses,
     //   build_apk.py). The app is GPL-3.0-or-later (its older code also MIT): its copyright and licence notice must stay with every copy, so a repack that strips this page breaks the licence
@@ -1650,11 +1737,11 @@ public final class GameMenu {
         if (lobby) { LinearLayout rr = new LinearLayout(a); tc.addView(rr);
             button(a, rr, t(a, "Reroll den"), true, () -> { boolean ok = false; try { ok = nativeDenReroll(); } catch (UnsatisfiedLinkError e) { }
                 if (ok) { if (dlg != null) dlg.dismiss(); } else say(t(a, "Not in a den lobby: Invite Others at a Max Raid Den first")); }); }
-        if (GameSettings.get(a, "DM_LDN").isEmpty()) { TextView w = text(a, t(a, "Local play (Online) must be on Solo or On for Invite Others to open."), 13, WARN, false); w.setPadding(0, dp(a, 6), 0, 0); tc.addView(w); }
+        if (GameSettings.get(a, "DM_LDN").equals("off")) { TextView w = text(a, t(a, "Local play (Online) must be on Solo or On for Invite Others to open."), 13, WARN, false); w.setPadding(0, dp(a, 6), 0, 0); tc.addView(w); }
         LinearLayout tr = new LinearLayout(a); tc.addView(tr);
         button(a, tr, t(a, "+1 day"), !lobby, () -> { long n = rtcOffset(a) + 86400; set(a, "DM_RTC_OFFSET", String.valueOf(n)); say(t(a, "Game clock: +%d d", n / 86400)); redraw(); });
         if (off != 0) button(a, tr, t(a, "Back to phone time"), false, () -> { set(a, "DM_RTC_OFFSET", ""); say(t(a, "Game clock: phone time")); redraw(); });
-        if (GameSettings.get(a, "DM_LDN").isEmpty()) button(a, tr, t(a, "Local play: Solo"), false, () -> { set(a, "DM_LDN", "solo"); redraw(); }); }
+        if (GameSettings.get(a, "DM_LDN").equals("off")) button(a, tr, t(a, "Local play: Solo"), false, () -> { set(a, "DM_LDN", "solo"); redraw(); }); }
         section(a);
         if (live) action(a, t(a, "Restart the game"), t(a, "Closes the game and opens it again: for settings that apply from the next start"), () -> confirm(a, t(a, "Restart the game? Progress you have not saved in the game is lost, as on the console."),
             t(a, "Restart"), () -> restartNow(a)));

@@ -26,6 +26,8 @@ _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 
 // Front-end publishing: the keyboard / touch path (dm_input_set) and the physical controller path (dm_pad_set) are ORed; press edges are latched until the game's next read so short presses are not lost
 static _Atomic uint64_t g_btn, g_axes, g_latch, g_pad_btn, g_pad_axes, g_pad_latch;
+void dm_ldn_y(void) __attribute__((weak));   // hle_ldn.c: Y opens the Y-Comm (local play, Auto)
+static void y_edge(uint64_t down) { if ((down & DM_BTN_Y) && dm_ldn_y) dm_ldn_y(); }
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
 static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     return (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
@@ -62,7 +64,7 @@ int dm_cam_aim_pct(void) { return pct_env(&dm_aim_pct, "DM_AIM_SENS", 100); }
 int dm_cam_invert(void) { int v = atomic_load(&dm_invert); if (v < 0) { const char *e = getenv("DM_INVERT_CAM"); v = e ? (strchr(e, 'x') ? 1 : 0) | (strchr(e, 'y') ? 2 : 0) : 0; atomic_store(&dm_invert, v); } return v; }
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (!atomic_load(&dm_touch_cam_own)) { rx = rsens(rx); ry = rsens(ry); } lsens(&lx, &ly);
-    uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
+    uint64_t old = atomic_exchange(&g_btn, buttons); y_edge(buttons & ~old); atomic_fetch_or(&g_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
 }
 // Gyro aiming (DM_GYRO: "aim" = while ZL is held, as the game aims; "on" = always; off by default): the phone's gyroscope turns the camera, added to the right stick
 //   of every source. GameActivity.java reads the sensor and hands its rates in radians per second about the screen as it is held (yaw: turning left / right,
@@ -79,16 +81,16 @@ static int32_t gyro_axis(float r) {
 void dm_gyro_set(float yaw, float pitch) { atomic_store(&g_gyro, pack(0, 0, gyro_axis(yaw), gyro_axis(pitch))); atomic_store(&g_gyro_t, now_ns()); }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     rx = rsens(rx); ry = rsens(ry); lsens(&lx, &ly);
-    uint64_t old = atomic_exchange(&g_pad_btn, buttons); atomic_fetch_or(&g_pad_latch, buttons & ~old); atomic_store(&g_pad_axes, pack(lx, ly, rx, ry));
+    uint64_t old = atomic_exchange(&g_pad_btn, buttons); y_edge(buttons & ~old); atomic_fetch_or(&g_pad_latch, buttons & ~old); atomic_store(&g_pad_axes, pack(lx, ly, rx, ry));
 }
 // Timed presses from the host itself (the Android touch menu driver, touch_menu.c): buttons held until the given time, ORed with the other sources
 static _Atomic uint64_t g_auto_btn, g_auto_until;
 static _Atomic uint64_t g_auto_frame;   // ... and until the game has shown this frame (dm_input_press_frames)
-void dm_input_press(uint64_t buttons, uint64_t hold_ns) { atomic_store(&g_auto_frame, 0); atomic_store(&g_auto_until, now_ns() + hold_ns); atomic_store(&g_auto_btn, buttons); atomic_fetch_or(&g_latch, buttons); }
+void dm_input_press(uint64_t buttons, uint64_t hold_ns) { y_edge(buttons); atomic_store(&g_auto_frame, 0); atomic_store(&g_auto_until, now_ns() + hold_ns); atomic_store(&g_auto_btn, buttons); atomic_fetch_or(&g_latch, buttons); }
 // Held for at least hold_ns and at least the next `frames` frames the game shows: some of its controls act only on a button held across several of its frames
 // (Legends: Arceus's item selector takes L / R so; at 5 fps, in the Android Emulator, 0.2 s was one frame and the press did nothing)
 void dm_input_press_frames(uint64_t buttons, uint64_t hold_ns, unsigned frames) {
-    atomic_store(&g_auto_frame, dm_guest_frame() + frames); atomic_store(&g_auto_until, now_ns() + hold_ns); atomic_store(&g_auto_btn, buttons); atomic_fetch_or(&g_latch, buttons); }
+    y_edge(buttons); atomic_store(&g_auto_frame, dm_guest_frame() + frames); atomic_store(&g_auto_until, now_ns() + hold_ns); atomic_store(&g_auto_btn, buttons); atomic_fetch_or(&g_latch, buttons); }
 // the buttons held now from every source, with the stick directions (NpadButton 16..23): the cheat engine's key conditions (cheats.c, opcode 8)
 uint64_t dm_input_held(void) {
     uint64_t b = atomic_load(&g_btn) | atomic_load(&g_pad_btn); if (now_ns() < atomic_load(&g_auto_until)) b |= atomic_load(&g_auto_btn);

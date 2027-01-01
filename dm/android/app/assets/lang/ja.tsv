@@ -1002,3 +1002,61 @@ Recording 10 seconds in a moment: keep playing where the problem shows.	まも�
 The recording stopped early: %s	記録が途中で止まりました：%s
 BUG CAPTURE button	BUG CAPTUREボタン
 On: at the top right of the game, one tap records a bug	オン: ゲームの右上に表示、タップすると不具合を記録
+Auto: on when you open Link Play. Trades and link battles with phones on the same Wi-Fi.	自動：ゲーム内の通信プレイを開くとオンになります。同じWi-Fiのスマホと交換や通信対戦ができます。
+Plays with ZA Recomp on PC too (Pokémon Legends: Z-A 2.0.2): on the same Wi-Fi, Link Play > Nearby Players finds each other. Over a VPN, enter the PC's VPN address below; nothing needs setting on the PC.	PCのZA Recompとも遊べます（Pokémon LEGENDS Z-A 2.0.2）：同じWi-Fiなら「通信プレイ」→「近くの人」で見つかります。VPNの場合は下にPCのVPNアドレスを入力してください。PC側の設定は不要です。
+%d of %d players	%d / %d人
+%s is not in the session any more.	%sさんはもうセッションにいません。
+%s joined the room	%sさんがルームに入りました
+%s was removed.	%sさんを外しました。
+%s: other mods or cheats than yours	%s：Modやチートがあなたと違います
+A short notice when someone in the room writes or joins.	ルームの誰かが書き込んだり入ったりしたときに、短いお知らせを出します。
+Auto: starts when you press Y (the Y-Comm) and stops 10 minutes after you last used it. For a Max Raid's Invite Others, press Y once before, or choose On.	自動：Yボタン（YY通信）を押すと始まり、最後に使ってから10分で止まります。マックスレイドバトルの「ほかの人を誘う」を使うときは、先に一度Yを押すか「オン」を選んでください。
+Games open now	いま募集中のゲーム
+In the game	ゲームの中で
+Invite	招待する
+Join from inside the game: Link Play, then Nearby Players.	ゲームの中で参加します：「通信プレイ」→「近くの人」。
+Join from inside the game: open the Y-Comm (Y).	ゲームの中で参加します：YY通信（Y）を開いてください。
+Join from inside the game: talk to Simona at the Trading Post.	ゲームの中で参加します：ムラの交換所の受付に話しかけてください。
+Link battles and trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.	ルームサーバーを通して、どこにいるプレイヤーとも通信対戦や交換ができます。無料です：Cloudflareに数分で自分のサーバーを立てられます（プロジェクトのdm/serverフォルダに手順があります）。フレンドのサーバーを使ってもかまいません。モバイルデータでも使えます。
+Trades with players anywhere, through a room server. It's free: host your own on Cloudflare in a few minutes (the project's dm/server folder explains how), or use a friend's. Works on mobile data too.	ルームサーバーを通して、どこにいるプレイヤーとも交換ができます。無料です：Cloudflareに数分で自分のサーバーを立てられます（プロジェクトのdm/serverフォルダに手順があります）。フレンドのサーバーを使ってもかまいません。モバイルデータでも使えます。
+Link session	通信セッション
+Your link session	あなたの通信セッション
+Local play is off (above): turn it on, or the game won't see the room.	ローカル通信がオフです（上の設定）。オンにしないと、ゲームからルームが見えません。
+Make a room with a name or password	名前やパスワード付きのルームを作る
+Max Raid: one player picks Invite Others at the den; the others press Y and pick the raid from the list.	マックスレイドバトル：1人が巣穴で「ほかの人を誘う」を選び、ほかの人はYを押してリストからレイドを選びます。
+Messages	メッセージ
+Nobody else is here yet: send the invitation to your friends.	まだほかに誰もいません。フレンドに招待を送ってください。
+Not sent: no connection to the room.	送信できませんでした：ルームに接続していません。
+On: trades and link battles with phones on the same Wi-Fi.	オン：同じWi-Fiの端末と交換や通信対戦ができます。
+On: trades with phones on the same Wi-Fi.	オン：同じWi-Fiの端末と交換ができます。
+One moment	ちょっと待って
+Online play starts with the next start of the game: restart it, then come back here to find or make a room.	オンラインプレイは次にゲームを起動したときから使えます。再起動してから、ここでルームを探すか作ってください。
+Other mods can make a battle or raid drift apart or stop. If that happens, use the same mods on every phone.	Modが違うと、対戦やレイドがずれたり止まったりすることがあります。そのときは全員の端末で同じModを使ってください。
+Other mods can make a trade fail. If that happens, use the same mods on both phones.	Modが違うと、交換に失敗することがあります。そのときは両方の端末で同じModを使ってください。
+Play %s with me! In the app: menu, Online, Join with a code: %s	いっしょに%sで遊ぼう！アプリのメニュー →「オンライン」→「コードで参加」：%s
+Play online with friends	フレンドとオンラインで遊ぶ
+Play together	いっしょに遊ぶ
+Raid open!	レイド募集中！
+Ready	準備OK
+Remove	外す
+Remove %s from your session? They can't come back for a minute.	%sさんをセッションから外しますか？1分間は戻れません。
+Room server and open rooms	ルームサーバーと公開ルーム
+Send	送信
+Show messages over the game	ゲーム画面の上にメッセージを表示
+Thanks!	ありがとう！
+Trade Pokémon with friends anywhere. Make a room and send its code, or enter a friend's.	離れたフレンドとポケモンを交換できます。ルームを作ってコードを送るか、フレンドのコードを入力してください。
+Trade or battle: both players open Link Play in the game's menu, pick Nearby Players (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.	交換・対戦：2人ともゲームのメニューで「通信プレイ」→「近くの人」を選び（フレンドが遠くにいても、ルームの中では近くの人になります）、同じリンクコードを入力します。
+Trade or battle: everyone presses Y and picks Link Trade or Link Battle, with the same Link Code.	交換・対戦：全員がYを押して通信交換か通信対戦を選び、同じリンクコードを使います。
+Trade: both players talk to Simona at the Trading Post in Jubilife Village, choose to trade with someone nearby (also when your friend is far away: the room makes you neighbours), and enter the same Link Code.	交換：2人ともムラの交換所の受付に話しかけ、近くの人との交換を選び（フレンドが遠くにいても、ルームの中では近くの人になります）、同じリンクコードを入力します。
+Trade?	交換する？
+Trades and link battles with friends anywhere. Make a room and send its code, or enter a friend's.	離れたフレンドと交換や通信対戦ができます。ルームを作ってコードを送るか、フレンドのコードを入力してください。
+Trades, battles and Max Raids with friends anywhere. Make a room and send its code, or enter a friend's.	離れたフレンドと交換・対戦・マックスレイドバトルができます。ルームを作ってコードを送るか、フレンドのコードを入力してください。
+Uses the project's free room server (%s). Your room name, messages and the game's link traffic pass through it.	プロジェクトの無料ルームサーバー（%s）を使います。ルームでの名前、メッセージ、ゲームの通信データはここを通ります。
+Wi-Fi	Wi-Fi
+good connection	接続は良好
+fair connection	接続はふつう
+slow connection	接続が遅い
+message to the room	ルームへのメッセージ
+online room	オンラインルーム
+password	パスワード
+room code, or the whole invitation	ルームコード、または招待文の全体

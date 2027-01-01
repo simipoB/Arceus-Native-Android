@@ -11,7 +11,15 @@ This page covers how local play works and how to test it. To set it up, see **Lo
 | Older online room | `DM_RELAY_ROOM` still set (versions before 12-17) | `dm/host/hle_relay.c` + `dm/server/room_server.py` |
 | Earlier protocol | `DM_LDN_PROTO=old` (env.txt), and Galar's Solo mode | `dm/host/hle_ldn.c` (PKLDN1) |
 
-`hle_ldn.c` takes over the game's `nn::ldn` calls and passes them to one of these paths. Local play is off by default (`DM_LDN`). Mods and cheats may stay on (since 12-17): the player decides.
+`hle_ldn.c` takes over the game's `nn::ldn` calls and passes them to one of these paths. Sword / Shield default to **Auto** (`DM_LDN` unset; see below); the other games to off. Mods and cheats may stay on (since 12-17): the player decides.
+
+## Auto: local play starts with Y
+
+Sword / Shield ask for local wireless all the time in the field, about 1,000 times in one logged session, whether or not Y was ever pressed. Always on, that means hosting in the background; always off, Y ends in an error. Auto (`hle_ldn.c`) is off until Y is pressed, then on for 10 minutes after the last press. It stays on while others are in the session and while an online room is joined.
+
+- **Invite Others at a den** does not go through Y. Press Y once before, join a room, or choose On.
+- **Nobody can be reached** (no Wi-Fi, no room, no friend's address): the Y-Comm opens on this phone alone and finds nobody, instead of failing with 2618-0006. Each new `Initialize` looks for a network again.
+- `DM_LDN=off` is Off, `1` is On, `solo` is the den-skip lobby.
 
 ## The Wi-Fi / VPN protocol
 
@@ -25,7 +33,9 @@ From 12-17 on, the apps speak the local-wireless protocol of [ZA Recomp](https:/
   - its own members.
 - **Scanning:** a scan sends `PROBE`, so every host answers at once. It returns the networks heard in the last 1.5 s that pass the game's scan filter.
 - **Joining:** `CONNECT` carries the session id, the user name, the local communication version and, from our apps only, the game's passphrase. The host answers with `ACCEPT` (node id plus `NetworkInfo`) or `REFUSE`. After that, every change to the node list goes to all members as `NETINFO`. `LEAVE` means a station leaves; `CLOSE` means the host ends the network.
-- **Signal lost:** a station that hears nothing from its host for 5 s reports the network as lost. The game's sockets on that network then fail with `ENETDOWN`, which is how the game learns the session is over.
+- **Player list:** a member also takes the list from its host's announcements, so a lost `NETINFO` is made good within a second. A list that lacks the member for 3 s means the host dropped it.
+- **Sign of life:** each member sends `ALIVE` (type 11, ours only) to the host once a second. A member that has sent one and then goes silent for 5 s is removed, so a killed app doesn't hold a raid slot. ZA Recomp and our 1.2.0 send none and are never timed out.
+- **Signal lost:** a station that hears nothing from its host for 5 s reports the network as lost. In an online room both limits are 15 s, so a phone can change networks and stay in the raid. The game's sockets on that network then fail with `ENETDOWN`, which is how the game learns the session is over.
 - **Game data:** the game's own traffic (Pia) runs on a virtual network, `10.114.0.<node + 1>/24`:
   - Each datagram travels as `DATA` with `{src ip, src port, dst port, dst ip, payload}`.
   - A station sends everything to its host; the host delivers it or passes it on (a star, as on real local wireless).
@@ -51,7 +61,7 @@ Online play makes a room on a room server into one local network for `hle_zald.c
 - **Leaving:** when a player leaves for good, the bridge tells local play at once, as that player's game would have: `LEAVE` from a member, `CLOSE` from a host. The game ends the session cleanly instead of waiting for its timeout. Quit and Restart send `bye` first.
 - **Traffic:** a host announces 5 times a second. The bridge passes on the same announcement at most once a second per destination (scans keep what they heard for 1.5 s), except when it answers a scan. That keeps the Worker on its free plan.
 - **The project's server:** `nx-online.galar-native.workers.dev` (this folder's `dm/server/cloudflare`, deployed 12-17; its 31-check protocol test passed against it over TLS). The menu offers it in an empty server field; nothing connects until the player saves it. Anyone can run their own instead.
-- **Settings:** `DM_ONLINE_SERVER`, `DM_ONLINE_NAME` and `DM_ONLINE_ROOM` in env.txt; the room password is kept out of env.txt (debug reports carry env.txt). Setting a server needs one restart; joining and leaving rooms works at once after that. Online play needs Local play **On**; saving a server turns it on.
+- **Settings:** `DM_ONLINE_SERVER`, `DM_ONLINE_NAME` and `DM_ONLINE_ROOM` in env.txt; the room password is kept out of env.txt (debug reports carry env.txt). A server, a friend's address and a room all apply at once, without a restart (only leaving an older online room needs one). Online play needs Local play **On** or **Auto**.
 
 Tested on a PC: `dm/server/test_ws_room_server.py` passes against both servers (the Worker under the `workerd` runtime). The real `OnlineBridge.java` on a desktop JVM, with `hle_zald.c` in a test driver, ran each "phone" in a network namespace of its own, so the phones could only reach each other through the server. Through both servers:
 
@@ -61,6 +71,10 @@ Tested on a PC: `dm/server/test_ws_room_server.py` passes against both servers (
 - over TLS: SNI, certificate and host name checks (a certificate for another name is refused).
 
 Not yet tested on phones, or on a deployed Worker.
+
+## Tests on a PC (Linux)
+
+`dm/host/tests`: `t_ldn_auto.c` checks Auto. `run_zald.py` runs four players (`t_zald.c`, one process each) through a raid's lobby and traffic: `raid`, `loss` (5 % of packets and every `NETINFO` lost), `killed`, `hostgone`, and `room`, where the players reach each other only through `ws_room_server.py` and the real `OnlineBridge.java`, and one is cut off for 6 s. The game itself does not run in them: no Max Raid has been played through this yet.
 
 ## Testing with one phone
 
@@ -85,3 +99,14 @@ Local play writes `[ldn]` lines:
 - why a join was refused.
 
 Look for these lines in a debug report.
+
+## Play together (the menu's Online page)
+
+- **Make a room** makes a code-only room on the room server and joins it. If no server is set, it uses the project's own.
+- **Invite** shares the code through Android's share sheet. **Join with a code** takes the code alone or the whole invitation.
+- **Messages** go to everyone in the room (200 characters). With the menu closed they show as a short notice, at most one every 3 seconds. This can be switched off.
+- **Your link session** lists the players the engine sees, by Wi-Fi or room. The host can remove a player, who is then refused for a minute.
+- **Mods**: each app tells the others one value made from its active mods (paths and sizes) and cheats. A difference is shown and never blocks play. In a session it travels in `TP_ALIVE`; in a room it follows the version (`1.3.2+m1a2b3c4d`). A member only knows the host's value. Older versions of the app send none in a session, so nothing is shown for them there.
+
+Code: `Together.java`, `GameMenu.together`, `OnlineBridge.say`, `hle_zald.c` (`dm_ldn_room`, `dm_ldn_kick`, `dm_ldn_set_mods`).
+Tests: `TogetherTest.java`, and `run_zald.py` with `together` and `room`.

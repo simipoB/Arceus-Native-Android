@@ -26,6 +26,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     @Override protected void onCreate(Bundle b) {
         autoSettings();   // before super.onCreate: NativeActivity starts the engine there
         online();
+        netWatch(true); callH.postDelayed(wifiPoll, 5000);
         // local play (hle_ldn.c) finds other phones by Wi-Fi broadcasts, which many phones drop without a multicast lock
         try { android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
               if (wm != null) { android.net.wifi.WifiManager.MulticastLock ml = wm.createMulticastLock("local play"); ml.setReferenceCounted(false); ml.acquire(); } } catch (Exception e) { }
@@ -488,6 +489,7 @@ public final class GameActivity extends NativeActivity implements InputManager.I
     // (held until the game ends, not only while on screen: the game keeps playing in the background by default (android_main.c bg_play), and without the
     //   service Android counts it a cached app and kills it for its CPU use: S25+ 12-10, "EXCESSIVE CPU USAGE" a few minutes after another app came up)
     @Override protected void onDestroy() { if (recCb != null) { android.media.AudioManager am = getSystemService(android.media.AudioManager.class); if (am != null) am.unregisterAudioRecordingCallback(recCb); recCb = null; } callH.removeCallbacks(audioOthersR);
+        netWatch(false); callH.removeCallbacks(wifiPoll); wifiFast(false);
         if (isFinishing()) OnlineBridge.quit();   // (the game closed: out of the room at once)
         GameHold.hold(this, "game", false); liveOn = false; alive = false; if (im != null) im.unregisterInputDeviceListener(this); super.onDestroy(); }
     @Override public void onInputDeviceAdded(int id) { check(); }
@@ -537,17 +539,42 @@ public final class GameActivity extends NativeActivity implements InputManager.I
         } catch (Exception e) { }
     }
     // Online play (OnlineBridge.java, ☰ → Online): with a room server set, the bridge's loopback address joins the friends' addresses that local play announces to
-    //   (DM_LDN_PEERS, hle_zald.c peer_targets). Set here, before the engine reads env.txt (it keeps a value already set), so the player's own VPN friends are kept
-    //   in it. The older online room (DM_RELAY_ROOM, hle_relay.c) would take local play over instead: off while this one is set. The room of last time is joined again
+    //   (DM_LDN_PEERS, hle_zald.c peer_targets). At start it is set before the engine reads env.txt (it keeps a value already set); a server saved while playing
+    //   is handed to the running engine instead (nativeSetting), so no restart is needed. The older online room (DM_RELAY_ROOM) is off while this one is set
     private void online() {
-        String srv = GameSettings.get(this, "DM_ONLINE_SERVER"); if (srv.isEmpty()) return;
-        OnlineBridge.log = s -> android.util.Log.i("online", s);   // (logcat: the debug report carries it)
-        int port = OnlineBridge.get().start(); if (port <= 0) return;
-        String pe = GameSettings.get(this, "DM_LDN_PEERS");
-        try { android.system.Os.setenv("DM_LDN_PEERS", (pe.isEmpty() ? "" : pe + ",") + "127.0.0.1:" + port, true); android.system.Os.setenv("DM_RELAY_ROOM", "", true); }
-        catch (Exception e) { return; }
+        GameMenu.tellMods(this);   // (the others in a session hear which mods: hle_zald.c TP_ALIVE)
+        if (GameSettings.get(this, "DM_ONLINE_SERVER").isEmpty()) return;
+        String pe = onlinePeers(this); if (pe == null) return;
+        try { android.system.Os.setenv("DM_LDN_PEERS", pe, true); android.system.Os.setenv("DM_RELAY_ROOM", "", true); } catch (Exception e) { return; }
         String room = GameSettings.get(this, "DM_ONLINE_ROOM");
-        if (!room.isEmpty() && OnlineBridge.get().state() == OnlineBridge.State.OFF) GameMenu.onlineJoin(this, room, GameMenu.onlinePass(this));
+        if (!room.isEmpty()) new Thread(() -> { GameMenu.modsNow(this); runOnUiThread(() -> { if (!isFinishing() && OnlineBridge.get().state() == OnlineBridge.State.OFF && room.equals(GameSettings.get(this, "DM_ONLINE_ROOM"))) GameMenu.onlineJoin(this, room, GameMenu.onlinePass(this)); }); }, "online-start").start();
+    }
+    static String onlinePeers(android.content.Context c) {   // the player's own friends' addresses and the bridge's; null: no loopback socket
+        OnlineBridge.log = s -> android.util.Log.i("online", s);   // (logcat: the debug report carries it)
+        String pe = GameSettings.get(c, "DM_LDN_PEERS"); if (GameSettings.get(c, "DM_ONLINE_SERVER").isEmpty()) return pe;
+        int port = OnlineBridge.get().start(); if (port <= 0) return null;
+        return (pe.isEmpty() ? "" : pe + ",") + "127.0.0.1:" + port;
+    }
+    // The phone moves to another network (Wi-Fi to mobile data and back): the room's connection is checked at once (OnlineBridge.networkChanged), not when it times out
+    private android.net.ConnectivityManager.NetworkCallback netCb;
+    private void netWatch(boolean on) {
+        android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class); if (cm == null) return;
+        try {
+            if (!on) { if (netCb != null) cm.unregisterNetworkCallback(netCb); netCb = null; return; }
+            netCb = new android.net.ConnectivityManager.NetworkCallback() { @Override public void onAvailable(android.net.Network n) { OnlineBridge.networkChanged(); } };
+            cm.registerDefaultNetworkCallback(netCb);
+        } catch (RuntimeException e) { netCb = null; }
+    }
+    // While in a room or a session with others the Wi-Fi radio does not doze between packets (each doze holds a battle's or raid's packets up to a tenth of a second)
+    private android.net.wifi.WifiManager.WifiLock wifiL;
+    private final Runnable wifiPoll = new Runnable() { public void run() { wifiFast(OnlineBridge.get().state() == OnlineBridge.State.IN_ROOM || GameMenu.inSession()); callH.postDelayed(this, 5000); } };
+    private void wifiFast(boolean on) {
+        if (on == (wifiL != null && wifiL.isHeld())) return;
+        try {
+            if (wifiL == null) { android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE); if (wm == null) return;
+                wifiL = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "nx:session"); wifiL.setReferenceCounted(false); }
+            if (on) wifiL.acquire(); else wifiL.release();
+        } catch (RuntimeException e) { }
     }
     private void check() {
         boolean pad = false; android.os.Vibrator pv = null;

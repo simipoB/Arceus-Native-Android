@@ -22,7 +22,7 @@ import { DurableObject } from "cloudflare:workers";
 
 const MAX_PLAYERS = 8, GRACE_MS = 30000, EMPTY_ROOM_MS = 10 * 60000, LOBBY_REFRESH_MS = 5 * 60000, LOBBY_STALE_MS = 12 * 60000;
 const MAX_DATAGRAM = 1600, BROADCAST = 0xFFFFFFFF, ZALD = [0x5A, 0x41, 0x4C, 0x44];   // ("ZALD" as the little-endian u32 0x444C415A lies in memory)
-const RATE_MSGS = 400, RATE_BYTES = 400000;   // per player and second: the game's busiest traffic (a 4-player raid's host) stays far under it; a flood is dropped
+const RATE_MSGS = 1500, RATE_BYTES = 1500000;   // per player and second: a raid's host passes on every other player's traffic (4 players at 60 packets a second: 540); a flood is dropped
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // (no 0 / O, 1 / I: read out over a call)
 
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" } });
@@ -36,7 +36,8 @@ export default {
     if (p === "/") return json({ service: "nx-online", protocol: 1 });
     if (p === "/rooms" && req.method === "GET") return env.LOBBY.get(env.LOBBY.idFromName("lobby")).fetch("https://lobby/list?game=" + encodeURIComponent(family(url.searchParams.get("game"))));
     if (p === "/rooms" && req.method === "POST") {
-      let b; try { b = await req.json(); } catch { return json({ error: "bad request" }, 400); }
+      let b; try { b = await req.json(); } catch { b = null; }
+      if (!b || typeof b !== "object") return json({ error: "bad request" }, 400);
       const meta = { name: clean(b.name, 32) || "Room", game: family(b.game), version: clean(b.version, 24), public: b.public !== false, password: clean(b.password, 64) };
       if (!meta.game) return json({ error: "no game" }, 400);
       for (let tries = 0; tries < 5; tries++) {   // (a code already in use: another one)
@@ -91,6 +92,7 @@ export class Room extends DurableObject {
     const meta = await this.meta();
     if (!meta) return json({ error: "no such room" }, 404);
     if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json(this.info(meta, this.members(), await this.away()));
+    if (this.ctx.getWebSockets().length >= 3 * MAX_PLAYERS) return json({ error: "too many connections to this room" }, 503);   // (each message looks through them all)
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]); pair[1].serializeAttachment({ at: Date.now() });   // (no id until its hello)
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -99,7 +101,7 @@ export class Room extends DurableObject {
   async webSocketMessage(ws, msg) {
     const me = ws.deserializeAttachment() ?? {};
     if (typeof msg !== "string") {   // a datagram: u32 peer id + the ZALD datagram
-      if (!me.id || msg.byteLength < 4 + 12 || msg.byteLength > 4 + MAX_DATAGRAM) return;
+      if (!me.id || me.gone || msg.byteLength < 4 + 12 || msg.byteLength > 4 + MAX_DATAGRAM) return;
       const b = new Uint8Array(msg); if (b[4] !== ZALD[0] || b[5] !== ZALD[1] || b[6] !== ZALD[2] || b[7] !== ZALD[3]) return;   // (only the local-play protocol: no open proxy)
       if (!this.allow(me.id, msg.byteLength)) return;
       const to = new DataView(msg).getUint32(0);
@@ -108,6 +110,7 @@ export class Room extends DurableObject {
       return;
     }
     let v; try { v = JSON.parse(msg); } catch { return; }
+    if (!v || typeof v !== "object" || me.gone) return;
     if (v.t === "hello" && !me.id) return this.hello(ws, v);
     if (!me.id) return;
     if (v.t === "chat") { const text = clean(v.text, 200); if (text && this.allow(me.id, 2000)) this.tell({ t: "chat", id: me.id, name: me.name, text }); }
@@ -160,7 +163,7 @@ export class Room extends DurableObject {
     const now = Date.now(), away = await this.away(); let left = false;
     for (const [k, a] of Object.entries(away)) if (a.until <= now) { delete away[k]; this.tell({ t: "leave", id: a.id }); left = true; }
     if (left) await this.ctx.storage.put("away", away);
-    for (const ws of this.ctx.getWebSockets()) { const a = ws.deserializeAttachment(); if (a && !a.id && now - a.at > 30000) try { ws.close(4000, "no hello"); } catch { } }
+    for (const ws of this.ctx.getWebSockets()) { const a = ws.deserializeAttachment(); if (a && !a.id && now - a.at > 10000) try { ws.close(4000, "no hello"); } catch { } }
     await this.changed(true);
   }
   // after any change: the lobby told, an empty room forgotten, the next alarm set (the earliest of: an away player's grace, the lobby refresh, an unused room's end)
@@ -185,7 +188,7 @@ export class Room extends DurableObject {
     const away = await this.away(), n = this.members().length + Object.keys(away).length;
     let next = n ? Date.now() + LOBBY_REFRESH_MS : meta.created + EMPTY_ROOM_MS;
     for (const a of Object.values(away)) next = Math.min(next, a.until);
-    if (this.ctx.getWebSockets().some(ws => !ws.deserializeAttachment()?.id)) next = Math.min(next, Date.now() + 31000);
+    if (this.ctx.getWebSockets().some(ws => !ws.deserializeAttachment()?.id)) next = Math.min(next, Date.now() + 11000);
     await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 1000));
   }
 }

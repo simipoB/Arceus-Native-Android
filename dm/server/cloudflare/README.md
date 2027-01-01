@@ -31,7 +31,7 @@ To update it later, run `npx wrangler deploy` again. To remove it, delete the `n
 - The lobby (`GET /rooms`) is another Durable Object. It lists public rooms that have players in them, by game: Sword and Shield share rooms, as do Scarlet and Violet. A Switch 2 Edition shares its Switch 1 game's rooms.
 - A room holds up to 8 players. A player whose connection drops keeps their place for 30 seconds, so switching from Wi-Fi to mobile data doesn't end a trade.
 - A room closes when the last player leaves. A room nobody joins closes after 10 minutes.
-- Only local-play packets pass through, at most 400 a second per player.
+- Only local-play packets pass through, at most 1500 a second per player.
 
 The protocol is described at the top of `worker.js`. `../ws_room_server.py` speaks the same protocol on any PC, and `../test_ws_room_server.py` checks a server against it:
 
