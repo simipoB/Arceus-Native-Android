@@ -92,9 +92,11 @@ export class Room extends DurableObject {
     const meta = await this.meta();
     if (!meta) return json({ error: "no such room" }, 404);
     if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json(this.info(meta, this.members(), await this.away()));
-    if (this.ctx.getWebSockets().length >= 3 * MAX_PLAYERS) return json({ error: "too many connections to this room" }, 503);   // (each message looks through them all)
+    // (each message looks through them all. One being closed does not count: a phone that keeps changing networks leaves several behind)
+    if (this.ctx.getWebSockets().filter(ws => ws.readyState === 1 && !ws.deserializeAttachment()?.gone).length >= 3 * MAX_PLAYERS) return json({ error: "too many connections to this room" }, 503);
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]); pair[1].serializeAttachment({ at: Date.now() });   // (no id until its hello)
+    const at = await this.ctx.storage.getAlarm(); if (at === null || at > Date.now() + 11000) await this.ctx.storage.setAlarm(Date.now() + 11000);   // (looks for one that never says it; its hello sets the next alarm anew)
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
