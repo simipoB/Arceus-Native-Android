@@ -252,11 +252,11 @@ Could not import save data: %s	セーブデータを取り込めませんでし�
 Your files are the base game only: this app needs the %s update too. Choose the update (.nsp, its title ID ends in 800) as well.	選んだファイルは本体ソフトのみです。このアプリには更新データ %s も必要です。更新データ (.nsp、タイトルIDの末尾が 800) も選んでください。
 Bug reports	不具合の報告
 Capture a frame	1 フレームを記録
-Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip). Attach it to your issue.	3 秒以内にこのメニューを閉じ、問題が見える場所にいてください。次のフレームが段階ごとの画像とメモとして Download に保存されます (frame-capture.zip で終わる ZIP)。報告に添付してください。
+Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip).	3 秒以内にこのメニューを閉じ、問題が見える場所にいてください。次のフレームが段階ごとの画像とメモとして Download に保存されます (frame-capture.zip で終わる ZIP)。
 Capturing in 3 seconds: close the menu.	3 秒後に記録します。メニューを閉じてください。
 Not used:	使用されません:
 White screen tests (Mali)	白い画面のテスト (Mali)
-Try one at a time, restart the game, and tell us on GitHub whether the picture changed (a capture helps).	1つずつ試してゲームを再起動し、画面が変わったかGitHubで教えてください（キャプチャがあると助かります）。
+Try one at a time, restart the game, and see whether the picture changed.	1つずつ試してゲームを再起動し、画面が変わったか確認してください。
 Copy the game's uniform data	ゲームのユニフォームデータをコピー
 On: each draw's uniform data is copied when it is recorded, instead of the GPU reading the game's memory directly	オン：各描画のユニフォームデータを記録時にコピーし、GPUがゲームのメモリを直接読まないようにします
 Exact infinities in shaders	シェーダーで無限大を正確に扱う
@@ -278,9 +278,9 @@ Choose a driver	ドライバーを選ぶ
 Start anyway	このまま起動
 A recent Mesa Turnip package for Adreno usually fixes this: choose its .zip as the graphics driver.	Adreno向けの新しいMesa Turnipパッケージで通常は解決します。その.zipをグラフィックドライバーとして選んでください。
 FristOneRR's PanVK driver supports this Mali: download its .zip from the developer's GitHub Releases and choose it as the graphics driver.	FristOneRRのPanVKドライバーはこのMaliに対応しています。開発者のGitHub Releasesから.zipをダウンロードし、グラフィックドライバーとして選んでください。
-No replacement driver supports this GPU yet. Please report it with the log in Documents, in the app's Logs folder (the -log-previous.txt file), so the app can be fixed for it.	このGPUに対応する代替ドライバーはまだありません。Documents内のアプリのLogsフォルダーにあるログ（-log-previous.txtファイル）を添えて報告してください。アプリの修正に役立ちます。
+No replacement driver supports this GPU yet.	このGPUに対応する代替ドライバーはまだありません。
 Faster rendering (experimental)	高速レンダリング（実験的）
-On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off and tell us on GitHub	オン：グラフィック処理をゲームとは別のスレッドで動かします。まだすべての端末で試されていません。ゲームの動作がおかしい場合はオフにして、GitHubでお知らせください
+On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off	オン：グラフィック処理をゲームとは別のスレッドで動かします。まだすべての端末で試されていません。ゲームの動作がおかしい場合はオフにしてください
 Freed %s GB left over from an earlier setup.	以前のセットアップで残っていた %s GB を解放しました。
 Or use the game from the %s app already on this phone (no dump or keys needed):	またはこのスマホにある %s アプリのゲームを使う（ダンプもキーも不要）：
 Set up from the installed app	インストール済みアプリから準備
@@ -418,7 +418,7 @@ Balanced: the best picture this phone holds at a steady frame rate	バランス�
 Battery saver	バッテリー節約
 Battery saver: a cooler phone and a longer battery: 30 fps on Auto, a lighter picture, and it eases off sooner when the phone warms up	バッテリー節約：端末の発熱を抑え電池を長持ち：自動では30fps、軽めの画質、端末が温まると早めに負荷を下げます
 Record the frame's passes	フレームのパスを記録
-For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt). Attach it to your issue.	重い場面向け：3秒以内にこのメニューを閉じ、ゲームが重い場所にとどまってください。3フレーム分の描画パス（端末が対応していればGPU時間付き）がダウンロードに保存されます（framegraph.txt で終わるファイル）。issue に添付してください。
+For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt).	重い場面向け：3秒以内にこのメニューを閉じ、ゲームが重い場所にとどまってください。3フレーム分の描画パス（端末が対応していればGPU時間付き）がダウンロードに保存されます（framegraph.txt で終わるファイル）。
 Recording in 3 seconds: close the menu.	3秒後に記録します：メニューを閉じてください。
 Left: Auto, what the Graphics setting gives, lowered by itself when the phone is hot. Lower: cooler and faster, the 3D softer; text and menus stay sharp.	左端：自動（グラフィック設定どおり、端末が熱いと自動で下げます）。下げるほど発熱が減り速くなり、3Dはやわらかくなります。文字やメニューはくっきりのままです。
 Paused: the game runs at %s fps here, under its frame rate setting. It comes back on by itself once the game holds it again.	一時停止中：ここではゲームが %s fps で、設定したフレームレートを下回っています。ゲームが再びそのレートを保つと自動で再開します。
@@ -464,7 +464,7 @@ Fewer: faster, the GPU stays busy; on Xclipse, Mali and PowerVR shadows may flic
 Every pass: the safest picture, slower	毎パス：最も安全な画面、遅め
 1440p: sharper, but heavier on the GPU (fewer fps, a warmer phone)	1440p：より鮮明ですがGPUの負荷が増えます（fpsが下がり、端末が熱くなります）
 Model tests (Adreno)	モデルのテスト（Adreno）
-For stretched or exploding polygons. Restart the game after changing it, and tell us on GitHub whether they're gone.	ポリゴンが伸びたり爆発したりする場合に。変更後にゲームを再起動し、直ったかをGitHubで教えてください。
+For stretched or exploding polygons. Restart the game after changing it.	ポリゴンが伸びたり爆発したりする場合に。変更後にゲームを再起動してください。
 Copy shared data on the GPU	共有データをGPUでコピー
 On: data the game places off the driver's alignment is copied on the GPU, after what the GPU wrote before it, instead of on the CPU (a test for exploding polygons on older Adreno phones)	オン：ドライバーのアラインメントから外れた位置にあるデータを、CPUではなくGPUで、それ以前のGPUの書き込みの後にコピーします（古いAdrenoでポリゴンが爆発する問題のテスト）
 Left: Auto, the game's own resolution. Lower: cooler and faster, the 3D softer; text and menus stay sharp.	左端：自動（ゲーム本来の解像度）。下げるほど発熱が減り速くなり、3Dはやわらかくなります。文字やメニューはくっきりのままです。

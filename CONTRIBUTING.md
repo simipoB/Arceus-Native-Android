@@ -6,4 +6,3 @@
 - Red log lines (something unimplemented or wrong) start with `[RED] `.
 - Per-game values belong in the game profile (`dm/games/01001F5010DFA000/game.tsv`), not in code. Addresses inside the game's code are
   valid for one build only: gate them on the build ID (see the `touch_menu_build` key and `dm_main_build()`).
-- Report device results with the phone model, GPU, Android version, driver, and `log.txt` from `Android/data/com.nxnative.pokemonlegendsarceus/files`.

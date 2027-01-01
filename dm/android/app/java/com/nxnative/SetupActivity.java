@@ -106,7 +106,7 @@ public final class SetupActivity extends Activity {
         if (g.contains("adreno")) return T.t(c, "A recent Mesa Turnip package for Adreno usually fixes this: choose its .zip as the graphics driver.");
         if (DriverPackages.panvkBifrost(g)) return T.t(c, "FristOneRR's PanVK driver supports this Mali: download its .zip from the developer's GitHub Releases and choose it as the graphics driver.");
         if (g.contains("xclipse")) return T.t(c, "Mesa RADV for Xclipse (experimental) or a newer Samsung driver package may help: choose its .zip as the graphics driver. If it does not work, the app goes back to the phone's own driver by itself.");
-        return T.t(c, "No replacement driver supports this GPU yet. Please report it with the log in Documents, in the app's Logs folder (the -log-previous.txt file), so the app can be fixed for it.");
+        return T.t(c, "No replacement driver supports this GPU yet.");
     }
     // a game set up (its folder has the ready file and the shader pack): the dual launcher's list
     private boolean isReady(String id) {

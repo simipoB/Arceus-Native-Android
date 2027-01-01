@@ -136,7 +136,7 @@ Clear	清除
 Clock	時鐘
 Clock (den skip)	時鐘（跳過巢穴）
 Close	關閉
-Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip). Attach it to your issue.	請在 3 秒內關閉選單，並停留在出現問題的地方：下一個影格會以圖片和備註的形式逐步儲存到「下載」資料夾（檔名結尾為 frame-capture.zip 的 ZIP）。請把它附在你的回報中。
+Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip).	請在 3 秒內關閉選單，並停留在出現問題的地方：下一個影格會以圖片和備註的形式逐步儲存到「下載」資料夾（檔名結尾為 frame-capture.zip 的 ZIP）。
 Closes the game and opens it again: for settings that apply from the next start	關閉遊戲後重新開啟：用於下次啟動才會生效的設定
 Closes the game completely	完全關閉遊戲
 Colour	色彩
@@ -217,8 +217,8 @@ Float target: the lit scene stored in a 16-bit float picture instead of the pack
 Floating	浮動
 Floating: touch anywhere on the left half to move (the stick comes to your thumb); drag on the right half to turn the camera	浮動：觸碰左半邊任何位置即可移動（搖桿會跳到你的拇指下）；在右半邊拖曳可轉動視角
 For screenshots: the HUD, prompts and menus are not drawn until you show them again. − and L on a controller. Touch: back here and tap Show.	用於螢幕截圖：HUD、提示和選單在你重新顯示之前都不會繪製。使用控制器時按 − 和 L。觸控操作：回到這裡並點「顯示」。
-For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt). Attach it to your issue.	針對變慢的場景：請在 3 秒內關閉選單，並停留在遊戲變慢的地方。三個影格的渲染階段（手機支援的話會附上 GPU 時間）會儲存到「下載」資料夾（檔名結尾為 framegraph.txt）。請把它附在你的回報中。
-For stretched or exploding polygons. Restart the game after changing it, and tell us on GitHub whether they're gone.	用於多邊形被拉長或破裂的情況。變更後請重新啟動遊戲，並到 GitHub 告訴我們問題是否消失。
+For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt).	針對變慢的場景：請在 3 秒內關閉選單，並停留在遊戲變慢的地方。三個影格的渲染階段（手機支援的話會附上 GPU 時間）會儲存到「下載」資料夾（檔名結尾為 framegraph.txt）。
+For stretched or exploding polygons. Restart the game after changing it.	用於多邊形被拉長或破裂的情況。變更後請重新啟動遊戲。
 Frame generation (experimental)	影格生成（實驗性）
 Frame rate	影格率
 Frame rate and resolution	影格率與解析度
@@ -361,7 +361,7 @@ No game files or keys come with this app; yours never leave the phone.	本應用
 No mods yet.	尚無模組。
 No notes.	沒有備註。
 No reflections	關閉反射
-No replacement driver supports this GPU yet. Please report it with the log in Documents, in the app's Logs folder (the -log-previous.txt file), so the app can be fixed for it.	目前還沒有支援這款 GPU 的替代驅動程式。請連同 Documents 中應用程式 Logs 資料夾裡的記錄檔（-log-previous.txt 檔案）一起回報，讓應用程式能針對它修正。
+No replacement driver supports this GPU yet.	目前還沒有支援這款 GPU 的替代驅動程式。
 Normal	標準
 Normal: as the game is made	標準：遊戲原本的設計
 Normal: as the game is made (from the next start)	標準：遊戲原本的設計（下次啟動生效）
@@ -421,7 +421,7 @@ On: the GPU notes each step it finishes, so when the graphics crash the log says
 On: the controller's motor, else the phone's	開啟：使用控制器的馬達，否則使用手機的
 On: the game draws the way it does on phones with older graphics drivers (slower). For testing a problem other players have; turn it off afterwards	開啟：遊戲以舊版圖形驅動程式手機上的方式繪製（較慢）。用於測試其他玩家遇到的問題；之後請關閉
 On: the game's own animation (grey boxes on some phones)	開啟：使用遊戲本身的動畫（部分手機上會出現灰色方塊）
-On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off and tell us on GitHub	開啟：圖形運算在自己的執行緒上執行，與遊戲的並行。尚未在所有手機上測試：如果遊戲出現異常，請關閉並到 GitHub 告訴我們
+On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off	開啟：圖形運算在自己的執行緒上執行，與遊戲的並行。尚未在所有手機上測試：如果遊戲出現異常，請關閉
 On: the lit scene is drawn in a format with more room (RGBA16F instead of R11G11B10F), a test for white or flickering pictures; uses a little more memory	開啟：明亮場景以容量更大的格式繪製（RGBA16F 而非 R11G11B10F），用於測試白畫面或閃爍；會多用一些記憶體
 On: the lit scene keeps its format but is stored without the GPU's framebuffer compression (AFBC), a test for white pictures; uses more memory bandwidth	開啟：明亮場景保持原本的格式，但不使用 GPU 的畫面緩衝區壓縮（AFBC）來儲存，用於測試白畫面；會使用更多記憶體頻寬
 On: your HD texture mods load (more memory, slower area loads)	開啟：載入你的高畫質材質模組（佔用更多記憶體，載入區域較慢）
@@ -628,7 +628,7 @@ Touch camera sensitivity	觸控視角靈敏度
 Touch controls	觸控按鈕
 Touch gestures	觸控手勢
 Touch test	觸控測試
-Try one at a time, restart the game, and tell us on GitHub whether the picture changed (a capture helps).	請一次試一項，重新啟動遊戲，並到 GitHub 告訴我們畫面是否有變化（附上擷取畫面會更有幫助）。
+Try one at a time, restart the game, and see whether the picture changed.	請一次試一項，重新啟動遊戲，並查看畫面是否有變化。
 Turbo	連發
 Turbo off	連發已關閉
 Turbo on	連發已開啟

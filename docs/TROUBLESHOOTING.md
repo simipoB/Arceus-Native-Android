@@ -2,7 +2,7 @@
 
 What to do when Pokémon Legends: Arceus doesn't start, looks wrong or runs badly on your phone. Written for Arceus Native **1.1.15**.
 
-Try this page before you [open an issue](https://github.com/simipoB/Arceus-Native-Android/issues). Work through **First steps** before anything else, then find your phone's graphics chip below.
+Work through **First steps** before anything else, then find your phone's graphics chip below.
 
 ## Which graphics chip does my phone have?
 

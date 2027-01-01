@@ -252,11 +252,11 @@ Could not import save data: %s	No se pudo importar el guardado: %s
 Your files are the base game only: this app needs the %s update too. Choose the update (.nsp, its title ID ends in 800) as well.	Tus archivos son solo el juego base: esta app necesita también la actualización %s. Elige también la actualización (.nsp, su ID de título termina en 800).
 Bug reports	Informes de errores
 Capture a frame	Capturar un fotograma
-Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip). Attach it to your issue.	Cierra este menú en 3 segundos y quédate donde se ve el problema: el siguiente fotograma se guarda, paso a paso, como imágenes y notas en Download (un ZIP que termina en frame-capture.zip). Adjúntalo a tu reporte.
+Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip).	Cierra este menú en 3 segundos y quédate donde se ve el problema: el siguiente fotograma se guarda, paso a paso, como imágenes y notas en Download (un ZIP que termina en frame-capture.zip).
 Capturing in 3 seconds: close the menu.	Capturando en 3 segundos: cierra el menú.
 Not used:	No se usa:
 White screen tests (Mali)	Pruebas de pantalla blanca (Mali)
-Try one at a time, restart the game, and tell us on GitHub whether the picture changed (a capture helps).	Prueba una a la vez, reinicia el juego y dinos en GitHub si la imagen cambió (una captura ayuda).
+Try one at a time, restart the game, and see whether the picture changed.	Prueba una a la vez, reinicia el juego y mira si la imagen cambió.
 Copy the game's uniform data	Copiar los datos uniformes del juego
 On: each draw's uniform data is copied when it is recorded, instead of the GPU reading the game's memory directly	Activado: los datos uniformes de cada dibujo se copian al grabarlo, en lugar de que la GPU lea la memoria del juego directamente
 Exact infinities in shaders	Infinitos exactos en los shaders
@@ -278,9 +278,9 @@ Choose a driver	Elegir un controlador
 Start anyway	Iniciar de todos modos
 A recent Mesa Turnip package for Adreno usually fixes this: choose its .zip as the graphics driver.	Un paquete reciente de Mesa Turnip para Adreno suele solucionarlo: elige su .zip como controlador gráfico.
 FristOneRR's PanVK driver supports this Mali: download its .zip from the developer's GitHub Releases and choose it as the graphics driver.	El controlador PanVK de FristOneRR es compatible con esta Mali: descarga su .zip desde GitHub Releases del desarrollador y elígelo como controlador gráfico.
-No replacement driver supports this GPU yet. Please report it with the log in Documents, in the app's Logs folder (the -log-previous.txt file), so the app can be fixed for it.	Aún no hay un controlador alternativo para esta GPU. Infórmalo con el registro en Documentos, en la carpeta Logs de la app (el archivo -log-previous.txt) para que la app pueda corregirse para ella.
+No replacement driver supports this GPU yet.	Aún no hay un controlador alternativo para esta GPU.
 Faster rendering (experimental)	Renderizado más rápido (experimental)
-On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off and tell us on GitHub	Activado: el trabajo gráfico se ejecuta en su propio hilo, junto al del juego. Aún no se ha probado en todos los teléfonos: si el juego falla, desactívalo y avísanos en GitHub
+On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off	Activado: el trabajo gráfico se ejecuta en su propio hilo, junto al del juego. Aún no se ha probado en todos los teléfonos: si el juego falla, desactívalo
 Freed %s GB left over from an earlier setup.	Se liberaron %s GB que quedaban de una configuración anterior.
 Or use the game from the %s app already on this phone (no dump or keys needed):	O usa el juego de la app %s que ya está en este teléfono (sin volcado ni claves):
 Set up from the installed app	Preparar desde la app instalada
@@ -418,7 +418,7 @@ Balanced: the best picture this phone holds at a steady frame rate	Equilibrado: 
 Battery saver	Ahorro de batería
 Battery saver: a cooler phone and a longer battery: 30 fps on Auto, a lighter picture, and it eases off sooner when the phone warms up	Ahorro de batería: un teléfono más fresco y más batería: 30 fps en Automático, una imagen más ligera, y se modera antes cuando el teléfono se calienta
 Record the frame's passes	Grabar los pases del fotograma
-For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt). Attach it to your issue.	Para escenas lentas: cierra este menú en menos de 3 segundos y quédate donde el juego va lento. Los pases de render de tres fotogramas, con su tiempo de GPU si el teléfono lo da, se guardan en Descargas (un archivo que termina en framegraph.txt). Adjúntalo a tu issue.
+For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt).	Para escenas lentas: cierra este menú en menos de 3 segundos y quédate donde el juego va lento. Los pases de render de tres fotogramas, con su tiempo de GPU si el teléfono lo da, se guardan en Descargas (un archivo que termina en framegraph.txt).
 Recording in 3 seconds: close the menu.	Grabando en 3 segundos: cierra el menú.
 Left: Auto, what the Graphics setting gives, lowered by itself when the phone is hot. Lower: cooler and faster, the 3D softer; text and menus stay sharp.	Izquierda: Automático, lo que da el ajuste de Gráficos, bajado por sí solo cuando el teléfono se calienta. Más bajo: más fresco y rápido, el 3D más suave; el texto y los menús siguen nítidos.
 Paused: the game runs at %s fps here, under its frame rate setting. It comes back on by itself once the game holds it again.	En pausa: aquí el juego va a %s fps, por debajo de su ajuste de tasa de fotogramas. Vuelve a activarse sola cuando el juego la mantiene de nuevo.
@@ -464,7 +464,7 @@ Fewer: faster, the GPU stays busy; on Xclipse, Mali and PowerVR shadows may flic
 Every pass: the safest picture, slower	Cada pasada: la imagen más segura, más lento
 1440p: sharper, but heavier on the GPU (fewer fps, a warmer phone)	1440p: más nítido, pero más pesado para la GPU (menos fps, el móvil se calienta más)
 Model tests (Adreno)	Pruebas de modelos (Adreno)
-For stretched or exploding polygons. Restart the game after changing it, and tell us on GitHub whether they're gone.	Para polígonos estirados o que explotan. Reinicia el juego después de cambiarlo y dinos en GitHub si desaparecen.
+For stretched or exploding polygons. Restart the game after changing it.	Para polígonos estirados o que explotan. Reinicia el juego después de cambiarlo.
 Copy shared data on the GPU	Copiar datos compartidos en la GPU
 On: data the game places off the driver's alignment is copied on the GPU, after what the GPU wrote before it, instead of on the CPU (a test for exploding polygons on older Adreno phones)	Activado: los datos que el juego coloca fuera de la alineación del controlador se copian en la GPU, después de lo que la GPU escribió antes, en lugar de en la CPU (una prueba para polígonos que explotan en Adreno antiguos)
 Left: Auto, the game's own resolution. Lower: cooler and faster, the 3D softer; text and menus stay sharp.	Izquierda: Automático, la resolución del propio juego. Más bajo: más fresco y rápido, el 3D más suave; el texto y los menús siguen nítidos.

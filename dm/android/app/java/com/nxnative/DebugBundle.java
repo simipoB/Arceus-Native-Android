@@ -452,7 +452,7 @@ final class DebugBundle {
     }
 
     // Whether the repository takes issues: true: the report offers one with the phone, GPU and version filled in, and is offered after a crash; false: only the file is made
-    static final boolean ISSUES_OPEN = true;
+    static final boolean ISSUES_OPEN = false;
 
     // ---------- from the menu / after a crash ----------
     // Makes the report in the background, then says where it is and offers the pre-filled issue

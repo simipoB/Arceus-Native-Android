@@ -26,4 +26,4 @@ For fixes by phone type, see the [troubleshooting guide](TROUBLESHOOTING.md).
 
 ## Your device isn't listed?
 
-If it doesn't play, [open an issue](https://github.com/simipoB/Arceus-Native-Android/issues): give your phone's name, its chip and GPU and the app version, and make a debug report (☰ → System → **Make a debug report**: a ZIP in `Download/`). The logs are also in `Documents/NXNative/Logs/`: after a crash, `PokemonLegendsArceus-log-previous.txt` is the run that crashed.
+If it doesn't play, try the [troubleshooting guide](TROUBLESHOOTING.md). A debug report (☰ → System → **Make a debug report**: a ZIP in `Download/`) helps someone helping you. The logs are also in `Documents/NXNative/Logs/`: after a crash, `PokemonLegendsArceus-log-previous.txt` is the run that crashed.

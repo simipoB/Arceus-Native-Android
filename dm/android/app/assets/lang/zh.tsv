@@ -102,7 +102,7 @@ Cinematic	电影
 Cinematic: stronger contrast, a slightly warm tone	电影：对比度更高，色调偏暖
 Clear	清空
 Close	关闭
-Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip). Attach it to your issue.	三秒内关闭菜单并停留在问题画面；下一帧将分步保存图片与备注到下载目录（frame-capture.zip），请将其附在反馈工单中。
+Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip).	三秒内关闭菜单并停留在问题画面；下一帧将分步保存图片与备注到下载目录（frame-capture.zip）。
 Closes the game completely	完全关闭游戏
 Colour	色彩
 Controller	控制器
@@ -175,8 +175,8 @@ Float target	浮点渲染目标
 Float target: the lit scene stored in a 16-bit float picture instead of the packed one. If the white goes away, tell us	浮点渲染目标：亮场景保存为 16 位浮点图像而非压缩格式；白屏消失请反馈
 Floating	浮动
 Floating: touch anywhere on the left half to move (the stick comes to your thumb); drag on the right half to turn the camera	浮动：点击屏幕左半侧任意位置移动（摇杆跳到拇指处）；拖动右半侧转动视角
-For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt). Attach it to your issue.	卡顿场景：三秒内关闭菜单并停留在卡顿位置；将保存三帧渲染通道（支持时附带 GPU 耗时）到下载目录 framegraph.txt，反馈时附上。
-For stretched or exploding polygons. Restart the game after changing it, and tell us on GitHub whether they're gone.	用于修复拉伸或炸裂多边形。修改后重启游戏，可以去 GitHub 反馈是否修复。
+For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt).	卡顿场景：三秒内关闭菜单并停留在卡顿位置；将保存三帧渲染通道（支持时附带 GPU 耗时）到下载目录 framegraph.txt。
+For stretched or exploding polygons. Restart the game after changing it.	用于修复拉伸或炸裂多边形。修改后重启游戏。
 Frame generation (experimental)	插帧生成（实验性）
 Frame rate	帧率
 Free software under the GNU GPL, version 3 or later (older parts also MIT). This notice must stay with every copy, and the source of every release is public.	GNU GPL v3 及更高版本自由软件（旧代码部分为 MIT）；该声明必须随副本保留，所有发行版源代码公开。
@@ -286,7 +286,7 @@ No game files come with this app; yours never leave the phone.	本应用不附�
 No mods yet.	暂无模组。
 No notes.	无备注。
 No reflections	关闭反射
-No replacement driver supports this GPU yet. Please report it with the log in Documents, in the app's Logs folder (the -log-previous.txt file), so the app can be fixed for it.	暂无适配该 GPU 的替代驱动。请将文档目录下应用 Logs 文件夹中的日志（-log-previous.txt）一并提交反馈，以便适配。
+No replacement driver supports this GPU yet.	暂无适配该 GPU 的替代驱动。
 Normal	标准
 Normal: as the game is made	标准：游戏原生设置
 Not used:	未使用：
@@ -335,7 +335,7 @@ On: shorter draw distance for Pokémon, people and trees, lighter shadows	开启
 On: smooth ground lighting, no purple shadows	开启：地面光影平滑，消除紫色阴影
 On: the controller's motor, else the phone's	开启：使用手柄震动马达，没有则使用手机震动
 On: the game's own animation (grey boxes on some phones)	开启：使用原生动画（部分设备出现灰块）
-On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off and tell us on GitHub	开启：图像运算在独立线程运行；尚未全机型验证，出现异常请关闭并在 GitHub 反馈
+On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off	开启：图像运算在独立线程运行；尚未全机型验证，出现异常请关闭
 On: the lit scene is drawn in a format with more room (RGBA16F instead of R11G11B10F), a test for white or flickering pictures; uses a little more memory	开启：亮场景使用余量更大的 RGBA16F（替代 R11G11B10F），用于测试白屏、闪烁；占用少量额外内存
 On: the lit scene keeps its format but is stored without the GPU's framebuffer compression (AFBC), a test for white pictures; uses more memory bandwidth	开启：保留亮场景格式，关闭 GPU 帧缓冲压缩（AFBC），白屏测试；占用更高内存带宽
 On: your HD texture mods load (more memory, slower area loads)	开启：加载高清贴图模组（占用更多内存，场景加载变慢）
@@ -484,7 +484,7 @@ Touch camera	触控视角
 Touch camera sensitivity	触控视角灵敏度
 Touch controls	触控按键
 Touch controls: look	触控按键：外观
-Try one at a time, restart the game, and tell us on GitHub whether the picture changed (a capture helps).	逐项测试并重启游戏，在 GitHub 反馈画面是否变化（附带截图更佳）。
+Try one at a time, restart the game, and see whether the picture changed.	逐项测试并重启游戏，查看画面是否变化。
 Turnip options	Turnip 选项
 Turnip options (from the next start)	Turnip 选项（下次启动生效）
 Type a name.	输入名称。

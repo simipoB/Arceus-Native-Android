@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: This port is finished
+    url: https://github.com/simipoB/Arceus-Native-Android/issues/230
+    about: There will be no more updates, and new issues won't be answered. The last version is on the Releases page.

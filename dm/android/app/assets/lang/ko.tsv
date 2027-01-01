@@ -136,7 +136,7 @@ Clear	지우기
 Clock	시계
 Clock (den skip)	시계 (둥지 스킵)
 Close	닫기
-Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip). Attach it to your issue.	3초 안에 이 메뉴를 닫고 문제가 나타나는 곳에 그대로 계세요. 다음 프레임이 단계별 이미지와 메모로 Download에 저장돼요 (frame-capture.zip으로 끝나는 ZIP). 이슈에 첨부하세요.
+Close this menu within 3 seconds and stay where the problem shows: the next frame is saved, step by step, as pictures and notes in Download (a ZIP ending in frame-capture.zip).	3초 안에 이 메뉴를 닫고 문제가 나타나는 곳에 그대로 계세요. 다음 프레임이 단계별 이미지와 메모로 Download에 저장돼요 (frame-capture.zip으로 끝나는 ZIP).
 Closes the game and opens it again: for settings that apply from the next start	게임을 닫았다가 다시 열어요. 다음 실행부터 적용되는 설정용
 Closes the game completely	게임을 완전히 종료해요
 Colour	색감
@@ -217,8 +217,8 @@ Float target: the lit scene stored in a 16-bit float picture instead of the pack
 Floating	플로팅
 Floating: touch anywhere on the left half to move (the stick comes to your thumb); drag on the right half to turn the camera	플로팅: 왼쪽 절반 아무 곳이나 터치하면 이동해요 (스틱이 엄지에 따라와요). 오른쪽 절반을 드래그하면 카메라가 돌아가요
 For screenshots: the HUD, prompts and menus are not drawn until you show them again. − and L on a controller. Touch: back here and tap Show.	스크린샷용: HUD, 안내, 메뉴를 다시 표시하기 전까지 그리지 않아요. 컨트롤러에서는 −와 L. 터치: 여기로 돌아와 표시를 누르세요.
-For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt). Attach it to your issue.	느린 장면용: 3초 안에 이 메뉴를 닫고 게임이 느린 곳에 그대로 계세요. 프레임 3개의 렌더 패스가 (휴대폰이 제공하면 GPU 시간과 함께) Download에 저장돼요 (framegraph.txt로 끝나는 파일). 이슈에 첨부하세요.
-For stretched or exploding polygons. Restart the game after changing it, and tell us on GitHub whether they're gone.	늘어나거나 터지는 폴리곤용. 변경한 뒤 게임을 다시 시작하고, 사라졌는지 GitHub에서 알려 주세요.
+For slow scenes: close this menu within 3 seconds and stay where the game is slow. Three frames' render passes, with their GPU time where the phone gives it, are saved in Download (a file ending in framegraph.txt).	느린 장면용: 3초 안에 이 메뉴를 닫고 게임이 느린 곳에 그대로 계세요. 프레임 3개의 렌더 패스가 (휴대폰이 제공하면 GPU 시간과 함께) Download에 저장돼요 (framegraph.txt로 끝나는 파일).
+For stretched or exploding polygons. Restart the game after changing it.	늘어나거나 터지는 폴리곤용. 변경한 뒤 게임을 다시 시작하세요.
 Frame generation (experimental)	프레임 생성 (실험적)
 Frame rate	프레임 레이트
 Frame rate and resolution	프레임 레이트와 해상도
@@ -361,7 +361,7 @@ No game files or keys come with this app; yours never leave the phone.	이 앱�
 No mods yet.	아직 모드가 없어요.
 No notes.	메모 없음.
 No reflections	반사 없음
-No replacement driver supports this GPU yet. Please report it with the log in Documents, in the app's Logs folder (the -log-previous.txt file), so the app can be fixed for it.	이 GPU를 지원하는 대체 드라이버는 아직 없어요. 앱이 이 GPU에 맞게 고쳐질 수 있도록 Documents의 앱 Logs 폴더에 있는 로그(-log-previous.txt 파일)와 함께 제보해 주세요.
+No replacement driver supports this GPU yet.	이 GPU를 지원하는 대체 드라이버는 아직 없어요.
 Normal	표준
 Normal: as the game is made	표준: 게임 원래 설정
 Normal: as the game is made (from the next start)	표준: 게임 원래 설정 (다음 실행부터)
@@ -421,7 +421,7 @@ On: the GPU notes each step it finishes, so when the graphics crash the log says
 On: the controller's motor, else the phone's	켜짐: 컨트롤러의 모터, 없으면 휴대폰의 모터
 On: the game draws the way it does on phones with older graphics drivers (slower). For testing a problem other players have; turn it off afterwards	켜짐: 게임이 구형 그래픽 드라이버 휴대폰처럼 그려요 (더 느림). 다른 플레이어에게 있는 문제를 테스트할 때 쓰고, 끝나면 끄세요
 On: the game's own animation (grey boxes on some phones)	켜짐: 게임 자체 애니메이션 (일부 휴대폰에서 회색 상자)
-On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off and tell us on GitHub	켜짐: 그래픽 작업이 게임 스레드와 별도의 자체 스레드에서 실행돼요. 아직 모든 휴대폰에서 테스트하지 못했어요. 게임이 이상하면 끄고 GitHub에서 알려 주세요
+On: the graphics work runs on its own thread, next to the game's. Not tested on every phone yet: if the game misbehaves, turn it off	켜짐: 그래픽 작업이 게임 스레드와 별도의 자체 스레드에서 실행돼요. 아직 모든 휴대폰에서 테스트하지 못했어요. 게임이 이상하면 끄세요
 On: the lit scene is drawn in a format with more room (RGBA16F instead of R11G11B10F), a test for white or flickering pictures; uses a little more memory	켜짐: 조명 장면을 여유가 더 큰 형식(R11G11B10F 대신 RGBA16F)으로 그려요. 흰색이거나 깜빡이는 화면 테스트용이며 메모리를 조금 더 써요
 On: the lit scene keeps its format but is stored without the GPU's framebuffer compression (AFBC), a test for white pictures; uses more memory bandwidth	켜짐: 조명 장면은 형식을 유지하되 GPU 프레임버퍼 압축(AFBC) 없이 저장해요. 흰 화면 테스트용이며 메모리 대역폭을 더 써요
 On: your HD texture mods load (more memory, slower area loads)	켜짐: HD 텍스처 모드를 불러와요 (메모리 증가, 지역 로딩 느려짐)
@@ -628,7 +628,7 @@ Touch camera sensitivity	터치 카메라 감도
 Touch controls	터치 조작
 Touch gestures	터치 제스처
 Touch test	터치 테스트
-Try one at a time, restart the game, and tell us on GitHub whether the picture changed (a capture helps).	하나씩 시도하고 게임을 다시 시작한 뒤, 화면이 바뀌었는지 GitHub에서 알려 주세요 (캡처가 있으면 도움이 돼요).
+Try one at a time, restart the game, and see whether the picture changed.	하나씩 시도하고 게임을 다시 시작한 뒤, 화면이 바뀌었는지 확인하세요.
 Turbo	터보
 Turbo off	터보 꺼짐
 Turbo on	터보 켜짐
