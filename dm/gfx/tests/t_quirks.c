@@ -72,7 +72,7 @@ static int ref(int q, const gpu_id *g, const profile *P) {
     case Q_NAN_MINMAX: return g->arm_rel ? 2 : 0;                               // :664  g_nanmm = e ? atoi (e) : g_arm_rel ? 2 : 0
     case Q_EXACT_MATH: return g->arm_rel ? 1 : 0;                               // :671  g_exact = e ? ... : g_arm_rel ? EXACT_ALL : 0 (1 here: the site maps it to EXACT_ALL)
     case Q_INIT_LOCALS: return g->arm_rel != 0;                                 // :676  g_initloc = e ? atoi (e) != 0 : g_arm_rel != 0
-    case Q_BC_GPU_OFF: return g->vendor == 0x1010 || g->arm_rel != 0;          // :723  "BC layer: off on PowerVR"; Arm's own Mali driver too since 2026-12-15 (device lost, G720 r44p1)
+    case Q_BC_GPU_OFF: return g->vendor == 0x1010 || g->vendor == 0x144D || g->arm_rel != 0;          // :723  "BC layer: off on PowerVR"; Arm's own Mali driver too since 2026-12-15 (device lost, G720 r44p1)
     case Q_DRIVER_SELFTESTS: return P->driver_selftests;                        // :746  #if DM_GAME_ENG_DRIVER_SELFTESTS  vtx_canary (); tf_selftest (); #endif
     case Q_VIEW_QUARANTINE: return g->arm_rel && g->dynren ? 2048 : 0;          // :859  g_vqcap = e ? atoi (e) : g_arm_rel && g_dynren ? 2048 : 0
     case Q_GPU_TIME_OFF: return !(g->vendor != 0x13B5 && g->vendor != 0x1010);  // :1458 want_ts = gt ? atoi (gt) != 0 : (g_props.vendorID != 0x13B5 && g_props.vendorID != 0x1010)

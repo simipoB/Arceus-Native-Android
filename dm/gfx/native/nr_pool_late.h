@@ -14,16 +14,21 @@ enum { PL_FRAMES = 8, PL_TICK = 24 };
 typedef struct { uint64_t buf, mem, bytes, fence, frame; } pl_ent;
 typedef struct { pthread_mutex_t mu; pl_ent *e; int n, cap; uint64_t frame, held, peak, taken, bytes, refused; } pool_late;
 #define POOL_LATE_INIT { .mu = PTHREAD_MUTEX_INITIALIZER }
+static inline int pl_place(pool_late *p) {   // (under the lock) a place for one more; 0: no memory for the list
+    if (p->n < p->cap) return 1;
+    int c = p->cap ? 2 * p->cap : 256; pl_ent *q = realloc(p->e, (size_t)c * sizeof *q); if (!q) return 0;
+    p->e = q; p->cap = c; return 1;
+}
 // room for one more of this size? (asked first: after pl_add there is no way back)
 static inline int pl_room(pool_late *p, uint64_t bytes) {
-    pthread_mutex_lock(&p->mu); int ok = bytes <= PL_HELD && p->held <= PL_HELD - bytes;
-    if (ok && p->n == p->cap) { int c = p->cap ? 2 * p->cap : 256; pl_ent *q = realloc(p->e, (size_t)c * sizeof *q); if (q) { p->e = q; p->cap = c; } else ok = 0; }
+    pthread_mutex_lock(&p->mu); int ok = bytes <= PL_HELD && p->held <= PL_HELD - bytes && pl_place(p);
     if (!ok) p->refused++;
     pthread_mutex_unlock(&p->mu); return ok;
 }
-// fence: the value the open submission will get, or the next one (nr_next_fence). 0: not taken (no room; the caller waits and frees)
+// fence: the value the open submission will get, or the next one (nr_next_fence). 0: not taken, no memory for the list. A place is made here too: two threads can have been told
+//   of the same last one, and the second then waited for the GPU without the lock the submissions are under (12-31)
 static inline int pl_add(pool_late *p, uint64_t buf, uint64_t mem, uint64_t bytes, uint64_t fence) {
-    pthread_mutex_lock(&p->mu); int ok = p->n < p->cap;
+    pthread_mutex_lock(&p->mu); int ok = pl_place(p);
     if (ok) { p->e[p->n++] = (pl_ent){ buf, mem, bytes, fence, p->frame }; p->held += bytes; if (p->held > p->peak) p->peak = p->held; p->taken++; p->bytes += bytes; }
     pthread_mutex_unlock(&p->mu); return ok;
 }

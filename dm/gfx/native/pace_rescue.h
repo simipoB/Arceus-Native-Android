@@ -8,6 +8,13 @@
 #include <stdint.h>
 #define PR_S 1000000000ull
 typedef struct { uint64_t until, len, t0; int n, late, tries; } pace_rescue;   // aside until, the next wait; the window's start, frames, late ones
+// Which late frames count (12-25): the GPU busy for over 6 tenths of the interval, or the frame kept waiting as long inside our own present (for a picture of the
+//   window or an older frame's fence). S26+ Arceus at the idle 30 fps: 151 of 151 frames late and 66.6 ms apart for nine minutes, each present waiting 62 ms, the
+//   GPU at 17 of 33 ms, so by the GPU alone nothing counted. A load's late frames (the game's own work, 2-6 ms of GPU, a short present) still do not.
+static inline int pr_gpu(double gpu_ms, double iv_ms) { return gpu_ms > iv_ms * 0.6; }
+static inline int pr_counts(int late, double gpu_ms, double present_ms, double iv_ms) { return late && (pr_gpu(gpu_ms, iv_ms) || present_ms > iv_ms * 0.6); }
+// The grid's step a refresh later (nr_api.c pace_phase_note) came right before that stall: a stall within 5 s of one means no more steps at this screen rate
+static inline int pr_step_blamed(uint64_t now, uint64_t stepped) { return stepped && now - stepped < 5 * PR_S; }
 static inline void pr_reset(pace_rescue *p) { p->until = 0; p->len = 10 * PR_S; p->t0 = 0; p->n = p->late = p->tries = 0; }
 // 1: aside now. *again: the wait has just ended
 static inline int pr_aside(pace_rescue *p, uint64_t now, int *again) {

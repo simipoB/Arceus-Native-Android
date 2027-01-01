@@ -70,25 +70,81 @@ void etc2_encode_rgb(const uint8_t px[16][4], uint8_t out[8]) {
     put64(out, best_blk);
 }
 
+// The fast kind (bc_transcode_fast): the same modes, splits and tables, each texel's modifier picked by the error's closed form instead of trying all four
+//   (the modifier adds one value to all three channels, so its squared error is S - 2 m D + 3 m^2, with D and S the texel's summed and squared differences from the
+//   base colour: the best m is the one nearest D / 3; clamping at 0 / 255 left out of the choice, as etcpak does). About 5 times the speed of the full search
+static int etc_fit_fast(const uint8_t px[16][4], int flip, int s, const int c[3], int *table, uint32_t *msb, uint32_t *lsb) {
+    int D[8], S[8], N[8], n = 0;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        if (etc_sub(x, y, flip) != s) continue;
+        const uint8_t *p = px[y * 4 + x]; int d0 = p[0] - c[0], d1 = p[1] - c[1], d2 = p[2] - c[2];
+        D[n] = d0 + d1 + d2; S[n] = d0 * d0 + d1 * d1 + d2 * d2; N[n] = x * 4 + y; n++;
+    }
+    int best = 1 << 30;
+    for (int t = 0; t < 8; t++) {
+        int a = ETC_TAB[t][0], b = ETC_TAB[t][1], th = 3 * (a + b), err = 0; uint32_t m = 0, l = 0;
+        for (int i = 0; i < 8; i++) {
+            int d2 = 2 * D[i], idx, mod;
+            if (d2 < -th) { idx = 3; mod = -b; } else if (d2 < 0) { idx = 2; mod = -a; } else if (d2 < th) { idx = 0; mod = a; } else { idx = 1; mod = b; }
+            err += S[i] - 2 * mod * D[i] + 3 * mod * mod;
+            if (idx & 2) m |= 1u << N[i]; if (idx & 1) l |= 1u << N[i];
+        }
+        if (err < best) { best = err; *table = t; *msb = m; *lsb = l; }
+    }
+    return best;
+}
+static void etc2_encode_rgb_fast(const uint8_t px[16][4], uint8_t out[8]) {
+    uint64_t best_blk = 0; long best = 1L << 40;
+    for (int flip = 0; flip < 2; flip++) {
+        int avg[2][3] = { { 0 } };
+        for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) for (int k = 0; k < 3; k++) avg[etc_sub(x, y, flip)][k] += px[y * 4 + x][k];
+        for (int s = 0; s < 2; s++) for (int k = 0; k < 3; k++) avg[s][k] = (avg[s][k] + 4) / 8;
+        for (int dd = 0; dd < 2; dd++) {   // (differential first, 5 bits a channel; individual, 4 bits, only where the pair does not fit a differential)
+            int diff = !dd, q[2][3], c[2][3], ok = 1;
+            for (int s = 0; s < 2; s++) for (int k = 0; k < 3; k++) {
+                if (diff) { q[s][k] = clampi((avg[s][k] * 31 + 127) / 255, 0, 31); c[s][k] = (q[s][k] << 3) | (q[s][k] >> 2); }
+                else { q[s][k] = clampi((avg[s][k] * 15 + 127) / 255, 0, 15); c[s][k] = (q[s][k] << 4) | q[s][k]; }
+            }
+            if (diff) for (int k = 0; k < 3; k++) { int d = q[1][k] - q[0][k]; if (d < -4 || d > 3) ok = 0; }
+            if (!ok) continue;
+            if (diff) dd = 2;   // (fitted: the individual mode is left out)
+            int t0, t1; uint32_t m0, l0, m1, l1;
+            long err = etc_fit_fast(px, flip, 0, c[0], &t0, &m0, &l0) + etc_fit_fast(px, flip, 1, c[1], &t1, &m1, &l1);
+            if (err >= best) continue;
+            uint64_t b = 0;
+            if (diff) for (int k = 0; k < 3; k++) b |= (uint64_t)q[0][k] << (59 - 8 * k) | (uint64_t)((q[1][k] - q[0][k]) & 7) << (56 - 8 * k);
+            else for (int k = 0; k < 3; k++) b |= (uint64_t)q[0][k] << (60 - 8 * k) | (uint64_t)q[1][k] << (56 - 8 * k);
+            b |= (uint64_t)t0 << 37 | (uint64_t)t1 << 34 | (uint64_t)diff << 33 | (uint64_t)flip << 32 | (uint64_t)((m0 | m1) & 0xffff) << 16 | ((l0 | l1) & 0xffff);
+            best = err; best_blk = b;
+        }
+    }
+    put64(out, best_blk);
+}
+
 // ---------- EAC ----------
 // one EAC block for 16 targets in the decoder's own range: mode 0 alpha (0..255), 1 R11 (0..2047), 2 R11 signed (-1023..1023)
-static void eac_encode(const int v[16], int mode, uint8_t out[8]) {
+// fast: the multiplier and base nearest the block's range only, not the 3 x 3 around them (about 9 times the speed)
+static void eac_encode_q(const int v[16], int mode, uint8_t out[8], int fast) {
     int lo = v[0], hi = v[0]; for (int i = 1; i < 16; i++) { if (v[i] < lo) lo = v[i]; if (v[i] > hi) hi = v[i]; }
+    if (fast && lo == hi && mode == 0) { put64(out, (uint64_t)(uint8_t)lo << 56 | 1ull << 52 | 13ull << 48 | 0x924924924924ull); return; }   // (one alpha everywhere, the opaque BC1 block: table 13's index 4 is +0, exact)
     long best = 1L << 40; uint64_t best_blk = 0; int r11 = mode != 0, scale = r11 ? 8 : 1, bot = mode == 2 ? -1023 : 0, top = mode == 1 ? 2047 : mode == 2 ? 1023 : 255;
     int bmin = mode == 2 ? -127 : 0, bmax = mode == 2 ? 127 : 255, off = mode == 1 ? 4 : 0;   // (signed: the base is a two's-complement byte, no +4)
     for (int t = 0; t < 16; t++) {
         int tmin = EAC_TAB[t][3], tmax = EAC_TAB[t][7], span = tmax - tmin;
         int m0 = (hi - lo + (span * scale) / 2) / (span * scale); if (m0 < 1) m0 = 1;
-        for (int m = m0 - 1; m <= m0 + 1; m++) {
+        int mf = m0 > 15 ? 15 : m0;   // (fast: one multiplier, kept in range)
+        for (int m = fast ? mf : m0 - 1; m <= (fast ? mf : m0 + 1); m++) {
             if (m < (r11 ? 0 : 1) || m > 15) continue;   // (ETC2 alpha: a multiplier of 0 is not a defined block)
             int unit = m ? m * scale : 1;                  // (R11 with multiplier 0: the modifier counts in 1 / 8 steps)
             int mid = (lo + hi) / 2 - ((tmin + tmax) * unit) / 2, b0 = r11 ? (int)floor((mid - off) / 8.0 + 0.5) : mid;
-            for (int b = b0 - 1; b <= b0 + 1; b++) {
+            int bf = b0 < bmin ? bmin : b0 > bmax ? bmax : b0;
+            for (int b = fast ? bf : b0 - 1; b <= (fast ? bf : b0 + 1); b++) {
                 if (b < bmin || b > bmax) continue;
-                long err = 0; uint64_t idx = 0;
+                long err = 0; uint64_t idx = 0; int vals[8];   // (the 8 values this table, multiplier and base give, worked out once: the same result as per texel)
+                for (int i = 0; i < 8; i++) vals[i] = clampi((r11 ? b * 8 + off : b) + EAC_TAB[t][i] * unit, bot, top);
                 for (int p = 0; p < 16 && err < best; p++) {   // pixel p (column-major: x * 4 + y) of target v[y * 4 + x]
                     int x = p >> 2, y = p & 3, want = v[y * 4 + x], be = 1 << 30, bi = 0;
-                    for (int i = 0; i < 8; i++) { int got = clampi((r11 ? b * 8 + off : b) + EAC_TAB[t][i] * unit, bot, top), d = got - want; d *= d; if (d < be) { be = d; bi = i; } }
+                    for (int i = 0; i < 8; i++) { int d = vals[i] - want; d *= d; if (d < be) { be = d; bi = i; } }
                     err += be; idx |= (uint64_t)bi << (45 - 3 * p);
                 }
                 if (err < best) { best = err; best_blk = (uint64_t)(uint8_t)b << 56 | (uint64_t)m << 52 | (uint64_t)t << 48 | idx; }
@@ -97,6 +153,9 @@ static void eac_encode(const int v[16], int mode, uint8_t out[8]) {
     }
     put64(out, best_blk);
 }
+static int g_fast;            // bc_transcode_fast: the fast encoders for bc_transcode_image (ETC2 colour and EAC; BC7's ASTC is fast already)
+static __thread int t_fast;   // (the current block's kind: fast or the full search; set per job)
+static void eac_encode(const int v[16], int mode, uint8_t out[8]) { eac_encode_q(v, mode, out, t_fast); }
 void eac_encode_a8(const uint8_t v[16], uint8_t out[8]) { int t[16]; for (int i = 0; i < 16; i++) t[i] = v[i]; eac_encode(t, 0, out); }
 void eac_encode_r11(const uint8_t v[16], uint8_t out[8]) { int t[16]; for (int i = 0; i < 16; i++) t[i] = (v[i] * 2047 + 127) / 255; eac_encode(t, 1, out); }
 void eac_encode_r11s(const int8_t v[16], uint8_t out[8]) {
@@ -208,7 +267,7 @@ static void job_rows(const job_t *j) {
         if (h > 0) bc_decode_image(j->kind, j->src + j->y0 * j->sp, j->sp, j->w, h, j->out + y * j->op, j->op);
         return;
     }
-    int kind = j->kind, ib = bc_block_bytes(kind), tb = bc_texel_bytes(kind), ob = bc_transcode_bytes(kind);
+    int kind = j->kind, ib = bc_block_bytes(kind), tb = bc_texel_bytes(kind), ob = bc_transcode_bytes(kind); t_fast = j->mode == 1 && g_fast;
     for (int by = j->y0; by < j->y1; by++) for (int bx = 0; bx < (j->w + 3) / 4; bx++) {
         uint8_t tex[16 * 8] = { 0 }; bc_decode_block(kind, j->src + by * j->sp + bx * ib, tex, 4 * (size_t)tb);
         uint8_t *o = j->out + by * j->op + bx * ob;
@@ -222,7 +281,7 @@ static void job_rows(const job_t *j) {
             }
             break;
         case 7: { uint8_t px[16][4]; memcpy(px, tex, 64); astc_encode_rgba(px, o); break; }
-        default: { uint8_t px[16][4], a[16]; for (int i = 0; i < 16; i++) { memcpy(px[i], tex + i * 4, 4); a[i] = tex[i * 4 + 3]; } eac_encode_a8(a, o); etc2_encode_rgb(px, o + 8); }
+        default: { uint8_t px[16][4], a[16]; for (int i = 0; i < 16; i++) { memcpy(px[i], tex + i * 4, 4); a[i] = tex[i * 4 + 3]; } eac_encode_a8(a, o); (t_fast ? etc2_encode_rgb_fast : etc2_encode_rgb)(px, o + 8); }
         }
     }
 }
@@ -246,4 +305,7 @@ static void run_image(int kind, int mode, const uint8_t *src, size_t sp, int w, 
     for (int i = 1; i < n; i++) { if (started[i]) pthread_join(t[i], NULL); else job_rows(&j[i]); }   // (a thread that could not start: its rows done here)
 }
 void bc_transcode_image(int kind, const uint8_t *src, size_t sp, int w, int h, uint8_t *out, size_t op) { run_image(kind, 1, src, sp, w, h, out, op); }
+void bc_transcode_image_ref(int kind, const uint8_t *src, size_t sp, int w, int h, uint8_t *out, size_t op) { run_image(kind, 2, src, sp, w, h, out, op); }
+void bc_transcode_fast(int on) { g_fast = on; }
+int bc_transcode_fast_on(void) { return g_fast; }
 void bc_decode_image_mt(int kind, const uint8_t *src, size_t sp, int w, int h, uint8_t *out, size_t op) { run_image(kind, 0, src, sp, w, h, out, op); }

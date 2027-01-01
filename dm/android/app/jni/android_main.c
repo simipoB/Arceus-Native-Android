@@ -536,9 +536,10 @@ static void *combo_hold_main(void *p) {
     return NULL;
 }
 void nvn_vk_mem_pressure(int why) __attribute__((weak));   // nvn_vk.c mp_serve: the engine's caches given back at the next present
+void nr_mem_pressure(int why) __attribute__((weak)); void nr_memory_log(void) __attribute__((weak));   // the same with the native renderer drawing (nr_memory.c); its GPU memory in one line
 JNIEXPORT void JNICALL Java_com_nxnative_GameActivity_nativeTrimMemory(JNIEnv *env, jclass c, jint level) {   // GameActivity.java onTrimMemory
     (void)env; (void)c; fprintf(stderr, "[mem] Android: trim memory, level %d\n", (int)level);
-    if (nvn_vk_mem_pressure) nvn_vk_mem_pressure(level >= 20 ? 3 : 2);   // (20 TRIM_MEMORY_UI_HIDDEN and up: the game is off the screen)
+    if (nvn_vk_mem_pressure) nvn_vk_mem_pressure(level >= 20 ? 3 : 2); if (nr_mem_pressure && level < 20) nr_mem_pressure(2);   // (20 TRIM_MEMORY_UI_HIDDEN and up: the game is off the screen. The native renderer serves this at a frame's end, and off the screen no frame is drawn: the textures uploaded ahead went when the player came back, and were needed again at once. A phone that runs short asks for itself, log_mirror below)
 }
 JNIEXPORT jlong JNICALL Java_com_nxnative_GameActivity_nativeFrames(JNIEnv *env, jclass c) { (void)env; (void)c; return dm_nvn_frame_count ? (jlong)dm_nvn_frame_count() : -1; }   // the performance overlay's fps
 // The performance overlay's line as a premultiplied RGBA picture (GameActivity.java perfBitmap), w x h at x, y in window pixels: the native renderer draws it into the frame
@@ -633,7 +634,7 @@ static int g_started;
 //   · crashed with mods on: the mods are switched off (each folder renamed with a leading "-", loose .pchtxt files to .pchtxt.off), and the player is told
 // A run Android ends (swiped away, low memory) writes no "crashed": nothing is changed then
 static char g_boot_path[1100]; static int g_boot_fd = -1;
-#include "nr_fallback.h"   // the older engine after the native renderer lost the GPU on Arm's Mali driver (#146; tests/t_nr_fallback.c)
+#include "nr_fallback.h"   // the older engine after the native renderer lost the GPU on a Mali, PowerVR or Xclipse driver (#146; tests/t_nr_fallback.c)
 static _Atomic int g_dev_noted;   // "device" written to boot_state (nvn_vk.c right after the device is made, else boot_guard_main within a second)
 static int g_safe_advanced;       // this start is one safe_start level up (no driver dialog then: the safer settings are tried first)
 void dm_boot_device_up(void) { if (!atomic_exchange(&g_dev_noted, 1) && g_boot_fd >= 0) { static const char m[] = "device\n"; (void)!write(g_boot_fd, m, sizeof m - 1); } }
@@ -644,7 +645,8 @@ void dm_crash_log_copy(void) {   // from the crash handler: open / read / write 
     if (in >= 0 && out >= 0) while ((n = read(in, b, sizeof b)) > 0) if (write(out, b, (size_t)n) != n) break;
     if (in >= 0) close(in); if (out >= 0) close(out);
 }
-void dm_crash_note(int in_game) {  if (g_boot_fd >= 0) { static const char m[] = "crashed\n", g[] = "crashed in the game's code\n"; if (in_game) (void)!write(g_boot_fd, g, sizeof g - 1); else (void)!write(g_boot_fd, m, sizeof m - 1); } }
+void dm_crash_note(int in_game) { nr_fallback_heap_crash();
+    if (g_boot_fd >= 0) { static const char m[] = "crashed\n", g[] = "crashed in the game's code\n"; if (in_game) (void)!write(g_boot_fd, g, sizeof g - 1); else (void)!write(g_boot_fd, m, sizeof m - 1); } }
 const char *nvn_vk_gpu_name(void) __attribute__((weak));
 static void notice(const char *kind, const char *text) {
     char p[1200]; snprintf(p, sizeof p, "%s/notice.txt", g_files); FILE *f = fopen(p, "a"); if (f) { fprintf(f, "%s\t%s\n", kind, text); fclose(f); }
@@ -670,12 +672,24 @@ void dm_driver_note(const char *text) {
     notice("driver_pkg", pk[0] ? pk : "?");
 }
 // the native renderer lost the GPU (nr_core.c nr_device_lost, before the run ends): counted for the older-engine fallback; the player told when it switches
-void dm_nr_lost_note(void) { if (nr_fallback_lost(g_files)) notice("renderer", "The new renderer lost the GPU twice on this phone's own Mali driver, so the older engine is used from now on. An update, a driver package or DM_RENDERER=native in env.txt brings the new renderer back."); }
+void dm_nr_lost_note(void) {
+    extern float nr_res_scale(void) __attribute__((weak));
+    if (nr_fallback_scale_lost(g_files, nr_res_scale ? nr_res_scale() : 0)) { notice("renderer", "The graphics chip stopped while the 3D was drawn at a low resolution, so from now on the game keeps it at 70 % or more on this phone."); return; }
+    if (nr_fallback_lost(g_files)) { char say[600]; nr_fallback_told(g_files, 0, say, sizeof say); notice("renderer", say); } }
 // the native renderer could not back the game's memory pools on this driver (nr_core.c nr_pool_add): the next start uses the older engine (nr_fallback.h)
 // the native renderer could not make its device on this driver (nr_core.c init_once): the same marker as the no-pool case, so the next start uses the older engine
 //   for this driver and app version; restarted into it at once, once (a player's DM_RENDERER=native keeps the native renderer, and the marker is not written twice)
 void dm_nr_nodev_note(void) { if (nr_fallback_nopool(g_files)) { fprintf(stderr, "boot: the native renderer could not start on this GPU driver: the older engine from now on\n"); pthread_t rt; if (!pthread_create(&rt, NULL, restart_main, NULL)) pthread_detach(rt); notice("renderer", "The new renderer couldn't start on this phone's GPU driver, so the game restarted into the older engine. An update or another driver tries the new renderer again."); } }
+void dm_nr_heap_note(void) { nr_fallback_heap_on(g_files); }   // (nr_pool_fd.c: the pools from the dma-buf heap as the second choice, about to be tried)
 void dm_nr_nopool_note(void) { if (nr_fallback_nopool(g_files)) { pthread_t rt; if (!pthread_create(&rt, NULL, restart_main, NULL)) pthread_detach(rt); notice("renderer", "The new renderer can't share the game's memory with this phone's GPU driver, so the older engine is used from the next start. Please close the game and open it again. An update or a driver package tries the new renderer again."); } }
+// How this GPU reads the game's BC textures, by the engine's own rule (vk_quirks.h gpu_bc_word; either renderer says it once its device is made): kept in gpu_textures.txt,
+//   "<native / compact / decode> <stock / package>", so the app knows whether a pack of converted textures is ever read on this phone (TexPrefill.java). Written anew at
+//   every start: a driver update or another package is followed. The player's own Texture format is not in it (the app reads that itself)
+void dm_tex_note(const char *how) {
+    const char *drv = getenv("DM_VK_DRIVER"), *by = drv && *drv ? "package" : "stock";
+    char p[1200]; snprintf(p, sizeof p, "%s/gpu_textures.txt", g_files); FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%s %s\n", how, by); fclose(f); }
+    fprintf(stderr, "boot: BC textures on this GPU (%s driver): %s\n", by, !strcmp(how, "native") ? "its own" : !strcmp(how, "compact") ? "converted once and kept" : "decoded, no converted ones read");
+}
 static int mods_off(const char *mods) {   // every mod switched off; returns how many
     struct dirent **ents = NULL; int n = scandir(mods, &ents, NULL, alphasort), off = 0; if (n < 0) return 0;
     for (int i = 0; i < n; i++) { const char *nm = ents[i]->d_name; char a[1200], b[1200]; struct stat st; size_t l = strlen(nm);
@@ -945,7 +959,7 @@ static void quality_tier(void) {
     g_qt_tier = tier;
     int game = DM_PORT_ARCEUS ? QT_ARCEUS : DM_PORT_PALDEA ? QT_PALDEA : QT_GALAR;
     const char *la = getenv("DM_LITE_AUTO"); int lite = la && !strcmp(la, "1");
-    struct qt_set q[24]; int n = qt_settings(game, tier, p && !strcmp(p->name, "sd8"), q); n += qt_engine_settings(tier, q + n);
+    struct qt_set q[24]; int n = qt_settings(game, tier, p && !strcmp(p->name, "sd8"), q); n += qt_engine_settings(tier, qt_xclipse(model), q + n);
 #if DM_PORT_ARCEUS
     { const char *ft = getenv("DM_FPS_TARGET"); int k = qt_arc60_settings(tier, p && !strcmp(p->name, "sd8"), g_arc_fps = ft && !getenv("DM_FPS_DYN") ? atoi(ft) : 0, q + n); n += k; g_arc60 = k > 0; }   // (60 fps: the fence lag, 70 % with SGSR)
 #endif
@@ -970,6 +984,7 @@ static void quality_tier(void) {
             continue;
         }
         if (qt_may_set(cur, lt, tier)) { setenv(q[i].env, q[i].val, 1); if (!strcmp(q[i].env, "DM_NR_TEX_LOD")) setenv("DM_NR_TEX_LOD_AUTO", "1", 1);   // (the tier's, not the player's: nr_tex.c Q_TEX_HALF_UNSAFE)
+            if (!strcmp(q[i].env, "DM_NR_ANISO_MIN")) setenv("DM_NR_ANISO_MIN_AUTO", q[i].val, 1);   // (likewise: nr_tex.c aniso_min)
             if (a < sizeof set) a += (size_t)snprintf(set + a, sizeof set - a, " %s=%s", q[i].env, q[i].val); }
         else if (b < sizeof kept) b += (size_t)snprintf(kept + b, sizeof kept - b, " %s=%s", q[i].env, cur);
     }
@@ -1417,6 +1432,19 @@ void dm_calib_window(double cpu, double gpu, double frame) {
 //   (A#98 at status "none", A#90 at 0) had cut the scale, and on Legends: Arceus that cut came before the crashes in #90. DM_HEAT_SUSTAIN=0: one reading as
 //   before. Every change is logged, and a reading the old rule would have acted on, once a minute at most
 #include "heat_trig.h"
+#include "heat_plan.h"   // this phone's own limits, for the automatic resolution (tests/t_heat_plan.c). DM_HEAT_LIGHT / DM_HEAT_MODERATE: set by hand
+static heat_plan *heat_limits(void) {
+    static heat_plan p; static int set; if (set) return &p; set = 1;
+    char model[PROP_VALUE_MAX] = ""; __system_property_get("ro.soc.model", model); p = heat_plan_for(model);
+    struct thr { float headroom; int status; };   // (AThermalHeadroomThreshold, thermal.h of API 35)
+    void *lib = dlopen("libandroid.so", RTLD_NOW); int (*get)(void *, const struct thr **, size_t *) = lib ? (int (*)(void *, const struct thr **, size_t *))dlsym(lib, "AThermal_getThermalHeadroomThresholds") : NULL;
+    const struct thr *t = NULL; size_t n = 0; float l = 0, m = 0;
+    if (get && g_th_mgr && !get(g_th_mgr, &t, &n) && t) for (size_t i = 0; i < n && i < 16; i++) { if (t[i].status == 1) l = t[i].headroom; if (t[i].status == 2) m = t[i].headroom; }
+    { const char *a = getenv("DM_HEAT_LIGHT"), *b = getenv("DM_HEAT_MODERATE"); if (a && *a) l = (float)atof(a); if (b && *b) m = (float)atof(b); }
+    heat_plan_android(&p, l, m);
+    fprintf(stderr, "heat: this phone's limits (%s): light from headroom %.2f, moderate from %.2f: there the automatic resolution gives way (DM_NR_RES_JUDGE=0: 0.70 to 0.95 on every phone)\n", p.src, (double)p.light, (double)p.moderate);
+    return &p;
+}
 static int heat_sustain(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_HEAT_SUSTAIN"); v = !(e && !strcmp(e, "0"));
     fprintf(stderr, "heat: %s\n", v ? "hot after 3 checks in a row (15 s) of thermal status moderate or worse, headroom now 0.95+ with the status raised, or the GPU's clock held (DM_HEAT_SUSTAIN=0: one reading)"
                                      : "hot at one reading of thermal status moderate or worse, or the 10 s forecast at 0.9 (DM_HEAT_SUSTAIN=0)"); } return v; }
@@ -1435,13 +1463,15 @@ static int heat_now(int saver, float cs, int *calm) {
       if (!keep && st <= 0 && hr == hr && hr >= 0 && hr < 0.85f) cs = 1.0f; }
     int why = heat_check(&h, st, hr, cs, saver, sus, calm);
     g_heat_st = st; g_heat_hr = hr == hr ? hr : -1.0f;
-    // the automatic resolution's budget (nr_tex.c nr_res_heat): full under 0.7 of the headroom, down to 70 % at 0.95; no headroom here: 85 % from status light.
-    //   Moves at most 5 % a check down and 2 % up, so a passing reading does not swing the scale. DM_NR_RES_HEAT=0: the whole budget always
-    { extern void nr_res_heat(float) __attribute__((weak)); static float cur = 1.0f, said = 1.0f; static int off = -1;
-      if (off < 0) { const char *e = getenv("DM_NR_RES_HEAT"); off = e && !strcmp(e, "0"); }
+    // the automatic resolution's budget (nr_tex.c nr_res_heat): whole until this phone's light, down to 70 % at its moderate (heat_plan.h); no headroom here: by the
+    //   status. Moves at most 5 % a check down and 2 % up, so a passing reading does not swing the scale. DM_NR_RES_HEAT=0: the whole budget always.
+    //   DM_NR_RES_JUDGE=0: the curve before 12-31, full under 0.7 of the headroom, down to 70 % at 0.95 on every phone
+    { extern void nr_res_heat(float) __attribute__((weak)); static float cur = 1.0f, said = 1.0f; static int off = -1, own;
+      if (off < 0) { const char *e = getenv("DM_NR_RES_HEAT"), *j = getenv("DM_NR_RES_JUDGE"); off = e && !strcmp(e, "0"); own = !(j && !strcmp(j, "0")); }
       if (!off && nr_res_heat) {
           float want = 1.0f;
-          if (hr == hr && hr >= 0) want = hr <= 0.7f ? 1.0f : hr >= 0.95f ? 0.7f : 1.0f - (hr - 0.7f) * 1.2f;
+          if (own) { heat_plan *pl = heat_limits(); if (sus) heat_plan_see(pl, st, hr); want = heat_plan_budget(pl, st, hr); }
+          else if (hr == hr && hr >= 0) want = hr <= 0.7f ? 1.0f : hr >= 0.95f ? 0.7f : 1.0f - (hr - 0.7f) * 1.2f;
           else if (st >= 1) want = 0.85f;
           if (want < cur - 0.05f) cur -= 0.05f; else if (want > cur + 0.02f) cur += 0.02f; else cur = want;
           nr_res_heat(cur);
@@ -1957,8 +1987,13 @@ static void *log_mirror(void *p) {
               if (!last_ask || av < last_ask * 85 / 100 || (n - t_ask) * 5 >= 60) {
                   fprintf(stderr, "[mem] the phone's available memory is low: %ld MB (mark %ld MB); %ld MB of the app swapped\n", av, low, kb_of("/proc/self/status", "VmSwap:") / 1024);
                   extern void nvn_vk_mem_pressure(int why) __attribute__((weak)); if (nvn_vk_mem_pressure) nvn_vk_mem_pressure(1);
+                  if (nr_mem_pressure) nr_mem_pressure(1);
+#ifdef M_PURGE
+                  mallopt(M_PURGE, 0);   // (the C allocator's free memory, on this thread)
+#endif
                   last_ask = av; t_ask = n; } }
           else if (av >= 0) last_ask = 0; }
+        if (n % 12 == 6 && nr_memory_log) nr_memory_log();
         if (n % 6 == 0) fprintf(stderr, "[mem] app %ld MB resident (%ld MB swapped), phone %ld MB available of %ld MB; heat %s\n", kb_of("/proc/self/status", "VmRSS:") / 1024,
                                 kb_of("/proc/self/status", "VmSwap:") / 1024, kb_of("/proc/meminfo", "MemAvailable:") / 1024, kb_of("/proc/meminfo", "MemTotal:") / 1024, thermal_text(th, sizeof th));
         // A freeze report: no frame shown for two of these 5 s looks (5 to 10 s) while the game is in the foreground with its window: what each guest thread waits on is
@@ -2069,7 +2104,9 @@ static void host_start(void) {
     //   (nr_fallback, safe_start, the driver check's settings, the phone profile)
     { char why[600]; int fb = drv_fallback(g_files, why, sizeof why);
       if (fb == 2) dm_driver_note(why); else if (fb == 1) snprintf(g_drv_note, sizeof g_drv_note, "the driver package failed at an earlier start (%s): the system driver is used", why); }
-    if (nr_fallback_compiler(g_files)) notice("renderer", "The new renderer crashed this phone's own Mali driver at two starts, so the older engine is used from now on. An update, a driver package or DM_RENDERER=native in env.txt brings the new renderer back.");
+    if (nr_fallback_heap(g_files)) { char say[600]; nr_fallback_told(g_files, 2, say, sizeof say); notice("renderer", say); }
+    if (nr_fallback_compiler(g_files)) { char say[600]; nr_fallback_told(g_files, 1, say, sizeof say); notice("renderer", say); }
+    nr_fallback_scale(g_files);
     nr_fallback(g_files);   // (after env.txt: a player's DM_RENDERER wins; before the native renderer becomes the default below)
     // The native renderer is the default (the owner's call, 2026-12-08): the game renderer (dm/gfx/gr, the game's own drawing functions recorded as Vulkan, no NVN)
     //   on the native renderer's device (dm/gfx/native). After env.txt, so a player's DM_RENDERER=old (or any value but native) keeps the NVN->Vulkan engine
@@ -2088,8 +2125,8 @@ static void host_start(void) {
     //   timer (M_DECAY_TIME 1) instead of at once. DM_MALLOC_TUNE=0: the system's defaults
     { const char *mt = getenv("DM_MALLOC_TUNE");
       if (!(mt && !strcmp(mt, "0"))) {
-          int a = mallopt(M_DECAY_TIME, 1), b = mallopt(M_CACHE_COUNT_MAX, 128), c = mallopt(M_CACHE_SIZE_MAX, 64 << 20);
-          fprintf(stderr, "boot: allocator: large blocks cached for reuse (decay %s, cache count %s, cache size 64 MB %s)\n", a ? "on" : "refused", b ? "128" : "refused", c ? "set" : "refused");
+          int mb = mem_tier_heap_mb(kb_of("/proc/meminfo", "MemTotal:")), a = mallopt(M_DECAY_TIME, 1), b = mallopt(M_CACHE_COUNT_MAX, 128), c = mallopt(M_CACHE_SIZE_MAX, mb << 20);   // (phones of 6 GB and less: blocks up to 8 MB, the driver's per-frame ones are smaller)
+          fprintf(stderr, "boot: allocator: large blocks cached for reuse (decay %s, cache count %s, cache size %d MB %s)\n", a ? "on" : "refused", b ? "128" : "refused", mb, c ? "set" : "refused");
       } }
     { const char *s = getenv("DM_BUILD_SIGNER");
       if (s && !strcmp(s, "official")) fprintf(stderr, "boot: build: official (signed with the release key)\n");
@@ -2343,12 +2380,17 @@ static void pace_frame(uint64_t busy_ns, uint64_t period_ns, double gpu_ms) {
     if (pp_frame(&g_pace, took / 1e6, period_ns / 1e6, busy_ns / 1e6, gpu_ms, lim)) { static int said;
         if (g_pace.pct != was && said < 60) { said++; fprintf(stderr, "[power] clock target %d %% of the %.1f ms frame%s\n", g_pace.pct, period_ns / 1e6, g_pace.pct > was ? "" : pp_fast(period_ns / 1e6) ? " (late frames: more room asked for)" : lim ? " (picture or frame rate lowered)" : " (late frames or little room)"); } }
 }
+// Battery saver: 85 % (12-31, DM_HINT_SAVER=<percent>, 100: as before). It was the whole frame: every picture then takes all of it, light scenes too, and the automatic resolution
+//   (down over 95 %, nr_res_judge.h and host/pal_res.c) went down to the smallest picture and stayed there
 static int64_t hint_target(uint64_t period_ns) {
-    static int pct = -1; if (pct < 0) { const char *e = getenv("DM_HINT_TARGET"); pct = e ? atoi(e) : 75; if (pct < 30 || pct > 100) pct = 75; }
+    static int pct = -1, saver, was; if (pct < 0) { const char *e = getenv("DM_HINT_SAVER"); saver = e ? atoi(e) : 85; if (saver < 30 || saver > 100) saver = 85;
+        e = getenv("DM_HINT_TARGET"); pct = e ? atoi(e) : 75; if (pct < 30 || pct > 100) pct = 75; }
     if (eco_clocks() && !power_saver() && dm_ab("hint") < 0) { int s = dm_ab("eco"); return (int64_t)period_ns * (s == 0 ? PP_LOW : g_pace.pct) / 100; }
-    int ab = dm_ab("hint"); int p = ab < 0 ? (power_saver() ? 100 : pct) : ab ? 75 : 100;   // (battery saver: the whole frame, so the clocks stay as low as the frame allows)
+    int ab = dm_ab("hint"), sv = ab < 0 && power_saver(); int p = ab < 0 ? (sv ? saver : pct) : ab ? 75 : 100;
+    if (g_hint && ab < 0 && was != p + 1000 * sv) { static int said; was = p + 1000 * sv; if (said++ < 20) fprintf(stderr, "[cpu] the clocks aim at %d %% of a frame%s\n", p, sv ? " (battery saver; DM_HINT_SAVER=100: all of it, as before)" : ""); }
     return (int64_t)period_ns * p / 100;
 }
+double dm_clock_target_ms(void) { return __atomic_load_n(&g_hint, __ATOMIC_RELAXED) ? (double)__atomic_load_n(&g_hint_target, __ATOMIC_RELAXED) / 1e6 : 0; }   // (what the clocks aim at; 0: nobody asks. nr_tex.c's judge)
 static void *(*p_hint_mgr)(void); static void *(*p_hint_create)(void *, const int32_t *, size_t, int64_t);
 static int (*p_hint_target)(void *, int64_t); static int (*p_hint_report)(void *, int64_t);
 // Nobody playing (power_pace.h pp_idle): 30 fps after 2 minutes without a button, stick or touch, the rate before it at the first input. DM_IDLE_FPS=0: off (live)
@@ -2437,7 +2479,7 @@ void front_frame_work(uint64_t busy_ns, uint64_t period_ns) {
 }
 // Loading (GameActivity polls this every 500 ms and tells Android 13+ through GameManager.setGameState, so the system can raise the clocks and the storage
 //   speed for it): a loading screen as hle_nvn.c tells it by the picture (dm_loading_poll: the game reads 8 MB/s or more while under 60 draws a frame, over at
-//   the first full frame; fable-loads.md I1). DM_LOAD_DETECT=reads: the rule before 2026-11-24, the game reading 8 MB/s or more until under 1 MB/s for 2 s,
+//   the first full frame; loads notes I1). DM_LOAD_DETECT=reads: the rule before 2026-11-24, the game reading 8 MB/s or more until under 1 MB/s for 2 s,
 //   which open-world streaming met too (Arceus #98's "12.03 s load" was play: 430-530 draws a frame). A load also tells the hint session (Android 16:
 //   APerformanceHint_notifyWorkloadSpike) that this frame's CPU work jumps, before the governor sees the late frames. DM_LOAD_HINT=0: neither
 // A load's report (the white screen before a battle, 2026-11-19): every thread's CPU time over the load (/proc/self/task/<tid>/stat utime + stime), the core it was last
@@ -2482,7 +2524,7 @@ static void load_report(const thr_snap *a, int na, const thr_snap *b, int nb, ui
         fprintf(stderr, "[cpu]   %-16s tid %d: %.2f s CPU (%.0f %% of a core), core %d (%.2f GHz)\n", t->name, t->tid, (double)top[k].d / hz, 100.0 * (double)top[k].d / hz / secs, t->cpu, core_max_khz(t->cpu) / 1e6); }
 }
 // A load profiled (DM_LOAD_PROF=1; off by default since v0.100: Arceus Native v0.99 closed at start with it on, and only DM_LOAD_PROF=0 let it start;
-//   fable-loads.md I3 / I4): while a load runs, up to LP_SLOTS threads are sampled 1000 times a second of their own
+//   loads notes I3 / I4): while a load runs, up to LP_SLOTS threads are sampled 1000 times a second of their own
 //   CPU time (a SIGPROF timer aimed at each thread): the replay thread (hle_nvn.c dm-replay) and the game's main thread (g_game_tid; getpid() was the Java UI
 //   thread) from the start, then each thread load_boost's pass finds at a quarter of a core or more. A sample in a game module keeps its pc and lr only (in game
 //   code x29 need not be a frame pointer, and a bad read would land in the crash handler); in host code the frame-pointer chain follows (the engine keeps frame
@@ -2562,7 +2604,7 @@ static void lp_keep_newest(int keep) {   // load_prof_*.txt in the data folder b
     closedir(d); qsort(l, (size_t)n, sizeof *l, lp_cmp);
     for (int i = keep; i < n; i++) { char p[1400]; snprintf(p, sizeof p, "%s/%s", g_files, l[i].n); unlink(p); }
 }
-void dm_thread_names_refresh(void) __attribute__((weak));   // hle_thread.c (fable-loads.md I5)
+void dm_thread_names_refresh(void) __attribute__((weak));   // hle_thread.c (loads notes I5)
 static void load_prof(int start) {
     if (!lp_on()) return;
     extern int nvn_rq_tid(void) __attribute__((weak));
@@ -2591,7 +2633,7 @@ static void load_prof(int start) {
     }
     g_lp_ntimer = 0; lp_keep_newest(12);
 }
-// The game's main thread in a load (fable-loads.md I2): a sampler thread looks every 10 ms at its kernel state (R running, S asleep, D in the kernel's I/O),
+// The game's main thread in a load (loads notes I2): a sampler thread looks every 10 ms at its kernel state (R running, S asleep, D in the kernel's I/O),
 //   the SVC it is in with the game's return address there (hle_thread.c dm_main_where) and the NVN call it is in (hle_nvn.c dm_nvn_where); no signal, so no
 //   EINTR anywhere. At the end of the load the shares print: asleep in nvnWindowAcquireTexture is the load waiting for frames (cause 1), asleep in an SVC on a
 //   lock (0x1a ArbitrateLock, 0x1c WaitProcessWideKeyAtomic, 0x34 WaitForAddress ...) is a hand-off between threads (cause 5). DM_LOAD_WAITPROF=0: off
@@ -2632,7 +2674,7 @@ static void wait_prof(int start) {
 }
 // Loads on the fast cores (the white screen before a battle: one thread's CPU work, 2.7 s of a 4 s load on a Galaxy S25+, file reads 0.18 s). While a load runs, every
 //   poll (500 ms) the threads that used a quarter of a core or more since the last one and are not boosted already get a little higher priority (nice -4) and,
-//   when they fit (boost_plan.h, fable-loads.md L3: busy threads plus the threads pinned already at most the fast cores), the phone's fast cores (a clock limit of
+//   when they fit (boost_plan.h, loads notes L3: busy threads plus the threads pinned already at most the fast cores), the phone's fast cores (a clock limit of
 //   70 % of the fastest or more). Each thread's own mask is saved and given back when the load is over. The touch menu's threads (dm-touch, dm-tapdrive,
 //   dm-discover) are left out: their memory scans run at nice 10 so they never come before the game (#112: dm-touch was moved to the fast cores at nice -4 in a
 //   load). The start-up prewarm's threads (dm-prewarm) are left out too: after a stamped start (nvn_vk.c, perf-1124 S3) they build the rest of the list in the

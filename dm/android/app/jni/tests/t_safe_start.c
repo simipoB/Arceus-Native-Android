@@ -72,6 +72,11 @@ int main(void) {
     fresh_env("56", NULL); put("safe_start", "5\nstock|56\n"); put("boot_state", CRASH);
     CHECK(safe_start(D) == 0 && !strcmp(get("safe_start"), "5\nstock|56\n"), "at the top level a crash goes no further (the driver dialog shows instead)");
     CHECK(is("DM_VK_TEX_QUALITY", "full") && is("DM_VK_UBO_SNAPSHOT", "1") && is("DM_VK_BC_GPU", "0") && is("DM_VK_BC_TRANSCODE", "off") && is("DM_VK_FLOAT_CONTROLS", "0"), "level 5: all five settings");
+    // the menu's Compact textures (DM_VK_BC_TRANSCODE=on, a trial where the engine decodes): the one setting of the player's that gives way, at level 4
+    fresh_env("56", NULL); put("safe_start", "2\nstock|56\n"); put("boot_state", CRASH); setenv("DM_VK_BC_TRANSCODE", "on", 1);
+    CHECK(safe_start(D) == 1 && is("DM_VK_BC_TRANSCODE", "on") && is("DM_VK_BC_GPU", "0"), "Compact textures chosen: kept at level 3");
+    fresh_env("56", NULL); put("boot_state", CRASH); setenv("DM_VK_BC_TRANSCODE", "on", 1);
+    CHECK(safe_start(D) == 1 && is("DM_VK_BC_TRANSCODE", "off"), "Compact textures chosen: the fourth start that closed decodes them");
 
     fresh_env("56", NULL); put("safe_start", "9\nstock|56\n"); put("boot_state", NULL);
     CHECK(safe_start(D) == 0 && is("DM_VK_TEX_QUALITY", NULL), "a level out of range in the file: taken as none");

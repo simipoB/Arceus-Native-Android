@@ -1,4 +1,4 @@
-// When the touch-menu watcher (touch_menu.c watch_main) may read all of the process's memory for the game's menu panes (fable-loads.md L2, 2026-11-24).
+// When the touch-menu watcher (touch_menu.c watch_main) may read all of the process's memory for the game's menu panes (loads notes L2, 2026-11-24).
 //   It scanned whenever fewer than 2000 panes were known, with no limit at all while none were: a load destroys the layouts, so the scan landed in the load
 //   (#112: one scan of 6878 ms inside a 10.1 s load, dm-touch 5.29 s of CPU; a 1.7-2.5 s scan every 12 s on the title screen). Now: none while a load is on
 //   (hle_nvn.c dm_loading), and after a scan that found fewer than TS_ENOUGH panes the next waits base, then 2 x base, then 4 x base (10 / 20 / 40 s by

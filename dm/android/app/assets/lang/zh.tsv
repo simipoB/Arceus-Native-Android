@@ -54,7 +54,7 @@ Auto: 2x, light (the game's frame rate shown doubled)	自动：2 倍，轻量化
 Auto: a quick test at each start on ARM's driver decides (the log says which)	自动：ARM 驱动每次启动快速检测决定（日志会记录）
 Auto: as many as the screen's rate allows (a 30 fps game: 4x at 120 Hz, 3x at 90 Hz, 2x at 60 Hz)	自动：按屏幕刷新率最大化倍率（30 fps 游戏：120 Hz 为 4 倍、90 Hz 为 3 倍、60 Hz 为 2 倍）
 Auto: as the Graphics setting decides	自动：跟随图像设置
-Auto: compact on GPUs without BC (Mali, Xclipse, PowerVR), converted once and kept	自动：不支持 BC 的 GPU（Mali、Xclipse、PowerVR）将一次性转为压缩格式并保存
+Auto: what suits this phone's graphics chip. Most Snapdragons read the game's textures as they are; most other chips get Compact, PowerVR and some Mali-G615 phones Full decode	自动：适合本机图形芯片的方式。大多数骁龙芯片可直接读取游戏贴图；其他芯片大多使用压缩，PowerVR 和部分 Mali-G615 手机使用完全解码
 Auto: fewer on Adreno, one before every pass on other GPUs	自动：骁龙设备较少，其他 GPU 在每次渲染通道前执行一次
 Auto: off for this phone (HD texture mods need 12 GB of memory)	自动：本机关闭（高清贴图模组需要 12 GB 内存）
 Auto: on for Adreno, Mali, PowerVR and Xclipse GPUs, off for others	自动：Adreno、Mali、PowerVR、Xclipse GPU 开启，其余关闭
@@ -183,8 +183,10 @@ Free software under the GNU GPL, version 3 or later (older parts also MIT). This
 Freed %s GB left over from an earlier setup.	释放上次初始化残留的 %s GB 空间。
 FristOneRR's PanVK driver supports this Mali: download its .zip from the developer's GitHub Releases and choose it as the graphics driver.	FristOneRR 的 PanVK 驱动支持该 Mali GPU；从作者 GitHub Releases 下载 .zip，选为图形驱动。
 Full	最高
+Compact	压缩
 Full decode	完全解码
-Full decode: more memory, no conversion (Snapdragon is not affected either way)	完全解码：占用更多内存，无需转换（骁龙芯片不受影响）
+Full decode: nothing is converted, but the game needs more memory. No effect on most Snapdragons	完全解码：不做转换，但游戏会占用更多内存。对大多数骁龙芯片没有影响
+Compact: converted once and kept, less memory while you play. On PowerVR it is a trial: if colours look wrong, go back to Auto. No effect on most Snapdragons	压缩：只转换一次并保存，游戏时占用更少内存。在 PowerVR 上属于试用：如果颜色不对，请改回自动。对大多数骁龙芯片没有影响
 Full: the game's textures as they are	最高：保留游戏原始贴图
 GPU	GPU
 GPU memory reported to the game	上报给游戏的 GPU 内存

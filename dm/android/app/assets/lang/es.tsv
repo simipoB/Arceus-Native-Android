@@ -16,7 +16,7 @@ Allow access to all files so the app can read your dump where it is (it is sever
 Applies next start	Se aplica al reiniciar
 Auto	Auto
 Auto (the phone's language)	Auto (el idioma del teléfono)
-Auto: compact on GPUs without BC (Mali, Xclipse, PowerVR), converted once and kept	Auto: compactas en GPU sin BC (Mali, Xclipse, PowerVR), convertidas una vez y guardadas
+Auto: what suits this phone's graphics chip. Most Snapdragons read the game's textures as they are; most other chips get Compact, PowerVR and some Mali-G615 phones Full decode	Auto: lo que le va al chip gráfico de este teléfono. La mayoría de los Snapdragon leen las texturas del juego tal cual; casi todos los demás chips usan Compacto, y PowerVR y algunos teléfonos con Mali-G615, Decodificación completa
 Auto: this phone gets %s	Auto: este teléfono usa %s
 Auto: this phone gets %s (%s)	Auto: este teléfono usa %s (%s)
 Auto: this phone gets %s fps	Auto: este teléfono usa %s fps
@@ -61,8 +61,10 @@ Fill	Llenar
 Fill the screen (stretched)	Llenar la pantalla (estirado)
 Frame rate	Fotogramas por segundo
 Full	Completas
+Compact	Compacto
 Full decode	Decodificación completa
-Full decode: more memory, no conversion (Snapdragon is not affected either way)	Decodificación completa: más memoria, sin conversión (no afecta a Snapdragon)
+Full decode: nothing is converted, but the game needs more memory. No effect on most Snapdragons	Decodificación completa: no se convierte nada, pero el juego necesita más memoria. Sin efecto en la mayoría de los Snapdragon
+Compact: converted once and kept, less memory while you play. On PowerVR it is a trial: if colours look wrong, go back to Auto. No effect on most Snapdragons	Compacto: se convierten una vez y se guardan, menos memoria mientras juegas. En PowerVR es una prueba: si los colores se ven mal, vuelve a Auto. Sin efecto en la mayoría de los Snapdragon
 Full: the game's textures as they are	Completas: las texturas del juego tal cual
 GPU	GPU
 GPU memory reported to the game	Memoria de GPU que se indica al juego

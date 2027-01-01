@@ -26,7 +26,7 @@
 #include "nvn_ovl.h"   // dm_picture_box
 #include "touch_sched.h"
 
-// All-memory scans and loads (fable-loads.md L2): the scans read every writable mapping of the process (1-2 s of a core on a phone, 6.9 s inside a 10 s load on
+// All-memory scans and loads (loads notes L2): the scans read every writable mapping of the process (1-2 s of a core on a phone, 6.9 s inside a 10 s load on
 //   #112), so none starts while a load is on (hle_nvn.c dm_loading: a picture with under 60 draws while the game reads) and after a scan that found too few panes
 //   the next waits 10, 20, then 40 s (touch_sched.h). DM_TOUCH_SCAN_LOAD=1 allows them in loads again; DM_TOUCH_FULL_S=<s> sets the first gap (default 10).
 //   Their count and time go in the load report (hle_nvn.c, dm_touch_scan_stats)

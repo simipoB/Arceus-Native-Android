@@ -883,6 +883,7 @@ static void arc3sb_join(uint8_t *S) {
 //   +0x108 / +0x110 condition variables, +0x118 mutex, +0x138 busy count, +0x13c a done byte, +0x140 the shared work index (atomic).
 //   D: +0x58 -> +0x6030 the windows (32 bytes each, index D+0xec), +0x78 the frame's command lists (vector at +0x70), +0xe8 crop on, +0x100/+0x108 and
 //   +0x110/+0x118 two {valid, NVNsync *}, +0x120.. the crop rectangle, +0x138 the frame counter.
+void nvn_lag_site(int on); void nvn_lag_finish(void);   // nvn_frame.c
 void arc3_submit(uint8_t *arg) {
     uint8_t *S = A3_PTR(arg, 0);
     uint8_t *D = A3_PTR(S, 0);
@@ -1042,10 +1043,12 @@ void arc3_submit(uint8_t *arg) {
     // the device's frame counter + 1; its two syncs waited on (no timeout); the handles submitted to the queue (D->+0x60a0 vector of 32-byte entries, index S+0x18)
     D = A3_PTR(S, 0);
     A3_U64(D, 0x138) = A3_U64(D, 0x138) + 1;
+    nvn_lag_site(1);   // (nvn_frame.c: at 60 these two waits are put off until this frame is submitted, not left out)
     if (A3_U8(D, 0x100) && A3_PTR(D, 0x108))
         NVNCALL(0x42f0fc0, nvnSyncWait, int32_t (*)(void *, uint64_t))(A3_PTR(D, 0x108), ~0ull);
     if (A3_U8(D, 0x110) && A3_PTR(D, 0x118))
         NVNCALL(0x42f0fc0, nvnSyncWait, int32_t (*)(void *, uint64_t))(A3_PTR(D, 0x118), ~0ull);
+    nvn_lag_site(0);
     {
         uint8_t *V = A3_PTR(S + ((uint64_t)A3_U32(S, 0xe8) << 5), 0xa8);
         uint8_t *h = A3_PTR(V, 8), *he = A3_PTR(V, 0x10);
@@ -1058,6 +1061,7 @@ void arc3_submit(uint8_t *arg) {
         }
     }
     GR_FN(0x2aa2d6c, void (*)(void *))(A3_PTR(S, 0));
+    nvn_lag_finish();   // (the frame before is done: the next one may be written over it from here)
     __atomic_store_n((uint32_t *)(S + 0x140), 0, __ATOMIC_RELEASE);
     ARC3SB_LOCK(S + 0x118);
     A3_U32(S, 0x138) = A3_U32(S, 0x138) - 1;

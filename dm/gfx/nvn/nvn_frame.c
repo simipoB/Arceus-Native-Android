@@ -99,6 +99,31 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
                 (unsigned long long)cnt[3], cnt[3] ? ns[3] / 1e6 / cnt[3] : 0, 0); LOG("[prof] of them fenced inside a command list: %llu (%.1f ms each)", (unsigned long long)inl, inl ? inl_ns / 1e6 / inl : 0); inl = inl_ns = 0; memset(cnt, 0, sizeof cnt); memset(ns, 0, sizeof ns); } } }
     return r;
 }
+// ---------- Legends: Arceus: the fence lag without the overwrite (12-25; DM_NVN_LAG_SAFE=0: the plain lag as before) ----------
+// The game keeps two copies of what it fills each frame (the ring objects of main+0x2abfe84 are made with a count of 2, the copy is frame & 1), so frame n + 1 is
+//   written where frame n - 1 was. Its submitter (main+0x2ac2..., gr_api_arc3.c arc3_submit) waits for frame n - 1's fence, submits frame n, and only then lets the
+//   next frame be built. The plain lag let that wait end a frame early: the next frame was written over the one the GPU was drawing. Here the submitter's wait is put
+//   off, not shortened: frame n goes to the queue at once (the GPU has its next work ready), then frame n - 1's fence is waited for in full before the submitter says
+//   it is done. Any other wait of the game is a full one. lag_step is the rule by itself (tests/t_lag_safe.c)
+static _Thread_local int g_lag_site; static _Thread_local uint64_t g_lag_owed;
+int nvn_lag_safe(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_LAG_SAFE"); v = DM_PORT_ARCEUS && !(e && !strcmp(e, "0")); } return v; }
+void nvn_lag_site(int on) { g_lag_site = on; }   // (the submitter's two waits, between on and off)
+const char *nvn_vk_gpu_name(void) __attribute__((weak));   // (NULL before the device is made)
+static int lag_gpu(const char *n) { return n && (strcasestr(n, "mali") || strcasestr(n, "immortalis") || strcasestr(n, "xclipse")); }   // (Arm's GPU, Samsung's own)
+void nvn_lag_finish(void) {   // (before the submitter lets the next frame be written)
+    uint64_t f = g_lag_owed; if (!f) return; g_lag_owed = 0; uint64_t t0 = now_ns(); mtl_wait(f, UINT64_MAX);
+    // (12-31, a Mali and an Xclipse: a sync wait like the game's others, so no work of the frame's, nvn_work.h. There the GPU is mostly the limit, and with this wait in the work the performance
+    //   hint would ask for faster cores to wait on. An Adreno keeps it in the work, as its clocks were tuned)
+    static int cnt = -1; if (cnt < 0) cnt = lag_gpu(nvn_vk_gpu_name ? nvn_vk_gpu_name() : NULL);
+    if (cnt) { uint64_t d = now_ns() - t0; atomic_fetch_add(&g_wait_sync_ns, d); atomic_fetch_add(&g_st_sync_ns, d); t_sync_ns += d; } }
+// lag_step: how a wait for a fence is made: 0 in full, 1 a submission early (the plain lag), 2 put off (*owed: the newest fence put off)
+static int lag_step(int lag, int at30, int safe, int site, uint64_t fence, uint64_t *owed) {
+    if (!lag || at30) return 0;
+    if (!safe) return 1;
+    if (!site) return 0;
+    if (fence > *owed) *owed = fence;
+    return 2;
+}
 static int arc_at30(void);   // (below: Legends: Arceus held at 30 while playing: the fence lag is for 60 only)
 static NVNsyncWaitResult sync_wait_(const sync_t *o, uint64_t timeout) {
     // 3: an acquired image's previous present (nvnWindowAcquireTexture, perf-1124 G1): the replay up to that present, then its fence; 4: a fence the game set with the
@@ -117,7 +142,10 @@ static NVNsyncWaitResult sync_wait_(const sync_t *o, uint64_t timeout) {
     //   a frame: game, replay and GPU take turns, the GPU idles ~11 ms a frame at 75 % busy and its clock stays at 222 MHz of 832. Unsafe where the game rewrites
     //   memory the GPU still reads or reads back what the GPU wrote: a test switch only
     { static int64_t lag = -1; if (lag < 0) { const char *e = getenv("DM_NVN_SYNC_LAG"); lag = e ? atoll(e) : 0; if (lag < 0 || lag > 2) lag = 0; if (lag) LOG("[nvn] DM_NVN_SYNC_LAG=%lld: the game's fence waits end %lld submission(s) early (an experiment)", (long long)lag, (long long)lag); }
-      if (lag && !arc_at30() && timeout && o->fence != UINT64_MAX && o->fence > (uint64_t)lag) { uint64_t f = o->fence - (uint64_t)lag;
+      int how = lag && timeout && o->fence != UINT64_MAX && o->fence > (uint64_t)lag ? lag_step((int)lag, arc_at30(), nvn_lag_safe(), g_lag_site, o->fence, &g_lag_owed) : 0;
+      if (how == 2) { static int said; if (!said++) LOG("[nvn] the submitter's wait is put off until its frame is in the queue (DM_NVN_LAG_SAFE)");
+          return mtl_wait(o->fence, 0) ? NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED : NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED; }
+      if (how == 1) { uint64_t f = o->fence - (uint64_t)lag;
           if (mtl_wait(f, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
           return mtl_wait(f, timeout) ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; } }
     if (mtl_wait(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
@@ -607,6 +635,11 @@ static int fps_step_cap(void) {
 }
 static int fstep_on(void) { return fps_step_cap() != 0; }   // the host decides the steps in whole vsyncs
 static nvn_fstep g_fs;   // present thread only
+// A frame rate that was lost after ten good seconds is tried again a second later, without waiting for light frames (nvn_fstep.h: the phone's clocks went down with the longer frame)
+_Atomic uint64_t g_nvn_step_wait;   // (the first of its two tries is with the picture as it was, and a try's own frames say nothing yet: the automatic resolution waits until then, ns, half a second at a time; nr_tex.c)
+static void step_wait(const nvn_fstep *s) { atomic_store(&g_nvn_step_wait, s->once > 1 || s->trial ? now_ns() + 500000000ull : 0); }
+static int step_noonce(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_STEP_ONCE"); v = e && *e == '0';
+    LOG("[nvn] a frame rate lost after ten good seconds: %s", v ? "back only once frames are light (DM_NVN_STEP_ONCE=0)" : "tried again after a second, with a smaller picture after two more (DM_NVN_STEP_ONCE=0: back only once frames are light)"); } return v; }
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
 // Shield's high frame rate (loader.c fps_patch, DM_FPS_TARGET): the same controller with slots of 1 / dm_step_hz, the step going into the game's own step word
 __attribute__((weak)) int dm_step_hz; __attribute__((weak)) uint8_t *dm_step_word;   // graphics unit tests have no loader
@@ -676,7 +709,7 @@ static void fstep_tick(const win_t *o) {
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
     int c = fps_step_cap(), kmin = 60 / c, kmax = kmin >= 2 ? 2 : FSTEP_MAX, k0 = g_fs.k, kmin0 = g_fs.kmin;
     int fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED);
-    int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed);
+    g_fs.noonce = step_noonce(); int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed); step_wait(&g_fs);
     __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)n, __ATOMIC_RELAXED); atomic_store(&g_fs_k, g_fs.k);
     held[g_fs.k]++; if (fixed) fixed_sum += (uint64_t)n;   // the stubs count only the host's steps
     static int fixed_was, nfix;
@@ -712,7 +745,8 @@ static void vstep_tick(const win_t *o) {
     // 120 Hz slots (Sword / Shield on a 120 Hz screen, 12-09: at most 40 fps by default, 60 for the phones that hold it): 2 / 3 / 4 slots = 60 / 40 / 30, each shown
     //   evenly on the 120 Hz display; the step follows the hold (Dynamic), so the world keeps its real speed at each
     int s120 = dm_step_hz == 120, kmin = s120 ? (live_fps() == 30 ? 4 : fps_cap40() ? 3 : 2) : live_fps() == 30 ? 2 : 1, kmax = s120 ? 4 : 2;
-    int k0 = g_vs.k, n = nvn_fstep_next(&g_vs, shown, cost, kmin, kmax, 0);
+    g_vs.noonce = step_noonce(); int k0 = g_vs.k, n = nvn_fstep_next(&g_vs, shown, cost, kmin, kmax, 0);
+    step_wait(&g_vs);
     // The game's step: the 60 FPS mod's (Fl4sh's pchtxt for Sword / Shield 1.3.2, loader.c fps_patch), and nothing else: the interval-2 entry of the game's
     //   frame-time table holds one constant step, 1 / fps (16.67 ms; 33.33 ms while the live rate is 30), written when it changes; the rest of the table stays
     //   the game's own. The world and its animations move by the same step every frame (a step that followed real time, v0.73, moved them by 1-2-3 slots:
@@ -728,7 +762,7 @@ static void vstep_tick(const win_t *o) {
           LOG("[nvn] game step: %.2f ms a frame%s", ns / 1e6, atomic_load(&dm_fps_dyn) ? " (Dynamic: the step follows the hold)" : ", as the 60 FPS mod"); } }
     atomic_store(&g_fs_k, g_vs.k); held[g_vs.k]++;
     if (k0 && g_vs.k != k0 && nlog < 40) LOG("[nvn] frame step: hold %d → %d slots of %.2f ms at present %llu (cost %.2f slots, GPU %.2f)%s", k0, g_vs.k, v / 1e6,
-                                             (unsigned long long)o->presents, cost, gpu, ++nlog == 40 ? "; further changes not logged" : "");
+                                             (unsigned long long)o->presents, cost, gpu, ++nlog == 40 ? "; further changes not logged" : g_vs.grace == FSTEP_GRACE ? ", tried without waiting for light frames" : "");
     if (o->presents % 1800 == 0) { LOG("[nvn] frame step: held 1 / 2 / 3 / 4 slots of %.2f ms %llu / %llu / %llu / %llu frames, %llu late", v / 1e6, (unsigned long long)held[1], (unsigned long long)held[2],
                                        (unsigned long long)held[3], (unsigned long long)held[4], (unsigned long long)g_vs.late); memset(held, 0, sizeof held); }
 }
@@ -745,13 +779,13 @@ static void dyn_tick(const win_t *o) {
     double cpu = shown - pw / v;
     { extern _Atomic uint64_t g_nvn_game_work_ns; double w = atomic_load(&g_nvn_game_work_ns) / v; if (w > 0 && w < cpu) cpu = w; }
     double cost = cpu > gpu ? cpu : gpu;
-    int k0 = vs.k; nvn_fstep_next(&vs, shown, cost, 1, 2, 0);
+    vs.noonce = step_noonce(); int k0 = vs.k; nvn_fstep_next(&vs, shown, cost, 1, 2, 0); step_wait(&vs);
     atomic_store(&g_fs_k, vs.k);
     if (&dm_dyn_step && dm_dyn_step) { static uint64_t last; uint64_t ns = vs.k == 1 ? 16666667ull : 33333334ull;   // (the game's frame-time table entry, u64 ns)
         if (&dm_lua_step_tick) dm_lua_step_tick(vs.k);   // (Scarlet / Violet's Lua movement steps follow it: hle_oodle.c)
         if (ns != last) { dm_guest_write_prepare(dm_dyn_step, 8); __atomic_store_n((uint64_t *)dm_dyn_step, ns, __ATOMIC_RELAXED); last = ns;
             LOG("[nvn] game step: %.2f ms a frame (the hold it is shown for)", ns / 1e6); } }
-    if (k0 && vs.k != k0 && nlog < 40) LOG("[nvn] dynamic fps: %d fps at present %llu (cost %.2f slots of 16.67 ms, GPU %.2f)%s", 60 / vs.k, (unsigned long long)o->presents, cost, gpu, ++nlog == 40 ? "; further changes not logged" : "");
+    if (k0 && vs.k != k0 && nlog < 40) LOG("[nvn] dynamic fps: %d fps at present %llu (cost %.2f slots of 16.67 ms, GPU %.2f)%s", 60 / vs.k, (unsigned long long)o->presents, cost, gpu, ++nlog == 40 ? "; further changes not logged" : vs.grace == FSTEP_GRACE ? ", tried without waiting for light frames" : "");
 }
 // Legends: Arceus at 60 fps (DM_FPS_TARGET=60; the in-game menu): the game advances its logic by a frame time it keeps in its data at main+0x397e8d8, in nanoseconds
 //   (33,333,334: 1/30 s), and asks NVN for present interval 2. The community's "60 FPS Regular Game Speed" cheat for 1.1.1 does the same two things as here: it skips

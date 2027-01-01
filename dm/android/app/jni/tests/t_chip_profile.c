@@ -1,6 +1,6 @@
 // Chip profile unit test (chip_profile.h): the family each chip gets, for every ro.soc.manufacturer / ro.soc.model pair players' logs showed ("boot: this phone:
 //   ... (chip <maker> <model>; ...)" lines, galar-re issue logs), and the quality tier that follows (quality_tier.h). Expected values are hand-written: a change
-//   to a chip's family shows here first. GameSettings.java profile() keeps the same rules (no Java test: check it by hand against this list).
+//   to a chip's family shows here first. GameSettings.java profile() keeps the same rules: t_chip_profile.sh holds the two against each other over every chip number.
 // Linux / WSL / macOS: cc -o /tmp/t_chip_profile t_chip_profile.c && /tmp/t_chip_profile
 #include "../chip_profile.h"
 #include "../quality_tier.h"
@@ -16,7 +16,18 @@ static int is(const char *maker, const char *model, const char *want) {
     return ok;
 }
 
-int main(void) {
+// every chip number and the names without one, "maker|model family", for t_chip_profile.sh
+static int list(void) {
+    char b[64]; static const char *const f[] = { "SM%d", "SDM%d", "MT%d", "s5e%d", "Exynos %d", "exynos%d", "SM%d-AC" };
+    for (int k = 0; k < 7; k++) for (int i = 0; i < 10000; i++) { snprintf(b, sizeof b, f[k], i); printf("|%s %s\n", b, fam("", b)); }
+    static const char *const o[] = { "", "sm", "mt", "s5e", "exynos", "SDM", "smx1", "Kirin", "ranchu", "GS201", "Tensor", "Tensor G5", "zuma", "T760", "T820", "UMS9230E", "ums9620", "QCS8550", "qcs8550-ab", "CQ8725S", "QCM6490" };
+    static const char *const mk[] = { "", "QTI", "Google", "Samsung", "Mediatek", "Spreadtrum", "Unisoc", "Hisilicon" };
+    for (unsigned k = 0; k < sizeof mk / sizeof *mk; k++) for (unsigned i = 0; i < sizeof o / sizeof *o; i++) printf("%s|%s %s\n", mk[k], o[i], fam(mk[k], o[i]));
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    (void)argv; if (argc > 1) return list();
     // Snapdragon: the S25+ (SM8750) is the phone everything was tuned on
     CHECK(is("QTI", "SM8750", "sd8") && is("QTI", "SM8650", "sd8") && is("QTI", "SM8635", "sd8") && is("QTI", "SM8550", "sd8") && is("QTI", "SM8735", "sd8") && is("QTI", "SM8850", "sd8"),
           "Snapdragon 8 Elite / 8 Gen 3 / 8s Gen 3 / 8 Gen 2 / 8s Gen 4 / 8 Elite Gen 5: sd8");
@@ -27,8 +38,10 @@ int main(void) {
     CHECK(is("QTI", "SM6475", "sd6") && is("QTI", "SM6450", "sd6") && is("QTI", "SM6375", "sd6") && is("QTI", "SM6225", "sd6") && is("QTI", "SM6115", "sd6") && is("QTI", "SM4450", "sd6"),
           "6 Gen 3, 6 Gen 1, 695, 680, 662, 4 Gen 2: sd6");
     CHECK(is("QTI", "SDM845", "sd6"), "SDM845 (the older names): sd6, as before");
+    CHECK(is("QTI", "QCS8550", "sd8") && is("QTI", "CQ8725S", "sd8") && is("QTI", "QCM6490", "none"), "the gaming handhelds AYN Odin 2 (QCS8550, the 8 Gen 2) and Odin 3 (CQ8725S, the 8 Elite): sd8");
     // MediaTek
     CHECK(is("Mediatek", "MT6991", "high") && is("Mediatek", "MT6989", "high") && is("Mediatek", "MT6983", "high") && is("Mediatek", "MT6993", "high"), "Dimensity 9400 / 9300 / 9000 / 9500: high");
+    CHECK(is("Mediatek", "MT6994", "high") && is("Mediatek", "MT6995", "high") && is("Mediatek", "MT6990", "high") && is("Mediatek", "MT6999", "high") && is("Mediatek", "MT6985", "high") && is("Mediatek", "MT6900", "low"), "Dimensity 9600 (MT6994 / MT6995) and what else comes as 699x: high");
     CHECK(is("Mediatek", "MT6899", "mid") && is("Mediatek", "MT6897", "mid") && is("Mediatek", "MT6896", "mid") && is("Mediatek", "MT6895Z", "mid") && is("Mediatek", "MT6893", "mid"),
           "Dimensity 8400 / 8300 / 8200 / 8100 / 1200: mid");
     CHECK(is("Mediatek", "MT6886", "low") && is("Mediatek", "MT6878", "low") && is("Mediatek", "MT6877", "low") && is("Mediatek", "MT6855", "low") && is("Mediatek", "MT6835", "low")

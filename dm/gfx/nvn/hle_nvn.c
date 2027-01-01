@@ -277,7 +277,9 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size;
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a sparse virtual pool's own address range (see MapVirtual)
-    else if (o->mem) { if (mtl_pool_add_ex) mtl_pool_add_ex(o->mem, o->size, o->flags); else { mtl_pool_add(o->mem, o->size); if (mtl_pool_flags) mtl_pool_flags(o->mem, o->flags); } nvn_dirty_add_range(o->mem, o->size); }   // (flags: nvn_vk.c's early backing and pool census)
+    else if (o->mem) { extern int nr_pool_bare(const void *, uint64_t, int) __attribute__((weak)), rsel_native(void) __attribute__((weak));   // (nr_core.c: a render-target pool the native renderer needs no GPU memory for; as in gr_nvn_pure.inc, which answers first under the game renderer)
+        if (nr_pool_bare && nr_pool_bare(o->mem, o->size, o->flags)) {} else if (mtl_pool_add_ex && !(rsel_native && rsel_native())) mtl_pool_add_ex(o->mem, o->size, o->flags);   // (the older engine's own function: the selector has none of that name here, so the native renderer's pools must not go there)
+        else { mtl_pool_add(o->mem, o->size); if (mtl_pool_flags) mtl_pool_flags(o->mem, o->flags); } nvn_dirty_add_range(o->mem, o->size); }   // (flags: nvn_vk.c's early backing and pool census)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     OLOG("MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, o->size, o->flags);

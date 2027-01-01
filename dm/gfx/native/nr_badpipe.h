@@ -5,7 +5,9 @@
 //     1          BP_PLAIN    its shaders without the Switch's float rules (nr_shader.c spv_norm): what the translator wrote, half the odd instructions
 //     2          BP_NOOPT    the same, the driver's optimizer off for it and the pipeline cache left out
 //     3 or more  BP_SKIP     left out
-//   Arm's own GPUs leave it out at the first crash as before: their drivers need the float rules, and nr_fallback.h counts these crashes towards the older engine.
+//   Arm's own GPUs leave it out at the first crash as before: their drivers need the float rules. On a Mali, PowerVR or Xclipse with the phone's own driver nr_fallback.h
+//   also counts these crashes towards the older engine, which draws from the second one on (Mali) or the third (PowerVR and Xclipse: both plainer forms come first), unless 10 minutes
+//   were played between them or env.txt keeps the native renderer.
 //   Pure C on memory: dm/gfx/tests/t_badpipe.c checks it on the PC
 #ifndef NR_BADPIPE_H
 #define NR_BADPIPE_H

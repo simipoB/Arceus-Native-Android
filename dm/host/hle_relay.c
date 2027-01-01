@@ -69,7 +69,7 @@ int relay_start(void) {
     const char *name = getenv("DM_RELAY_NAME"); if (!name) name = "player";
     uint8_t h[300]; size_t rl = strlen(room) < 32 ? strlen(room) : 32, nl = strlen(name) < 32 ? strlen(name) : 32; size_t k = 0;
     h[k++] = 'H'; h[k++] = 1; h[k++] = (uint8_t)rl; memcpy(h + k, room, rl); k += rl; h[k++] = (uint8_t)nl; memcpy(h + k, name, nl); k += nl;
-    g_srv = s; uint8_t w[64]; uint32_t be, n;
+    g_srv = s; uint8_t w[64] = { 0 }; uint32_t be, n = 0;
     if (!send_frame(h, (uint32_t)k) || !rd_all(s, &be, 4) || (n = ntohl(be)) > sizeof w || !rd_all(s, w, n) || w[0] != 'W' || n < 9) {
         LOG("[RED] [relay] the room server refused this phone%s%.*s", n > 1 && n <= sizeof w && w[0] == 'F' ? ": " : "", n > 1 && n <= sizeof w ? (int)n - 1 : 0, (const char *)w + 1);
         close(s); g_srv = -1; return 0; }

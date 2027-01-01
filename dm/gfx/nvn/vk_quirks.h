@@ -209,7 +209,9 @@ VKQ_UNUSED static int quirk_default(int q, const gpu_id *g) {
     // BC textures on the CPU: PowerVR (above), and Arm's own Mali driver (2026-12-15, Xiaomi 14T Pro, Mali-G720 MC12 r44p1, Scarlet): the layer transcoded at
     //   0.3-0.6 MB/s, 1207 textures were left to their first draw, and the frame that converted them hung the GPU (fence not signalled, device lost: a black screen
     //   after the title on every start). The CPU converts ~4 MB/s on the upload worker there, 30 fps held. Not PanVK (arm_rel 0: it has BC)
-    case Q_BC_GPU_OFF: return g->vendor == VEN_IMG || g->arm_rel != 0;
+    // And Samsung's Xclipse: the converter's set-up hung or crashed its driver at the start (the driver check's bc-textures test "no answer for 20 s"; players' logs
+    //   "the driver crashed setting it up at an earlier start"). The fast encoders do the transcodes on the CPU there anyway, so nothing is lost
+    case Q_BC_GPU_OFF: return g->vendor == VEN_IMG || g->vendor == VEN_SAMSUNG || g->arm_rel != 0;
     case Q_GPU_TIME_OFF: return g->vendor == VEN_ARM || g->vendor == VEN_IMG;
     case Q_HOST_IMPORT_OFF: case Q_CLEAR_BY_PASS: return g->vendor == VEN_SAMSUNG;
     case Q_DMAHEAP: return g->vendor == VEN_ARM || g->vendor == VEN_SAMSUNG;
@@ -249,6 +251,13 @@ VKQ_UNUSED static int vkq_env_src(const char *name) {
 }
 // The player's own value of a setting: NULL when it is unset or came from the driver check (a default for this driver: the crash markers still apply to it)
 VKQ_UNUSED static const char *vkq_env_player(const char *name) { return vkq_env_src(name) == 1 ? getenv(name) : NULL; }
+// How BC textures are read on a GPU whose driver has none: decoded to plain RGBA (1: PowerVR, the Mali-G615 on Arm's driver before r49) or converted to ETC2 / ASTC and kept
+//   on disk (0). The one question for both renderers' format tables and for the setup (gfx/tex/tex_prefill.c), whose pack of converted textures is minutes of work and up to
+//   10 GB that an engine that decodes never opens (12-31). gpu_bc_rule: this GPU's rule alone. gpu_bc_decoded: with the player's Texture format, DM_VK_BC_TRANSCODE (off:
+//   decoded, any other value: converted). gpu_bc_word: the rule as the engine tells it to the app at every start (android_main.c dm_tex_note)
+VKQ_UNUSED static int gpu_bc_rule(const gpu_id *g) { return quirk_default(Q_BC_DECODE, g) || quirk_default(Q_G615_SAFE, g); }
+VKQ_UNUSED static int gpu_bc_decoded(const gpu_id *g) { const char *e = getenv("DM_VK_BC_TRANSCODE"); return e ? !strcmp(e, "off") : gpu_bc_rule(g); }
+VKQ_UNUSED static const char *gpu_bc_word(const gpu_id *g, int has_bc, int has_etc2) { return has_bc ? "native" : has_etc2 && !gpu_bc_rule(g) ? "compact" : "decode"; }
 // What was decided, for the start's summary: value and where it came from (from_env: 0 the default, 1 env.txt, 2 the driver check, vkq_env_src). A site calls this
 //   once, when it decides (some decide lazily, at first use, on the replay's or the game's thread: the first call for a rule wins, atomically)
 static int g_qval[Q_N] VKQ_UNUSED, g_qenv[Q_N] VKQ_UNUSED, g_qset[Q_N] VKQ_UNUSED;

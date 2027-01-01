@@ -14,6 +14,9 @@ enum { MEM_TIER_AVAIL_KB = 2560 * 1024, MEM_TIER_TOTAL_KB = 9000000 };   // 2.5 
 static int mem_tier_half(long avail_kb, long total_kb) {
     return avail_kb > 0 && total_kb > 0 && avail_kb < MEM_TIER_AVAIL_KB && total_kb < MEM_TIER_TOTAL_KB;
 }
+// The largest block the C allocator keeps for reuse, in MB (android_main.c, M_CACHE_SIZE_MAX): 8 on a phone of 6 GB or less (it reports 5.3 to 5.9 M kB), 64 above. The limit
+// lies between the two kinds: a phone of 8 GB reports 7.3 to 7.6 M kB
+static int mem_tier_heap_mb(long total_kb) { return total_kb > 0 && total_kb < 6800000 ? 8 : 64; }
 // MemAvailable and MemTotal from a meminfo file (/proc/meminfo); 0 for a value not found. Returns 1 when both were read
 static int mem_tier_read(const char *path, long *avail_kb, long *total_kb) {
     *avail_kb = *total_kb = 0; FILE *f = fopen(path, "r"); char ln[128];

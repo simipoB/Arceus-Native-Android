@@ -66,7 +66,7 @@ VK_MAKE_VERSION(release, patch, 0); Samsung reports its own vendor ID 0x144D (no
 ## Running
 
     bash setup_layers.sh            # once: builds both layers (vulkan-sdk-1.4.363.0) into ~/vkprofiles, outside the repository
-    bash run_simdev.sh all          # builds t_vkdev, t_fgen_vk, t_lshud_vk and runs each on lavapipe and on every profile
+    bash run_simdev.sh all          # builds t_vkdev, t_nrinit, t_fgen_vk, t_lshud_vk and runs each on lavapipe and on every profile
     bash run_simdev.sh <binary>     # any Vulkan test binary, the same way
     PROFILES="mali-g720-r44p1 lavapipe" bash run_simdev.sh all
 
@@ -119,13 +119,31 @@ fallbacks and maps a memory pool for the GPU, fills it from the GPU and reads it
 
 The profiles layer does not simulate who the device is (vendorID, deviceID, driverVersion, deviceName, the driver ID and info are
 "not modifiable" in it), and the engine's per-GPU choices key on exactly that: `t_vkdev` gives the engine the profile's identity itself
-(`profile_env.py` exports it as `SIMDEV_*`). Other test binaries see lavapipe's identity with the profile's capabilities.
+(`profile_env.py` exports it as `SIMDEV_*`), and `t_nrinit` the same. Other test binaries see lavapipe's identity with the profile's capabilities.
 
 Mesa's implicit device-select layer is turned off in the runs: it queries `vkGetPhysicalDeviceProperties2` above the validation layer,
 which on a Vulkan 1.0 profile showed up as the test's own API-version violation.
 
 `SIMGAP` lines are the simulation's own gaps, not findings: features or extensions the profile promises that lavapipe has not got
 (taken out of the device request before it reaches lavapipe), and lavapipe's opaque-fd memory layout (below).
+
+## t_nrinit
+
+The same for the native renderer (`dm/gfx/native`), which draws for every player by default: its own start, `nr_init` and the game's first
+memory pool (`nr_pool_add`), as the phone runs them, built from `dm/pc`'s objects by `build_nrinit.sh`. `run_simdev.sh all` runs it five ways:
+
+| run | what is different |
+|---|---|
+| `t_nrinit` | nothing: as the driver has it |
+| `t_nrinit_compact` | the player chose Compact for the texture format (`DM_VK_BC_TRANSCODE=on`) |
+| `t_nrinit_nomap` | the memory the driver exports can not be mapped (`mmap`: errno 38, MediaTek's PowerVR BXM-8-256), no dma-buf heap |
+| `t_nrinit_heap` | the same with a dma-buf heap: memfds stand for its dma-bufs, and lavapipe imports them |
+| `t_nrinit_badheap` | the same, but the GPU does not see what the game writes through them (only where the heap is the second choice) |
+
+Checked: how BC textures are read (the GPU's own, converted once and kept, decoded), against values written in the test; that the setup
+(`tex_prefill.c`) converts them exactly where the renderer reads converted ones, and what the app is told; that the pool is one memory for
+the GPU and the CPU, or the app is told that there is no way (the older engine then); whether the upload-ahead worker runs. Each run
+prints one `DECIDED` line; they are gathered in `$OUT/nrinit.txt`: one line per GPU to compare before and after a change of the rules.
 
 ## What this can catch
 
@@ -142,7 +160,8 @@ which on a Vulkan 1.0 profile showed up as the test's own API-version violation.
   and the profiles layer does not change the swapchain;
 - anything lavapipe cannot do that the profile promises: ETC2 / ASTC textures (so the BC-to-ETC2/ASTC transcode path is checked only up
   to the device request, never sampled), `VK_GOOGLE_display_timing`, `VK_EXT_image_compression_control`, protected memory;
-- the memory-pool routes as on a phone: there is no `/dev/dma_heap` here (Mali's and Xclipse's dma-buf heap route is never taken);
+- the memory-pool routes as on a phone: there is no `/dev/dma_heap` here (`t_vkdev` never takes Mali's and Xclipse's dma-buf heap route,
+  `t_nrinit` takes it with memfds in its place), and what a driver exports or imports is lavapipe's answer, not the phone's;
   lavapipe's exported opaque fd starts with a page of its own, so the engine's opaque-fd route (the fd mapped at offset 0) puts the GPU's
   writes one page off on lavapipe (Vulkan does not define an opaque fd's layout: noted, not counted); and the last route, the driver's
   mapping moved onto the pool with mremap, crashes lavapipe, whose "GPU" is the CPU reading through the moved mapping (on plain lavapipe

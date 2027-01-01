@@ -76,7 +76,7 @@ Auto: as many as the screen's rate allows (a 30 fps game: 4x at 120 Hz, 3x at 90
 Auto: as the Graphics setting decides	自動：依「畫質」設定決定
 Auto: as the game is made on a fast phone, lighter on the others (from the next start)	自動：效能強的手機維持遊戲原本的設計，其他手機較輕量（下次啟動生效）
 Auto: as the game is made, on every phone (from the next start)	自動：所有手機都維持遊戲原本的設計（下次啟動生效）
-Auto: compact on GPUs without BC (Mali, Xclipse, PowerVR), converted once and kept	自動：不支援 BC 的 GPU（Mali、Xclipse、PowerVR）使用壓縮格式，轉換一次後保存
+Auto: what suits this phone's graphics chip. Most Snapdragons read the game's textures as they are; most other chips get Compact, PowerVR and some Mali-G615 phones Full decode	自動：適合這支手機圖形晶片的方式。大多數 Snapdragon 可直接讀取遊戲材質；其他晶片大多使用壓縮，PowerVR 和部分 Mali-G615 手機使用完整解碼
 Auto: fewer on Adreno, one before every pass on other GPUs	自動：Adreno 較少，其他 GPU 在每個階段前執行一次
 Auto: off for this phone (HD texture mods need 12 GB of memory)	自動：此手機關閉（高畫質材質模組需要 12 GB 記憶體）
 Auto: on for Adreno, Mali, PowerVR and Xclipse GPUs, off for others	自動：Adreno、Mali、PowerVR 和 Xclipse GPU 開啟，其他關閉
@@ -226,8 +226,10 @@ Free software under the GNU GPL, version 3 or later (older parts also MIT). This
 Freed %s GB left over from an earlier setup.	已釋放先前安裝殘留的 %s GB。
 FristOneRR's PanVK driver supports this Mali: download its .zip from the developer's GitHub Releases and choose it as the graphics driver.	FristOneRR 的 PanVK 驅動程式支援這款 Mali：請從開發者的 GitHub Releases 下載它的 .zip，並選擇它作為圖形驅動程式。
 Full	最高
+Compact	壓縮
 Full decode	完整解碼
-Full decode: more memory, no conversion (Snapdragon is not affected either way)	完整解碼：佔用更多記憶體，不需轉換（Snapdragon 無論如何都不受影響）
+Full decode: nothing is converted, but the game needs more memory. No effect on most Snapdragons	完整解碼：不做轉換，但遊戲會佔用較多記憶體。對大多數 Snapdragon 沒有影響
+Compact: converted once and kept, less memory while you play. On PowerVR it is a trial: if colours look wrong, go back to Auto. No effect on most Snapdragons	壓縮：只轉換一次並保存，遊戲時佔用較少記憶體。在 PowerVR 上屬於試用：如果顏色不對，請改回自動。對大多數 Snapdragon 沒有影響
 Full: the game's textures as they are	最高：維持遊戲原本的材質
 GPU	GPU
 GPU crash tracing	GPU 當機追蹤

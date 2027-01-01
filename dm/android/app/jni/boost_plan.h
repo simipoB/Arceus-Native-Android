@@ -1,4 +1,4 @@
-// Whether a load's busy threads are pinned to the fast cores or only raised (android_main.c load_boost, fable-loads.md L3, 2026-11-24). 5dc27d5 (v0.95-pre) pinned
+// Whether a load's busy threads are pinned to the fast cores or only raised (android_main.c load_boost, loads notes L3, 2026-11-24). 5dc27d5 (v0.95-pre) pinned
 //   every busy thread to the cores whose top clock is 70 % of the fastest's or more; on a 1+3+4 chip whose little cores fall under that, a load's 9-11 runnable
 //   threads (main, render, 4-6 job threads, dm-replay, dm-texupload ...) then had 4 cores where the scheduler had 8. Now they are pinned only when they fit: busy
 //   threads boosted in all plus the threads pinned already (the hint session's, pin_update) at most the fast cores; otherwise their priority is raised (nice -4)

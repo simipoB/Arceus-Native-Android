@@ -20,6 +20,9 @@ int main(void) {
     CHECK(!mem_tier_half(0, MB(7293)), "MemAvailable unknown: nothing decided");
     CHECK(!mem_tier_half(MB(1600), 0), "MemTotal unknown: nothing decided");
 
+    CHECK(mem_tier_heap_mb(7468032) == 64 && mem_tier_heap_mb(7300000) == 64 && mem_tier_heap_mb(7600000) == 64, "8 GB phones (7.3 to 7.6 M kB): the allocator keeps blocks up to 64 MB");
+    CHECK(mem_tier_heap_mb(5900000) == 8 && mem_tier_heap_mb(5300000) == 8 && mem_tier_heap_mb(3800000) == 8, "6 GB and 4 GB phones: up to 8 MB"); CHECK(mem_tier_heap_mb(11200000) == 64 && mem_tier_heap_mb(-1) == 64, "12 GB phones, or MemTotal unknown: 64 MB");
+
     // reading a meminfo file (the kernel's own layout)
     char path[] = "/tmp/t_mem_tier_XXXXXX"; int fd = mkstemp(path); FILE *f = fdopen(fd, "w");
     fputs("MemTotal:        7468032 kB\nMemFree:          301204 kB\nMemAvailable:    1689340 kB\nBuffers:            1024 kB\n", f); fclose(f);

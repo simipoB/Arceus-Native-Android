@@ -37,7 +37,7 @@ static void init(void) {
     g_on = !(e && !strcmp(e, "0")) && !(pin && !strcmp(pin, "off"));
     long cap[TOPO_MAX], f[TOPO_MAX]; int n = 0;
     for (int c = 0; c < TOPO_MAX; c++) { cap[c] = rd_long(c, "cpu_capacity"); f[c] = rd_long(c, "cpufreq/cpuinfo_max_freq"); if (cap[c] > 0 || f[c] > 0) n = c + 1; }
-    g_p = topo_plan(cap, f, n);
+    g_p = topo_plan(cap, f, n); { const char *b = getenv("DM_CPU_ASSIST_BIG"); g_p.apart = b && !strcmp(b, "0"); }
     if (!g_on) { fprintf(stderr, "[cpu] roles: off (%s): threads where the scheduler puts them\n", e && !strcmp(e, "0") ? "DM_CPU_ROLES=0" : "DM_CPU_PIN=off"); return; }
     if (g_p.uniform) { fprintf(stderr, "[cpu] roles: %d cores alike%s: threads where the scheduler puts them\n", topo_count(g_p.all), g_p.all ? "" : " (none readable)"); return; }
     char t[100], l[100], w[100], b[100]; mask_text(g_p.top, t, sizeof t); mask_text(g_p.little, l, sizeof l); mask_text(g_p.worker, w, sizeof w); mask_text(topo_bg(&g_p, 0), b, sizeof b);
@@ -80,7 +80,8 @@ void dm_cpu_roles_frame(uint32_t cpus) {
             moved += r;
         }
         char f[100], a[100], b[100]; mask_text(cpus, f, sizeof f); mask_text(topo_assist(&g_p, cpus), a, sizeof a); mask_text(topo_bg(&g_p, cpus), b, sizeof b);
-        fprintf(stderr, "[cpu] roles: the frame's threads on %s: pipeline builds and uploads on %s, background on %s (%d threads moved)\n", f, a, b, moved);
+        fprintf(stderr, "[cpu] roles: the frame's threads on %s: pipeline builds and uploads on %s%s, background on %s (%d threads moved)\n", f, a,
+                topo_beside(&g_p, cpus) ? " beside them, only little cores are left (DM_CPU_ASSIST_BIG=0: on those)" : "", b, moved);
     }
     pthread_mutex_unlock(&g_mu);
 }

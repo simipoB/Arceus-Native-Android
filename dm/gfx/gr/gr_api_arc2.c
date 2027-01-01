@@ -620,6 +620,7 @@ void arc2_fence_acquire(uint8_t *obj) {
         I32(win, 0x190) = idx;
     }
     I32(obj, 0x130) = idx;
+    { void nvn_lag_finish(void); nvn_lag_finish(); }   // (nvn_frame.c: the wait put off at 60; the timestamps read next are the frame before's)
     GR_FN(0x2aa457c, void (*)(void *))(PTR(obj, 0xb8));
     uint8_t *c = PTR(obj, 0xb8);
     U64(obj, 0x158) = U64(c, 0x30) - U64(c, 0x20);

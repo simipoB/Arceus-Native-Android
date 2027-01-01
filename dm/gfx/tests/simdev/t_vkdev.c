@@ -25,6 +25,10 @@ void dm_boot_device_up(void) {
 }
 static const char *volatile g_step = "start";   // (the step a crash happened in)
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#ifndef DM_PORT_LUMIOSE   // (a tree whose profiles do not know Legends Z-A)
+#define DM_PORT_LUMIOSE 0
+#define PORT_LUMIOSE PORT_GALAR
+#endif
 #define DEC(k, fmt, ...) printf("DECISION %-22s " fmt "\n", k, __VA_ARGS__)
 
 // ---- the rest of the host, stubbed (none of it is reached by device set-up, samplers, pools or a fill) ----
@@ -37,7 +41,7 @@ static uintptr_t g_fz_a; static size_t g_fz_n;   // (no tracked pages here: the 
 void nvn_dirty_freeze(const void *addr, size_t len, int wp) { (void)wp; size_t pg = (size_t)getpagesize(); g_fz_a = (uintptr_t)addr & ~(pg - 1); g_fz_n = (((uintptr_t)addr + len + pg - 1) & ~(pg - 1)) - g_fz_a; }
 void nvn_dirty_thaw(void) { if (g_fz_n) mprotect((void *)g_fz_a, g_fz_n, PROT_READ | PROT_WRITE); g_fz_n = 0; }
 void nvn_dirty_release(const void *addr, size_t len) { (void)addr; (void)len; }
-uint64_t nvn_dirty_now(void) { return 1; }
+uint64_t nvn_dirty_now(void) { return 1; } int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { (void)addr; (void)len; (void)stamp; return 1; }   // (no tracking here: always taken as written)
 const void *nvn_dirty_span(const void *addr, size_t len) { (void)addr; (void)len; return NULL; }
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp) { (void)span; (void)addr; (void)len; (void)stamp; return 1; }
 void nvn_dirty_runs(const void *addr, size_t len, uint64_t stamp, void (*cb)(uintptr_t a, size_t n, void *u), void *u) { (void)stamp; cb((uintptr_t)addr, len, u); }
@@ -412,11 +416,11 @@ static void quirk_checks(void) {
     CHECK(quirk_default(Q_TEX_HALF_UNSAFE, g) == (g->arm_rel && g->arm_rel < 49), "half textures unsafe before r49 (#82): %d for r%d", quirk_default(Q_TEX_HALF_UNSAFE, g), g->arm_rel);
     CHECK(quirk_default(Q_VIEW_QUARANTINE, g) == (g->arm_rel && g->dynren ? 2048 : 0), "view quarantine on Arm's driver with dynamic rendering");
     CHECK(!quirk_default(Q_G615_SAFE, g) || strstr(g->name, "G615"), "the G615 start-up set only on a G615");
-    CHECK(quirk_default(Q_BC_GPU_OFF, g) == (img || g->arm_rel != 0) && quirk_default(Q_BC_DECODE, g) == img && quirk_default(Q_GPU_TIME_OFF, g) == (arm || img),
+    CHECK(quirk_default(Q_BC_GPU_OFF, g) == (img || g->vendor == 0x144D || g->arm_rel != 0) && quirk_default(Q_BC_DECODE, g) == img && quirk_default(Q_GPU_TIME_OFF, g) == (arm || img),
           "PowerVR and Arm's own Mali driver: BC converted on the CPU (PowerVR decoded); no GPU timestamps on Mali and PowerVR (every game)");
     // the game, from its profile (game.tsv port / engine_quirks → DM_PORT_* / DM_GAME_ENG_*), and the rules that read it, as 6e0e1dd's sites had them for this game
     //   (background pipelines as beta-exit's since f09e58f: every GPU unless async_pso_off)
-    CHECK(g->port == (DM_PORT_ARCEUS ? PORT_ARCEUS : DM_PORT_PALDEA ? PORT_PALDEA : PORT_GALAR), "gpu_id: port %d, the profile's %s", g->port, DM_PORT_ARCEUS ? "arceus" : DM_PORT_PALDEA ? "paldea" : "galar");
+    CHECK(g->port == (DM_PORT_ARCEUS ? PORT_ARCEUS : DM_PORT_PALDEA ? PORT_PALDEA : DM_PORT_LUMIOSE ? PORT_LUMIOSE : PORT_GALAR), "gpu_id: port %d, the profile's %s", g->port, DM_PORT_ARCEUS ? "arceus" : DM_PORT_PALDEA ? "paldea" : DM_PORT_LUMIOSE ? "lumiose" : "galar");
     CHECK(!!(g->eng & ENG_QC11_NO_EDS) == !!DM_GAME_ENG_QC11_NO_EDS && !!(g->eng & ENG_ASYNC_PSO_OFF) == !!DM_GAME_ENG_ASYNC_PSO_OFF
           && !!(g->eng & ENG_DRIVER_SELFTESTS) == !!DM_GAME_ENG_DRIVER_SELFTESTS && !!(g->eng & ENG_NVN_ASYNC_NEVER) == !!DM_GAME_ENG_NVN_ASYNC_NEVER
           && !!(g->eng & ENG_MALI_LIT_STANDIN) == !!DM_GAME_ENG_MALI_LIT_STANDIN, "gpu_id: engine_quirks bits %#x, not the profile's", g->eng);
@@ -1203,12 +1207,13 @@ static int pw_hashes(uint64_t *h, int max) {
     for (int a = 1; a < n; a++) for (int b = a; b > 0 && h[2 * (b - 1)] > h[2 * b]; b--) { uint64_t t0 = h[2 * b], t1 = h[2 * b + 1]; h[2 * b] = h[2 * (b - 1)]; h[2 * b + 1] = h[2 * (b - 1) + 1]; h[2 * (b - 1)] = t0; h[2 * (b - 1) + 1] = t1; }
     return n;
 }
+static char g_pw_dir[96]; static void pw_clean(void) { char c[140]; if (!*g_pw_dir) return; snprintf(c, sizeof c, "rm -rf '%s'", g_pw_dir); if (system(c)) {} }   // (10 MB a run stayed in /tmp)
 static void prewarm_work(void) {
     if (getenv("SIMDEV_NO_PREWARM")) { printf("PREWARM skipped (SIMDEV_NO_PREWARM)\n"); return; }
     int N = getenv("SIMDEV_PW_N") ? atoi(getenv("SIMDEV_PW_N")) : 400, OPS = getenv("SIMDEV_PW_OPS") ? atoi(getenv("SIMDEV_PW_OPS")) : 800, NV = N / 4 > 0 ? N / 4 : 1;
     if (N > 65535) N = 65535;
     char dir[96], sub[160], p[300], hex[17]; snprintf(dir, sizeof dir, "/tmp/t_vkdev_pw.%d", (int)getpid()); snprintf(sub, sizeof sub, "%s/b-%s", dir, DMSH_CHAIN);
-    mkdir(dir, 0700); mkdir(sub, 0700);
+    mkdir(dir, 0700); mkdir(sub, 0700); snprintf(g_pw_dir, sizeof g_pw_dir, "%s", dir);
     snprintf(p, sizeof p, "%s/shader_map.tsv", dir); FILE *map = fopen(p, "w"); if (!map) { CHECK(0, "prewarm: no scratch folder %s", dir); return; }
     fprintf(map, "package\tindex\tstage\tkey\tsource\n");
     uint8_t k[8];
@@ -1461,5 +1466,5 @@ int main(void) {
                                                    g_step = "prewarm"; prewarm_work(); }
     printf("%s t_vkdev %s: %d of %d checks failed\n", fails ? "FAIL" : "PASS", profile && *profile ? profile : "(no profile)", fails, checks);
     fflush(stdout);
-    _exit(fails ? 1 : 0);   // (the engine's threads keep running; the device is not torn down)
+    pw_clean(); _exit(fails ? 1 : 0);   // (the engine's threads keep running; the device is not torn down)
 }

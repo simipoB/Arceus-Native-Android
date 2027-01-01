@@ -2,8 +2,8 @@
 # Simulated-device runs: a Vulkan test binary once on plain lavapipe and once per profile in profiles/ (Khronos profiles layer between the test and lavapipe), the
 # Khronos validation layer on in every run. Per run: exit status, the test's FAIL lines, and validation errors / warnings by VUID; then one summary table.
 #   bash run_simdev.sh <test binary> [args...]       one binary
-#   bash run_simdev.sh all                           builds and runs t_vkdev (twice: as recorded, and held: DM_VK_FRAME_HOLD=2), t_fgen_vk and t_lshud_vk (t_lsfg_vk too
-#                                                    when LSFG_SHADERS=<folder of its .spv>)
+#   bash run_simdev.sh all                           builds and runs t_vkdev (twice: as recorded, and held: DM_VK_FRAME_HOLD=2), t_nrinit (the native renderer: five
+#                                                    ways), t_fgen_vk and t_lshud_vk (t_lsfg_vk too when LSFG_SHADERS=<folder of its .spv>)
 # Environment: PROFILES="mali-g720-r44p1 xclipse-920" (default: all, plus "lavapipe" for the plain run); OUT=<folder for logs> (default /tmp/simdev-out);
 #   VKP=<layers prefix> (default ~/vkprofiles, from setup_layers.sh); TIMEOUT=<seconds per run> (default 300).
 #   PROFILE_DIRS=<dir>[:<dir>...]: more folders of profiles beside profiles/ (discover.py's cache); JOBS=<n>: runs at once (default 1; ~8 on 16 GB).
@@ -77,6 +77,7 @@ run_binary() {   # label, command...
 build_all() {
     local B=$OUT/bin; mkdir -p "$B"
     bash "$HERE/build_vkdev.sh" "$B/vkdev" >/dev/null || { echo "t_vkdev did not build"; exit 1; }
+    bash "$HERE/build_nrinit.sh" "$B/nrinit" >/dev/null || { echo "t_nrinit did not build"; exit 1; }
     local INC="$B/vkdev/inc"   # (build_vkdev.sh made a vulkan.h over the repository's headers)
     local T="$HERE/.."
     gcc -O1 -Wall -Wno-unused-function -I"$INC" -I"$HERE/../../../third_party/vulkan-headers/include" -o "$B/t_fgen_vk" "$T/t_fgen_vk.c" -l:libvulkan.so.1 -lm || exit 1
@@ -93,6 +94,14 @@ if [ "${1:-}" = all ]; then
     run_binary t_vkdev "$OUT/bin/vkdev/t_vkdev"
     # again with every submission held and decided (DM_VK_FRAME_HOLD=2, as Faster rendering's Auto runs on Adreno): passes in secondaries, the depth copy's too
     run_binary t_vkdev_held env DM_VK_FRAME_HOLD=2 "$OUT/bin/vkdev/t_vkdev"
+    # the native renderer's own start: as the driver has it, with the player's Compact textures, with its exported memory not mappable (MediaTek's BXM-8-256, errno 38), the
+    #   same with a dma-buf heap there, and with one whose dma-bufs the driver takes but does not share with the game
+    run_binary t_nrinit "$OUT/bin/nrinit/t_nrinit"
+    run_binary t_nrinit_compact "$OUT/bin/nrinit/t_nrinit" compact
+    run_binary t_nrinit_nomap "$OUT/bin/nrinit/t_nrinit" nomap
+    run_binary t_nrinit_heap "$OUT/bin/nrinit/t_nrinit" nomap heap
+    run_binary t_nrinit_badheap "$OUT/bin/nrinit/t_nrinit" nomap heap bad
+    grep -H "^DECIDED" "$OUT"/t_nrinit*.log | sed "s|^$OUT/||; s|\.log:DECIDED||" >"$OUT/nrinit.txt"; echo "  what each run decided: $OUT/nrinit.txt"
     run_binary t_fgen_vk "$OUT/bin/t_fgen_vk"
     run_binary t_lshud_vk "$OUT/bin/t_lshud_vk"
     if [ -x "$OUT/bin/t_lsfg_vk" ]; then run_binary t_lsfg_vk "$OUT/bin/t_lsfg_vk" "$LSFG_SHADERS"; else echo "== t_lsfg_vk: skipped (its shaders are private: LSFG_SHADERS=<folder>)"; fi

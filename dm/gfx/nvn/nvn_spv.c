@@ -2111,7 +2111,7 @@ uint32_t *spv_vin_raw(const uint32_t *code, size_t words, uint32_t hmask, uint32
 //   32-bit rate, and a driver may use it for any result decorated RelaxedPrecision. The game's shaders never ask for it, so every op runs at 32 bits.
 // A copy with RelaxedPrecision on the float arithmetic whose value never reaches what 16 bits would break (a value that does stays 32-bit, and everything it is made from):
 //   texture coordinates, LOD, bias, gradients and depth references; FragDepth; stores into buffers and images; float-to-integer conversions and bitcasts; comparisons,
-//   IsNan / IsInf; derivatives; and the inputs of divisions, normalize, length, distance, inverse square roots, pow, exp and exp2 (those ops stay 32-bit too). The last
+//   IsNan / IsInf; derivatives; and the inputs of divisions, normalize, length, distance, square roots (a length written as sqrt (dot) overflows the same way), sin and cos (a clock), inverse square roots, pow, exp and exp2 (those ops stay 32-bit too). The last
 //   group is the range guard: half floats end at 65504 with 11 bits of mantissa, so a world position (thousands of units) minus the camera's loses its fraction and a
 //   vector longer than 256 overflows when normalized; whatever feeds those stays exact. Values are followed through the Function variables the translator writes
 //   (a variable whose value must stay exact makes every store into it exact).
@@ -2121,7 +2121,7 @@ uint32_t *spv_vin_raw(const uint32_t *code, size_t words, uint32_t hmask, uint32
 static int relax_glsl(uint32_t e) {   // the GLSL.std.450 instructions that may run at 16 bits (the range-guarded ones, Frexp / Modf / packing / interpolation never)
     switch (e) {
     case 1: case 2: case 3: case 4: case 6: case 8: case 9: case 10:   // Round RoundEven Trunc FAbs FSign Floor Ceil Fract
-    case 13: case 14: case 28: case 30: case 31:                       // Sin Cos Log Log2 Sqrt
+    case 28: case 30:                                                  // Log Log2
     case 37: case 40: case 43: case 46: case 48: case 49: case 50:     // FMin FMax FClamp FMix Step SmoothStep Fma
     case 68: case 70: case 71:                                         // Cross FaceForward Reflect
     case 79: case 80: case 81: return 1;                               // NMin NMax NClamp (the NaN-defined forms spv_nan_minmax writes)
@@ -2166,7 +2166,7 @@ uint32_t *spv_relaxed(const uint32_t *code, size_t words, int level, size_t *out
         else if (op == OpImageWrite) { for (uint32_t k = 1; k < n; k++) R_MARK(x[k]); }
         else if ((op == OpConvertFToU || op == OpConvertFToS || op == OpBitcast || op == OpIsInf || (op >= 207 && op <= 215)) && n >= 4) R_MARK(x[3]);   // (not IsNan: a NaN is one at 16 bits too, and the Switch's NaN rules, nr_shader.c spv_norm, put an isnan beside every min / max)
         else if (((op >= 180 && op <= 191) || op == OpFDiv) && n >= 5) { R_MARK(x[3]); R_MARK(x[4]); }
-        else if (op == OpExtInst && n >= 6 && x[3] == glsl && (x[4] == 26 || x[4] == 27 || x[4] == 29 || x[4] == 32 || x[4] == 66 || x[4] == 67 || x[4] == 69)) { for (uint32_t k = 5; k < n; k++) R_MARK(x[k]); }
+        else if (op == OpExtInst && n >= 6 && x[3] == glsl && (x[4] == 13 || x[4] == 14 || x[4] == 31 || x[4] == 26 || x[4] == 27 || x[4] == 29 || x[4] == 32 || x[4] == 66 || x[4] == 67 || x[4] == 69)) { for (uint32_t k = 5; k < n; k++) R_MARK(x[k]); }
         else if (op == OpStore && n >= 3 && x[1] < bound && (fl[R_VAR(x[1])] & F_ROOTVAR)) R_MARK(x[2]);
     }
     // backwards: an exact value's operands are exact; a load from a variable makes the variable exact, and so every value stored into it

@@ -16,7 +16,7 @@ Allow access to all files so the app can read your dump where it is (it is sever
 Applies next start	次回起動から
 Auto	自動
 Auto (the phone's language)	自動（端末の言語）
-Auto: compact on GPUs without BC (Mali, Xclipse, PowerVR), converted once and kept	自動：BC非対応GPU（Mali、Xclipse、PowerVR）では圧縮形式に一度だけ変換して保存
+Auto: what suits this phone's graphics chip. Most Snapdragons read the game's textures as they are; most other chips get Compact, PowerVR and some Mali-G615 phones Full decode	自動：このスマートフォンのグラフィックチップに合う方式。ほとんどのSnapdragonはゲームのテクスチャをそのまま読み込みます。ほかのチップの多くは圧縮、PowerVRと一部のMali-G615搭載機は完全展開になります
 Auto: this phone gets %s	自動：この端末は%s
 Auto: this phone gets %s (%s)	自動：この端末は%s（%s）
 Auto: this phone gets %s fps	自動：この端末は%s fps
@@ -61,8 +61,10 @@ Fill	全画面
 Fill the screen (stretched)	画面いっぱい（引き伸ばし）
 Frame rate	フレームレート
 Full	フル
+Compact	圧縮
 Full decode	完全展開
-Full decode: more memory, no conversion (Snapdragon is not affected either way)	完全展開：メモリ多め、変換なし（Snapdragonには影響なし）
+Full decode: nothing is converted, but the game needs more memory. No effect on most Snapdragons	完全展開：変換はしませんが、ゲームが使うメモリが増えます。ほとんどのSnapdragonには影響ありません
+Compact: converted once and kept, less memory while you play. On PowerVR it is a trial: if colours look wrong, go back to Auto. No effect on most Snapdragons	圧縮：1回だけ変換して保存し、プレイ中のメモリを節約します。PowerVRでは試験的です。色がおかしいときは自動に戻してください。ほとんどのSnapdragonには影響ありません
 Full: the game's textures as they are	フル：ゲームのテクスチャそのまま
 GPU	GPU
 GPU memory reported to the game	ゲームに伝えるGPUメモリ

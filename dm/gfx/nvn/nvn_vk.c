@@ -629,7 +629,8 @@ static void mtl_init_(void) {
         quirk_note(Q_BC_DECODE, !(tc && strcmp(tc, "off")), tc != NULL);
         if (!tc) setenv("DM_VK_BC_TRANSCODE", "off", 0);
         VLOG("PowerVR: BC textures %s (DM_VK_BC_TRANSCODE=%s, %s)", tc && strcmp(tc, "off") ? "transcoded to ETC2 / ASTC" : "decoded to RGBA", tc ? tc : "off", tc ? "env.txt" : "default here"); }
-    { const char *tc = getenv("DM_VK_BC_TRANSCODE"); nvn_fmt_vk_etc(!f2.features.textureCompressionBC && f2.features.textureCompressionETC2 && !(tc && !strcmp(tc, "off")), f2.features.textureCompressionASTC_LDR); }
+    nvn_fmt_vk_etc(!f2.features.textureCompressionBC && f2.features.textureCompressionETC2 && !gpu_bc_decoded(&g_gpuid), f2.features.textureCompressionASTC_LDR);
+    { extern void dm_tex_note(const char *) __attribute__((weak)); if (dm_tex_note) dm_tex_note(gpu_bc_word(&g_gpuid, f2.features.textureCompressionBC, f2.features.textureCompressionETC2)); }
     // Descriptors updated after binding: the engine never makes such a layout, and with robustBufferAccess on (f2 passes every feature as queried) a driver whose
     //   robustBufferAccessUpdateAfterBind is false must not have them enabled (Turnip on Adreno 740, VUID-VkDeviceCreateInfo-robustBufferAccess-10247): left off
     if (!old11) { f12.descriptorBindingUniformBufferUpdateAfterBind = f12.descriptorBindingStorageBufferUpdateAfterBind = f12.descriptorBindingUniformTexelBufferUpdateAfterBind =
@@ -831,7 +832,7 @@ static void mtl_init_(void) {
         const char *be = getenv("DM_VK_BC_GPU");
         int pvr_off = quirk_note(Q_BC_GPU_OFF, quirk_default(Q_BC_GPU_OFF, &g_gpuid) && !(be && atoi(be) > 0), vkq_env_src("DM_VK_BC_GPU"));
         if (mark_file(drv_mark("bc_gpu_crashed"), "", 0) && !vkq_env_player("DM_VK_BC_GPU")) VLOG("[RED] BC layer: the driver crashed setting it up at an earlier start: BC textures converted on the CPU (DM_VK_BC_GPU=1 in env.txt tries again)");
-        else if (pvr_off) VLOG("BC layer: off on %s (BC textures converted on the CPU; DM_VK_BC_GPU=1 turns it on)", g_gpuid.vendor == VEN_IMG ? "PowerVR" : "Arm's own Mali driver");
+        else if (pvr_off) VLOG("BC layer: off on %s (BC textures converted on the CPU; DM_VK_BC_GPU=1 turns it on)", g_gpuid.vendor == VEN_IMG ? "PowerVR" : g_gpuid.vendor == VEN_SAMSUNG ? "Samsung's Xclipse" : "Arm's own Mali driver");
         else {
             mark_file(drv_mark("bc_gpu_crashed"), "setting up the BC layer (its shaders built and checked on this GPU); if this file is still here the driver crashed doing so, and later starts convert on the CPU\n", 1);
             bc_gpu_info bi = { g_dev, g_q, g_qf, vkGetDeviceProcAddr, &g_memp, vk_logf }; g_bcgpu = bc_gpu_init(&bi) ? 7 : 0;

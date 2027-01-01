@@ -15,6 +15,12 @@ int bc_transcode_bytes(int kind);    // bytes an output block (or texel)
 int bc_threads(void);                // threads an image is split over (DM_VK_TRANSCODE_THREADS, else half the cores)
 // w x h texels of BC blocks (src_pitch bytes a block row) → output block rows (or texel rows for BC6H), out_pitch bytes each
 void bc_transcode_image(int kind, const uint8_t *src, size_t src_pitch, int w, int h, uint8_t *out, size_t out_pitch);
+// the full-search encoders whatever bc_transcode_fast says (the GPU converter's check compares its result with these: bc_gpu.c)
+void bc_transcode_image_ref(int kind, const uint8_t *src, size_t src_pitch, int w, int h, uint8_t *out, size_t out_pitch);
+// the fast encoders for bc_transcode_image (ETC2 colour: each texel's modifier by the error's closed form; EAC: one multiplier and base): about 5 to 9 times the speed,
+//   a little more error; another output, so the texture cache keys it apart (nr_tex.c)
+void bc_transcode_fast(int on);
+int bc_transcode_fast_on(void);
 // bc_decode_image, split over the same threads
 void bc_decode_image_mt(int kind, const uint8_t *src, size_t src_pitch, int w, int h, uint8_t *out, size_t out_pitch);
 // the encoders, on one 4x4 block of texels (texel (x, y) at [y * 4 + x])

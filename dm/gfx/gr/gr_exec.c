@@ -782,6 +782,8 @@ void gr_pool_del_begin(void) { pthread_mutex_lock(&g_submit_mu); g_pool_gen++; }
 static _Atomic uint64_t g_pipe_gen;   // (nr_shader.c nr_pso_evict, DM_VK_PIPE_KEEP: pipelines destroyed, the kept secondaries that bind them go)
 void gr_pipes_gone(void);
 void gr_pipes_gone(void) { atomic_fetch_add(&g_pipe_gen, 1); }
+int gr_pool_del_try(void);   // (nr_memory.c: the same without waiting; 0: recording now)
+int gr_pool_del_try(void) { if (pthread_mutex_trylock(&g_submit_mu)) return 0; g_pool_gen++; return 1; }
 void gr_pool_del_end(void);
 void gr_pool_del_end(void) { pthread_mutex_unlock(&g_submit_mu); }
 static void submit_locked(const gr_list *l, const uint8_t *nvn);

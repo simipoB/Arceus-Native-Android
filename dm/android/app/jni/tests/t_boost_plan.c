@@ -1,4 +1,4 @@
-// A load's boost (boost_plan.h, fable-loads.md L3): pin to the fast cores or raise the priority only, on the core tables of phones in the players' logs (each
+// A load's boost (boost_plan.h, loads notes L3): pin to the fast cores or raise the priority only, on the core tables of phones in the players' logs (each
 //   core's top clock as cpuinfo_max_freq gives it, kHz). Expected values are hand-written from the 70 % rule.
 // Linux / WSL / macOS: cc -O1 -Wall -o /tmp/t_boost_plan t_boost_plan.c && /tmp/t_boost_plan
 #include "../boost_plan.h"

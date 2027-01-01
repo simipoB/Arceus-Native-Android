@@ -16,7 +16,7 @@ Allow access to all files so the app can read your dump where it is (it is sever
 Applies next start	Vale no próximo início
 Auto	Auto
 Auto (the phone's language)	Auto (o idioma do celular)
-Auto: compact on GPUs without BC (Mali, Xclipse, PowerVR), converted once and kept	Auto: compactas em GPUs sem BC (Mali, Xclipse, PowerVR), convertidas uma vez e guardadas
+Auto: what suits this phone's graphics chip. Most Snapdragons read the game's textures as they are; most other chips get Compact, PowerVR and some Mali-G615 phones Full decode	Auto: o que combina com o chip gráfico deste celular. A maioria dos Snapdragon lê as texturas do jogo como estão; quase todos os outros chips usam Compacto, e PowerVR e alguns celulares com Mali-G615, Decodificação completa
 Auto: this phone gets %s	Auto: este celular usa %s
 Auto: this phone gets %s (%s)	Auto: este celular usa %s (%s)
 Auto: this phone gets %s fps	Auto: este celular usa %s fps
@@ -61,8 +61,10 @@ Fill	Preencher
 Fill the screen (stretched)	Preencher a tela (esticado)
 Frame rate	Taxa de quadros
 Full	Completas
+Compact	Compacto
 Full decode	Decodificação completa
-Full decode: more memory, no conversion (Snapdragon is not affected either way)	Decodificação completa: mais memória, sem conversão (não afeta o Snapdragon)
+Full decode: nothing is converted, but the game needs more memory. No effect on most Snapdragons	Decodificação completa: nada é convertido, mas o jogo precisa de mais memória. Sem efeito na maioria dos Snapdragon
+Compact: converted once and kept, less memory while you play. On PowerVR it is a trial: if colours look wrong, go back to Auto. No effect on most Snapdragons	Compacto: convertidas uma vez e guardadas, menos memória enquanto você joga. No PowerVR é um teste: se as cores ficarem erradas, volte para Auto. Sem efeito na maioria dos Snapdragon
 Full: the game's textures as they are	Completas: as texturas do jogo como são
 GPU	GPU
 GPU memory reported to the game	Memória de GPU informada ao jogo

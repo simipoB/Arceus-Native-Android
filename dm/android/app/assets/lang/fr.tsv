@@ -16,7 +16,7 @@ Allow access to all files so the app can read your dump where it is (it is sever
 Applies next start	Au prochain lancement
 Auto	Auto
 Auto (the phone's language)	Auto (la langue du téléphone)
-Auto: compact on GPUs without BC (Mali, Xclipse, PowerVR), converted once and kept	Auto : compactes sur les GPU sans BC (Mali, Xclipse, PowerVR), converties une fois et conservées
+Auto: what suits this phone's graphics chip. Most Snapdragons read the game's textures as they are; most other chips get Compact, PowerVR and some Mali-G615 phones Full decode	Auto : ce qui convient à la puce graphique de ce téléphone. La plupart des Snapdragon lisent les textures du jeu telles quelles ; la plupart des autres puces utilisent Compact, PowerVR et certains téléphones à Mali-G615 Décodage complet
 Auto: this phone gets %s	Auto : ce téléphone utilise %s
 Auto: this phone gets %s (%s)	Auto : ce téléphone utilise %s (%s)
 Auto: this phone gets %s fps	Auto : ce téléphone utilise %s ips
@@ -61,8 +61,10 @@ Fill	Remplir
 Fill the screen (stretched)	Remplir l'écran (étiré)
 Frame rate	Fréquence d'images
 Full	Complètes
+Compact	Compact
 Full decode	Décodage complet
-Full decode: more memory, no conversion (Snapdragon is not affected either way)	Décodage complet : plus de mémoire, sans conversion (sans effet sur Snapdragon)
+Full decode: nothing is converted, but the game needs more memory. No effect on most Snapdragons	Décodage complet : rien n'est converti, mais le jeu a besoin de plus de mémoire. Sans effet sur la plupart des Snapdragon
+Compact: converted once and kept, less memory while you play. On PowerVR it is a trial: if colours look wrong, go back to Auto. No effect on most Snapdragons	Compact : converties une fois et conservées, moins de mémoire pendant le jeu. Sur PowerVR, c'est un essai : si les couleurs sont fausses, revenez à Auto. Sans effet sur la plupart des Snapdragon
 Full: the game's textures as they are	Complètes : les textures du jeu telles quelles
 GPU	GPU
 GPU memory reported to the game	Mémoire GPU annoncée au jeu

@@ -980,6 +980,8 @@ public final class SetupActivity extends Activity {
     private String step(String s) { java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+").matcher(s); return m.find() ? T.t(this, s.replaceFirst("\\d+", "%s"), m.group()) : T.t(this, s); }
     // work before the game starts: shaders captured last time, or mods switched on or changed since their shaders were last read (GameActivity asks too)
     static boolean pendingWork(Context c, File gameDir) { return !pendingCaptures(gameDir).isEmpty() || modShaderState(c, gameDir) != null; }
+    static String bcWord(File gameDir) { return TexPrefill.known(lineOf(new File(gameDir, "gpu_textures.txt")), !envOf(gameDir, "DM_VK_DRIVER").isEmpty()); }   // (what the engine said of BC textures here: TexPrefill)
+    private static String lineOf(File f) { try (BufferedReader r = new BufferedReader(new FileReader(f))) { String l = r.readLine(); return l == null ? "" : l; } catch (IOException e) { return ""; } }
     static String envOf(File gameDir, String key) {   // one setting from the game's env.txt ("" when not there)
         try (BufferedReader r = new BufferedReader(new FileReader(new File(gameDir, "env.txt")))) { String l; while ((l = r.readLine()) != null) if (l.startsWith(key + "=")) return l.substring(key.length() + 1); } catch (IOException e) { }
         return "";

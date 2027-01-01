@@ -204,11 +204,12 @@ static struct { int open, rp, pidx, stw, narrow, dsw, dsr; uint8_t skip[9]; uint
 static uint64_t g_ld_skipped;
 static int ldskip_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_LOADSKIP"); v = e ? atoi(e) : 0; if (v) NLOG("[gr] loads left out (DM_GR_LOADSKIP=%d)%s", v, v == 2 ? ": as magenta, a test" : ""); } return v; }
 static int fs_kills(nr_shader *fs) {   // (OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation: some pixels may go unwritten)
-    if (!fs || !fs->code) return 1;
+    if (!fs || !fs->nw) return 1;
     static nr_shader *seen[4096]; static uint8_t res[4096]; unsigned h = (unsigned)(((uintptr_t)fs >> 4) * 2654435761u) & 4095;
     for (unsigned k = 0; k < 4096; k++, h = (h + 1) & 4095) { if (seen[h] == fs) return res[h]; if (!seen[h]) break; }
+    if (!nr_code_hold(fs)) return 1;
     int r = 0; for (size_t i = 5; i < fs->nw; ) { uint32_t wc = fs->code[i] >> 16, op = fs->code[i] & 0xffff; if (!wc) { r = 1; break; } if (op == 252 || op == 4416 || op == 5380) { r = 1; break; } i += wc; }
-    if (!seen[h]) { seen[h] = fs; res[h] = (uint8_t)r; } return r;
+    nr_code_let(fs); if (!seen[h]) { seen[h] = fs; res[h] = (uint8_t)r; } return r;
 }
 static uint32_t fmt_chans(uint32_t f) {   // (the channel-mask bits a format has)
     switch (f) { case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
@@ -267,7 +268,7 @@ static void cw_draw(nr_prog *pr, const gr_bindings *B) {
 //   - DM_GR_STORE_NONE (on where the device has store op NONE: Vulkan 1.3, VK_KHR / VK_EXT_load_store_op_none; VK_QCOM_render_pass_store_ops with render passes;
 //     =0 off): an attachment the pass loads and writes nothing into is not written back (STORE_OP_NONE: memory keeps what it held). Read-only depth under sky,
 //     fog, water, particles and transparents over a prepass (Scarlet ~35 passes a frame), the targets of an MRT set a pass leaves alone. Exact by the restart.
-//   - DM_GR_LOAD_NONE (Qualcomm where VK_KHR / VK_EXT_load_store_op_none is listed; =1 any GPU with it, =0 off): a store NONE target that the pass does not read
+//   - DM_GR_LOAD_NONE (Qualcomm and, since 12-31, PowerVR where VK_KHR / VK_EXT_load_store_op_none is listed; =1 any GPU with it, =0 off): a store NONE target that the pass does not read
 //     either is not loaded (LOAD_OP_NONE; memory is not touched, inside the pass the target is undefined). A colour slot is read by a write (blending, a partial
 //     write) or by a draw that samples it, which ends the pass (gr_vk_hazard); depth / stencil also by a test, learnt per place (TL_TEST in the slots written)
 //     and guarded as a write is; a draw sampling the pass's own depth (P.dsr) counts as a test. Depth and stencil go together.
@@ -357,8 +358,10 @@ static int res_tid_gr(gr_vk_cb *c, const gr_bindings *B, int st, const spv_res *
 //   12-08: on by default on Arm's Mali (DM_GR_HOIST=0 off there; =1 on any GPU): the Mali cost model (dm/gfx/tools/mali_model.py, last of 4 repeated golden frames,
 //   G615 class) puts it at Arceus field 37.4 -> 23.4 ms (12 of its passes were split by a particle dispatch between effect draws, each a store and load of
 //   2560x1440 targets), Scarlet field3 13.0 -> 10.4, Shield route4 10.9 -> 10.0; pictures identical. Adreno stays opt-in (the secondary's CPU cost)
-static int hoist_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_HOIST"); v = (e && *e ? atoi(e) > 0 : N.props.vendorID == 0x13B5) && gr_vk_inline();
-    if (v) NLOG("[gr] tile: dispatches recorded before the pass they split (DM_GR_HOIST%s)", e && *e ? "" : ": default on Arm's Mali"); } return v; }
+//   12-31: also on the PowerVR phones whose driver lists a load / store op NONE extension (Tensor G5 and later): a tile GPU too, whose maker's guide asks for as few loads and
+//   stores as can be. No figure measured there. A BXM does not list it and stays as it was
+static int hoist_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GR_HOIST"); int pvr = N.props.vendorID == 0x1010 && N.none_ext; v = (e && *e ? atoi(e) > 0 : N.props.vendorID == 0x13B5 || pvr) && gr_vk_inline();
+    if (v) NLOG("[gr] tile: dispatches recorded before the pass they split (DM_GR_HOIST%s)", e && *e ? "" : pvr ? ": default on this PowerVR, 0 off" : ": default on Arm's Mali"); } return v; }
 enum { HR_N = 1024 };
 static struct { uint64_t a, b; } HR[HR_N]; static int g_nhr;
 static struct { VkRenderingAttachmentInfo ca[8], da, sa; VkRenderingInfo ri; gr_vk_cb *sec[256]; int nsec; } DP;   // (the deferred pass's begin, its secondaries)
@@ -847,13 +850,17 @@ void gr_vk_pass_end(void) { if (!P.open) return; g_mm_cur = NULL; dc_forget();
 //   since the last part, the next pass begins in a new command buffer and what came before goes to the GPU at once (nr_core.c nr_sub_split, as nr_exec.c has done
 //   since the native renderer began: DM_NR_SPLIT). Only between passes, never at the frame's end (the commit follows there anyway). Order and barriers are unchanged:
 //   one queue, the parts in order, a barrier in a later part covers the earlier ones (submission order). The GPU time per frame is the sum of the parts' timestamp
-//   pairs (nr_core.c). The same idea as Peanuts Native's DM_VK_CHUNK (150 draws), done in the native renderer. Not on Mali (not supported for now; DM_GR_SPLIT=<n> forces it)
+//   pairs (nr_core.c). The same idea as Peanuts Native's DM_VK_CHUNK (150 draws), done in the native renderer.
+//   On Mali too since 12-31: its GPU waited for the whole frame's recording as the others had, longer where the CPU is slower, nr_exec.c has sent it parts all along, and
+//   Arm's guide asks for submissions during the frame. Its time comes from fences, one for each part now (nr_fence_time.h). Still in one where each uniform buffer is a
+//   copy of the game's memory taken while recording (DM_VK_UBO_SNAPSHOT, a Mali-G615's older driver): constants the game copies on the GPU (Shield's reflection cubes)
+//   would be in it or not by how far the parts before have got, from frame to frame
 static uint64_t g_gsplit_at, g_gsplits; static int g_gsplit_due;
 static long gsplit_every(void) {
     static long v = -2; if (v != -2) return v;
-    const char *e = getenv("DM_GR_SPLIT"); v = e && *e ? atol(e) : N.props.vendorID == 0x13B5 ? 0 : 100; if (v < 0) v = 0;
+    const char *e = getenv("DM_GR_SPLIT"); v = e && *e ? atol(e) : nr_ubo_snap_on() ? 0 : 100; if (v < 0) v = 0;
     if (v) NLOG("[gr] the frame goes to the GPU in parts: a new part at a pass's begin once %ld draws are in the one before (DM_GR_SPLIT; 0: one submission a frame)", v);
-    else NLOG("[gr] the frame goes to the GPU in one submission (DM_GR_SPLIT=0%s)", e && *e ? "" : ", the default on Mali");
+    else NLOG("[gr] the frame goes to the GPU in one submission (%s)", e && *e ? "DM_GR_SPLIT=0" : "the default with DM_VK_UBO_SNAPSHOT; DM_GR_SPLIT=100 as elsewhere");
     return v;
 }
 static void gsplit_frame(void) {

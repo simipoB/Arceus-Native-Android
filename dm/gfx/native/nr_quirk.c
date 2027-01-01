@@ -64,6 +64,8 @@ int nr_q(int q) {
 }
 int nr_qnote(int q, int value, int from_env) { return quirk_note(q, value, from_env); }
 int nr_q_envsrc(const char *name) { return vkq_env_src(name); }
+int nr_bc_decoded(void) { return g_ready && gpu_bc_decoded(&G); }
+void nr_bc_tell(int has_bc, int has_etc2) { extern void dm_tex_note(const char *) __attribute__((weak)); if (dm_tex_note) dm_tex_note(gpu_bc_word(&G, has_bc, has_etc2)); }
 int nr_arm_rel(void) { return G.arm_rel; }
 int nr_arm_p(void) { return G.arm_p; }
 int nr_arm_driver(void) { return G.arm_rel != 0; }

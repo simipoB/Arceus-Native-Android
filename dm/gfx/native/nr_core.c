@@ -5,6 +5,7 @@
 #include "game_profile.h"   // (DM_GAME_RENDER_COND)
 #include "vk_quirks.h"     // (Q_GPU_TIME_OFF: gputime_mode)
 #include <pthread.h>
+#include "nr_fence_time.h"
 #include "nr_pool_late.h"
 #ifdef DM_GAME_RENDER_COND
 #define NR_RENDER_COND DM_GAME_RENDER_COND
@@ -15,6 +16,7 @@ enum { RQ_PER = 64, RQ_END = RQ_PER - 1 };   // (counter report queries per subm
 static int rts_on(void);
 #include "../tex/nvn_fmt_vk.h"
 #include "../tex/bc_gpu.h"
+#include "../tex/etc_encode.h"
 static void bc_layer_setup(void);
 static void guard_install(void);
 #include <dlfcn.h>
@@ -199,10 +201,15 @@ static void init_dev(void) {
     if ((N.clip_control = has_ext(ep, ne, "VK_EXT_depth_clip_control"))) dext[nde++] = "VK_EXT_depth_clip_control";
     if ((N.u8_index = has_ext(ep, ne, "VK_EXT_index_type_uint8"))) dext[nde++] = "VK_EXT_index_type_uint8";
     if ((N.custom_border = has_ext(ep, ne, "VK_EXT_custom_border_color"))) dext[nde++] = "VK_EXT_custom_border_color";
+    // ASTC textures in linear formats (normal maps, masks: the games' own, and BC7 made into ASTC on upload) decoded to 8 bits a channel, not to 16-bit floats (VK_EXT_astc_decode_mode, 12-31):
+    //   what they were made from has no more, and a decoded texel takes half the room in the texture cache (Arm's advice for Mali). DM_NR_ASTC_RGBA8: 0 never, 1 any GPU that lists it, unset Arm's
+    { const char *e = getenv("DM_NR_ASTC_RGBA8"); int listed = N.props.apiVersion >= VK_API_VERSION_1_1 && has_ext(ep, ne, "VK_EXT_astc_decode_mode");
+      if ((N.astc8 = listed && (e && *e ? atoi(e) > 0 : N.props.vendorID == 0x13B5))) dext[nde++] = "VK_EXT_astc_decode_mode";
+      if (N.props.vendorID == 0x13B5 || (e && *e)) NLOG("ASTC textures in linear formats: decoded to %s", N.astc8 ? "8 bits (VK_EXT_astc_decode_mode; DM_NR_ASTC_RGBA8=0: 16-bit floats)" : listed ? "16-bit floats (DM_NR_ASTC_RGBA8=0)" : "16-bit floats (no VK_EXT_astc_decode_mode)"); }
     // store op NONE (gr_vk.c: an attachment a pass writes nothing into is not written back): core in Vulkan 1.3, else one of its extensions; Qualcomm's own covers render passes only
-    //   load op NONE (gr_vk.c load_none_on) is the extensions' alone on 1.3: enabled there too where listed (DM_GR_LOAD_NONE: 0 never, 1 any GPU, unset Qualcomm's)
-    const char *lne = getenv("DM_GR_LOAD_NONE"); int lnw = lne && *lne ? strcmp(lne, "0") != 0 : N.props.vendorID == 0x5143;
-    const char *lnx = has_ext(ep, ne, "VK_KHR_load_store_op_none") ? "VK_KHR_load_store_op_none" : has_ext(ep, ne, "VK_EXT_load_store_op_none") ? "VK_EXT_load_store_op_none" : NULL;
+    //   load op NONE (gr_vk.c load_none_on) is the extensions' alone on 1.3: enabled there too where listed (DM_GR_LOAD_NONE: 0 never, 1 any GPU, unset Qualcomm's and, since 12-31, PowerVR's)
+    const char *lne = getenv("DM_GR_LOAD_NONE"); int lnw = lne && *lne ? strcmp(lne, "0") != 0 : N.props.vendorID == 0x5143 || N.props.vendorID == 0x1010;
+    const char *lnx = has_ext(ep, ne, "VK_KHR_load_store_op_none") ? "VK_KHR_load_store_op_none" : has_ext(ep, ne, "VK_EXT_load_store_op_none") ? "VK_EXT_load_store_op_none" : NULL; N.none_ext = lnx != NULL;
     if (N.props.apiVersion >= VK_API_VERSION_1_3) { N.store_none = 1; if (lnw && lnx) { N.load_none = 1; dext[nde++] = lnx; } }
     else if (lnx) { N.store_none = 1; N.load_none = lnw; dext[nde++] = lnx; }
     else if (has_ext(ep, ne, "VK_QCOM_render_pass_store_ops")) { N.store_none = 2; dext[nde++] = "VK_QCOM_render_pass_store_ops"; }
@@ -309,7 +316,7 @@ static void init_dev(void) {
                                             N.props.deviceName, nr_driver_id(), N.props.driverVersion);
             NLOG("[RED] %s", t); g_vk_custom = 0; vkdrv_not_loaded(t); { extern void nr_quirk_stock(void); nr_quirk_stock(); } } }
     if (two_q) nrv.vkGetDeviceQueue(N.dev, N.qf, 1, &N.qpres);
-    if (N.vrs && !(g_vrs_fn = (PFN_vkCmdSetFragmentShadingRateKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdSetFragmentShadingRateKHR"))) N.vrs = 0;
+    if (N.vrs && (!ffsr.pipelineFragmentShadingRate || !(g_vrs_fn = (PFN_vkCmdSetFragmentShadingRateKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdSetFragmentShadingRateKHR")))) N.vrs = 0;   // (the feature as the device was made with it: the PC tests' filter takes it off)
     if (N.vrs) nr_mt_fsr_fn(g_vrs_fn);
     NLOG("shading rate: %s", N.vrs ? "per pass (VK_KHR_fragment_shading_rate: the game's pipelines take it as dynamic state; DM_GR_VRS=0 leaves it out)" : vrs_ext ? "[RED] the extension without its pipeline rate: every pixel shaded" : "every pixel shaded (no VK_KHR_fragment_shading_rate, Mali, DM_NR_MT or DM_GR_VRS=0)");
     NLOG("presents: %s", N.qpres != N.q ? "a queue of their own" : qp[N.qf].queueCount < 2 ? "the one queue (the family has one)" : mali_q ? "the one queue (not Adreno: Mali and Xclipse fail presents on a second queue, #439, Arceus #199; DM_NR_PRESENT_QUEUE=1: two)" : "the one queue (DM_NR_PRESENT_QUEUE=0)");
@@ -317,6 +324,7 @@ static void init_dev(void) {
     if (N.maxpush) { VkPhysicalDevicePushDescriptorPropertiesKHR pp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pp }; nrv.vkGetPhysicalDeviceProperties2(N.pd, &p2);
         nrv.vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)nrv.vkGetDeviceProcAddr(N.dev, "vkCmdPushDescriptorSetKHR"); N.maxpush = nrv.vkCmdPushDescriptorSetKHR ? pp.maxPushDescriptors : 0; NLOG("push descriptors: programs with up to %u descriptors", N.maxpush); }
+    nr_memory_install();   // (every allocation counted, nr_memory.c)
     guard_install();   // (the lost-device and hang guard, below nr_mt's and nr_mm's wrappers: they call it)
     nr_mt_install();   // (DM_NR_MT: the submission's commands recorded on worker threads, nr_mt.c; after every vkCmd* is loaded, before anything records)
     { void nr_mm_install(void); nr_mm_install(); }   // (DM_NR_MM=<folder>, a PC test: the frame written out for the Mali cost model, nr_mm.c)
@@ -326,13 +334,20 @@ static void init_dev(void) {
     NLOG("device %s (Vulkan %u.%u.%u, driver %#x): pools %s, GL depth %s, 8-bit indices %s, BC %s",
          N.props.deviceName, VK_VERSION_MAJOR(N.props.apiVersion), VK_VERSION_MINOR(N.props.apiVersion), VK_VERSION_PATCH(N.props.apiVersion), N.props.driverVersion,
          N.host_import ? "imported where the game put them" : nr_pool_fd_route() == 1 ? "the driver's memory mapped over them" : nr_pool_fd_route() == 2 ? "dma-bufs from Android's heap mapped over them" : "[RED] no route: nothing drawn",
-         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : f2.features.textureCompressionETC2 && !(getenv("DM_VK_BC_TRANSCODE") && !strcmp(getenv("DM_VK_BC_TRANSCODE"), "off")) ? (f2.features.textureCompressionASTC_LDR ? "transcoded to ETC2 / ASTC on upload" : "transcoded to ETC2 on upload") : "decoded on upload");
+         N.clip_control ? "by depth clip control" : "[RED] not supported", N.u8_index ? "native" : "widened", N.has_bc ? "native" : f2.features.textureCompressionETC2 && !nr_bc_decoded() ? (f2.features.textureCompressionASTC_LDR ? "transcoded to ETC2 / ASTC on upload" : "transcoded to ETC2 on upload") : "decoded on upload");
     {   // the format table (dm/gfx/tex/nvn_fmt_vk.c) told what this device has: 24-bit depth where it renders to it, BC textures
         VkFormatProperties a, b; nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_X8_D24_UNORM_PACK32, &a); nrv.vkGetPhysicalDeviceFormatProperties(N.pd, VK_FORMAT_D24_UNORM_S8_UINT, &b);
         nvn_fmt_vk_depth24(!!(a.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT), !!(b.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
         nvn_fmt_vk_bc(N.has_bc);
         // no BC (Mali, Xclipse, PowerVR): BC textures transcoded to ETC2 / EAC (ASTC where it has it) on upload, else decoded (nr_tex.c img_upload); DM_VK_BC_TRANSCODE=off: decoded
-        { const char *tc = getenv("DM_VK_BC_TRANSCODE"); nvn_fmt_vk_etc(!N.has_bc && f2.features.textureCompressionETC2 && !(tc && !strcmp(tc, "off")), f2.features.textureCompressionASTC_LDR); }
+        nvn_fmt_vk_etc(!N.has_bc && f2.features.textureCompressionETC2 && !nr_bc_decoded(), f2.features.textureCompressionASTC_LDR);
+        nr_bc_tell(N.has_bc, f2.features.textureCompressionETC2);
+        // the fast encoders on the CPU in place of the GPU converter for transcodes (12-14, DM_TEX_FAST=0: as before). The GPU converter's ETC2 / EAC search ran at
+        //   about 3 MB/s on a Mali-G57 and held the one queue while it did: an area's 1.8-13 MB of new textures froze the picture for 2.3-5.8 s (a player's Scarlet,
+        //   paldea-33 l1.txt: GPU sync waits of 2304-5815 ms). The fast ones (etc_encode.c bc_transcode_fast) run 4-8 times the full search's speed on a CPU core,
+        //   on the upload worker's threads, leave the GPU to the game and are kept on disk (tex_cache.c), with the setup's pack read first (tex_prefill.c)
+        if (!N.has_bc) { const char *e = getenv("DM_TEX_FAST"); bc_transcode_fast(!(e && !strcmp(e, "0")));
+            NLOG("BC textures: %s", bc_transcode_fast_on() ? "the fast encoders on the CPU, kept on disk (DM_TEX_FAST=0: the full search, on the GPU where its check passes)" : "the full search, on the GPU where its check passes (DM_TEX_FAST=0)"); }
     }
     void *m;
     N.zero_buf = nr_buf_make(65536, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, NULL); memset(m, 0, 65536);
@@ -356,6 +371,8 @@ static void bc_layer_setup(void) {
     if (N.props.apiVersion < VK_API_VERSION_1_1) { NLOG("BC layer: not on Vulkan 1.0: BC textures converted on the CPU"); return; }
     // Arm's own Mali driver: on the CPU unless DM_NR_BC_GPU=1 (vk_quirks.h Q_BC_GPU_OFF: the layer's transcode ran at 0.3-0.6 MB/s on a Mali-G720 r44p1, and the frame
     //   converting the textures left to their first draw hung the GPU: device lost, a black screen after Scarlet's title)
+    // Nor on Samsung's Xclipse (nor PowerVR): setting it up hung or crashed that driver at the start (the same quirk)
+    if (nr_q(Q_BC_GPU_OFF) && !nr_arm_own_driver() && !(e && !strcmp(e, "1")) && !(ve && atoi(ve) > 0)) { NLOG("BC layer: off on this driver: BC textures converted on the CPU (DM_NR_BC_GPU=1 turns it on)"); return; }
     if (nr_arm_own_driver() && !(e && !strcmp(e, "1"))) { NLOG("BC layer: off on Arm's own Mali driver: BC textures converted on the CPU (DM_NR_BC_GPU=1 turns it on)"); return; }
     char mk[1200] = ""; const char *pc = getenv("DM_VK_PCACHE"); const char *sl = pc ? strrchr(pc, '/') : NULL;
     { char b[64]; if (sl) snprintf(mk, sizeof mk, "%.*s/%s.mark", (int)(sl - pc), pc, vkdrv_mark(b, sizeof b, "nr_bc_gpu_setup")); }   // (one per driver kind: vk_driver_open.h)
@@ -370,18 +387,19 @@ static void bc_layer_setup(void) {
 // ---------- Game memory pools ----------
 static uint64_t g_fence_next = 1, g_fence_done;   // (the submissions', below)
 enum { PK_IMPORT, PK_FD, PK_OWN };   // pool_ent.fd: imported host memory (the entry owns buffer + memory), nr_pool_fd.c's mapping, our own memory (g_own owns them)
-typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd; } pool_ent;   // fd: PK_*   // shift: base - the imported range's start
+typedef struct { const uint8_t *base; uint64_t size; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize shift; int fd, flags, read; } pool_ent;   // (flags: the game's NVN flags; read: the GPU was given an address in it as a buffer, nr_memory.c's count)   // fd: PK_*   // shift: base - the imported range's start
 static pool_ent *g_pools; static int g_npools, g_cpools;
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 // Each thread keeps the pool its last lookup hit: draws mostly read the same pool again, and then no lock or search is needed. g_pgen moves on every add or
 // delete (under g_pmu), which voids every thread's cached entry
 static uint64_t g_pgen = 1;   // (plain: read and moved with __atomic_*)
-static __thread struct { uint64_t gen, base, size; VkBuffer buf; VkDeviceSize shift; } t_plast;
+static __thread struct { uint64_t gen, base, size; VkBuffer buf; VkDeviceSize shift; uint64_t hits; } t_plast;   // (hits: found here since its last search)
+static struct { uint64_t hit, other, list, was[3], at, frames; } g_look;   // (pool_look_log. Under g_pmu: found in the pool the thread remembers; searched for as in another one; as the list had changed)
 static void pool_put(const void *mem, uint64_t size, VkBuffer b, VkDeviceMemory dm, VkDeviceSize shift, int fd) {
     pthread_mutex_lock(&g_pmu);
     if (g_npools == g_cpools) { g_cpools = g_cpools ? 2 * g_cpools : 64; g_pools = realloc(g_pools, g_cpools * sizeof *g_pools); }
     int i = g_npools; while (i > 0 && g_pools[i - 1].base > (const uint8_t *)mem) { g_pools[i] = g_pools[i - 1]; i--; }
-    g_pools[i] = (pool_ent){ mem, size, b, dm, shift, fd }; g_npools++;
+    g_pools[i] = (pool_ent){ mem, size, b, dm, shift, fd, 0, 0 }; g_npools++;
     __atomic_add_fetch(&g_pgen, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pmu);
 }
@@ -524,15 +542,29 @@ static struct { const void *base; uint64_t size; } g_bare[NBARE]; static int g_n
 static int bare_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_RTPOOL_BARE"); v = !(e && *e && !atoi(e)); } return v; }
     // (asked from nr_pool_add_ex only, which the renderer selector calls when the native renderer runs: the older engine (nvn_vk.c) backs every pool as before)
 int nr_pool_bare(const void *mem, uint64_t size, int flags);
-int nr_pool_bare(const void *mem, uint64_t size, int flags) {   // (nr_api.c nr_pool_add_ex, from hle_nvn.c MemoryPoolInitialize: 1 = left bare, not added)
+int nr_pool_bare(const void *mem, uint64_t size, int flags) {   // (MemoryPoolInitialize, in gr_nvn_pure.inc and hle_nvn.c, and nr_api.c nr_pool_add_ex: 1 = left bare, not added; a pool already left bare answers 1 again)
+    extern int rsel_native(void) __attribute__((weak));
     if (!mem || !size || (flags & 0x281) != 0x81 || !bare_on()) return 0;
-    pthread_mutex_lock(&g_pmu); int ok = g_nbare < NBARE; if (ok) { g_bare[g_nbare].base = mem; g_bare[g_nbare].size = size; g_nbare++; } pthread_mutex_unlock(&g_pmu);
+    if (rsel_native && !rsel_native()) return 0;   // (a build with both renderers and the older one drawing: it backs every pool)
+    pthread_mutex_lock(&g_pmu); for (int i = 0; i < g_nbare; i++) if (g_bare[i].base == mem) { pthread_mutex_unlock(&g_pmu); return 1; }   // (asked by both callers)
+    int ok = g_nbare < NBARE; if (ok) { g_bare[g_nbare].base = mem; g_bare[g_nbare].size = size; g_nbare++; } pthread_mutex_unlock(&g_pmu);
     if (ok) { pool_tally("render targets (CPU no access, compressible)", "nothing: their images are the renderer's own (DM_NR_RTPOOL_BARE)", size);
         NLOG("pools: %p, %.1f MB, flags %#x: a render-target pool, left without GPU memory", mem, size / 1048576.0, flags); }
     return ok;
 }
 static int bare_has(uint64_t addr) { for (int i = 0; i < g_nbare; i++) if (addr - (uint64_t)(uintptr_t)g_bare[i].base < g_bare[i].size) return 1; return 0; }   // (under g_pmu)
 
+void nr_pool_flags(const void *mem, int flags) { uint64_t n = 0; pthread_mutex_lock(&g_pmu); for (int i = 0; i < g_npools; i++) if (g_pools[i].base == mem) { g_pools[i].flags = flags; n = g_pools[i].size; break; } pthread_mutex_unlock(&g_pmu);   // (after nr_pool_add)
+    static _Atomic int said, big; if (!mem || flags < 0 || n < 4u << 20) return;   // (said: the first 24 of 4 MB and more, and those of 100 MB and more however many came before: whether such a one could be left bare shows in its flags)
+    if (n >= 100u << 20 ? atomic_fetch_add(&big, 1) < 200 : atomic_fetch_add(&said, 1) < 24) NLOG("pools: %p, %.1f MB, flags %#x: with GPU memory", mem, n / 1048576.0, flags); }
+void nr_pool_stats(nr_pool_stat *s) { memset(s, 0, sizeof *s); pthread_mutex_lock(&g_pmu);
+    for (int i = 0; i < g_npools; i++) { const pool_ent *p = &g_pools[i]; s->live += p->size; s->n++; if (!p->read) { s->unread += p->size; s->nunread++; if (p->size > s->big) { s->big = p->size; s->big_flags = p->flags; } } }
+    for (int i = 0; i < g_nbare; i++) { s->bare += g_bare[i].size; s->nbare++; }
+    pthread_mutex_unlock(&g_pmu); }
+int nr_pool_has(uint64_t addr, VkDeviceSize *left) { int ok = 0; pthread_mutex_lock(&g_pmu); int lo = 0, hi = g_npools - 1, hit = -1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pools[m].base <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
+    if (hit >= 0) { uint64_t o = addr - (uint64_t)(uintptr_t)g_pools[hit].base; if (o < g_pools[hit].size) { ok = 1; if (left) *left = g_pools[hit].size - o; } }
+    pthread_mutex_unlock(&g_pmu); return ok; }
 void nr_pool_add(const void *mem, uint64_t size) {
     nr_init();
     if (!N.dev || !mem || !size) return;
@@ -542,7 +574,7 @@ void nr_pool_add(const void *mem, uint64_t size) {
         pthread_mutex_lock(&g_omu); own_reap(); pthread_mutex_unlock(&g_omu); }
     pool_tally("other", pool_route_name(), size);
     if (!N.host_import) { VkBuffer b; VkDeviceMemory dm; VkDeviceSize sh;
-        static int fd_ok;   // (pools backed this run: a phone whose route works never falls back over one pool it could not back)
+        static _Atomic int fd_ok;   // (pools backed this run: a phone whose route works never falls back over one pool it could not back)
         if (nr_pool_fd_add(mem, size, &b, &dm, &sh)) { pool_put(mem, size, b, dm, sh, PK_FD); fd_ok++; }
         else { NLOG("[RED] pool %p (%llu bytes): not backed: the GPU cannot read it", mem, (unsigned long long)size);
             // (no route at all on this driver: the next start uses the older engine, android_main.c / nr_fallback.h; Galar #441, PowerVR BXM-8-256)
@@ -599,21 +631,42 @@ int nr_pool_del_late(const void *mem) {
 void nr_pool_del_pages(void) {
     pool_ent e = t_late; if (!e.base) return; t_late.base = NULL;
     uint64_t f = nr_next_fence(); int back = nr_pool_fd_back(e.base, e.size);
-    if (!pl_add(&g_late, (uint64_t)(uintptr_t)e.buf, back ? (uint64_t)(uintptr_t)e.mem : 0, e.size, f)) { nr_finish(); late_gone((uint64_t)(uintptr_t)e.buf, back ? (uint64_t)(uintptr_t)e.mem : 0); }   // (two threads took the last room)
+    if (!pl_add(&g_late, (uint64_t)(uintptr_t)e.buf, back ? (uint64_t)(uintptr_t)e.mem : 0, e.size, f)) NLOG("[RED] memory pool %p: no memory for the list of those given back: %.1f MB of the GPU's stay", (const void *)e.base, e.size / 1048576.0);   // (not nr_finish: this thread no longer has the lock the submissions are under)
+}
+// How often is the one pool a thread remembers the right one? A thread that needs another takes the lock and searches the whole list, 2,000 to 4,500 pools in Scarlet, for a buffer of a draw;
+//   how often had never been counted, so whether remembering more of them is worth it was a guess (12-31). Only counted here: a hit is one addition in the thread's own memory, a search adds
+//   both up under the lock it holds anyway. One line a minute; DM_NR_POOL_COUNT=0: none
+static void pool_look_log(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_NR_POOL_COUNT"); on = !(e && !strcmp(e, "0")); }
+    if (!on) return;
+    uint64_t now = own_now(); g_look.frames++; if (!g_look.at) g_look.at = now;
+    if (now - g_look.at < 60000000000ull) return;
+    pthread_mutex_lock(&g_pmu); uint64_t c[3] = { g_look.hit, g_look.other, g_look.list }; int n = g_npools; pthread_mutex_unlock(&g_pmu);
+    double d[3], all = 0; for (int i = 0; i < 3; i++) { d[i] = (double)(c[i] - g_look.was[i]); all += d[i]; g_look.was[i] = c[i]; }
+    if (all > 0) NLOG("memory pools: %.0f lookups in %.0f s, %.0f a frame: %.1f %% in the pool the thread had last; searched for among %d pools: %.1f %% as another one, %.1f %% as the list had changed (DM_NR_POOL_COUNT=0: not said)",
+                      all, (double)(now - g_look.at) / 1e9, all / (double)g_look.frames, 100 * d[0] / all, n, 100 * d[1] / all, 100 * d[2] / all);
+    g_look.at = now; g_look.frames = 0;
 }
 void nr_pool_late_frame(void) {   // (once a frame, nr_tex.c nr_res_frame)
+    pool_look_log();
     pl_tick(&g_late, __atomic_load_n(&g_fence_done, __ATOMIC_ACQUIRE), late_gone);
     static uint64_t next = 1; pthread_mutex_lock(&g_late.mu); if (g_late.taken >= next) { NLOG("memory pools: %llu given back without waiting (%.1f MB, at most %.1f MB held back), %llu had no room", (unsigned long long)g_late.taken, g_late.bytes / 1048576.0, g_late.peak / 1048576.0, (unsigned long long)g_late.refused); next = g_late.taken < 512 ? 512 : g_late.taken * 2; }
     pthread_mutex_unlock(&g_late.mu);
 }
+int nr_pool_in(uint64_t addr) {   // (nr_tex.c, the upload-ahead worker)
+    pthread_mutex_lock(&g_pmu); int lo = 0, hi = g_npools - 1, hit = -1;
+    while (lo <= hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pools[m].base <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
+    int ok = hit >= 0 && addr - (uint64_t)(uintptr_t)g_pools[hit].base < g_pools[hit].size; pthread_mutex_unlock(&g_pmu); return ok;
+}
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left) {
     uint64_t gen = __atomic_load_n(&g_pgen, __ATOMIC_ACQUIRE);
-    if (t_plast.gen == gen && addr - t_plast.base < t_plast.size) { uint64_t o = addr - t_plast.base; *b = t_plast.buf; *off = t_plast.shift + o; if (left) *left = t_plast.size - o; return 1; }
+    if (t_plast.gen == gen && addr - t_plast.base < t_plast.size) { t_plast.hits++; uint64_t o = addr - t_plast.base; *b = t_plast.buf; *off = t_plast.shift + o; if (left) *left = t_plast.size - o; return 1; }
     pthread_mutex_lock(&g_pmu); gen = __atomic_load_n(&g_pgen, __ATOMIC_ACQUIRE);
+    g_look.hit += t_plast.hits; t_plast.hits = 0; if (t_plast.gen == gen) g_look.other++; else g_look.list++;   // (pool_look_log)
     int lo = 0, hi = g_npools - 1, hit = -1;
     while (lo <= hi) { int m = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_pools[m].base <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
     int ok = hit >= 0 && addr < (uint64_t)(uintptr_t)g_pools[hit].base + g_pools[hit].size;
-    if (ok) { const pool_ent *p = &g_pools[hit]; uint64_t o = addr - (uint64_t)(uintptr_t)p->base; *b = p->buf; *off = p->shift + o; if (left) *left = p->size - o;
+    if (ok) { g_pools[hit].read = 1; const pool_ent *p = &g_pools[hit]; uint64_t o = addr - (uint64_t)(uintptr_t)p->base; *b = p->buf; *off = p->shift + o; if (left) *left = p->size - o;
         t_plast.gen = gen; t_plast.base = (uint64_t)(uintptr_t)p->base; t_plast.size = p->size; t_plast.buf = p->buf; t_plast.shift = p->shift; }
     if (!ok && g_nbare && bare_has(addr)) NRED_ONCE(rtbare, "a buffer read from a render-target pool left without GPU memory (%#llx): DM_NR_RTPOOL_BARE=0 backs them again", (unsigned long long)addr);
     pthread_mutex_unlock(&g_pmu);
@@ -621,7 +674,15 @@ int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *lef
 }
 
 // ---------- Submissions ----------
-enum { NSUB = 4, CHUNK = 32u << 20 };
+// Scratch chunks of 8 MB (32 until 12-30: each of the four slots held one whole from its first use, 128 MB on every phone for the few MB a frame writes). A load's burst takes
+//   more of them; one its slot has not touched for CHUNK_IDLE submissions goes back, at once when the phone is short of memory (nr_memory.c). The slot's fence has passed then, and
+//   nothing keeps a scratch place beyond its submission. The last one stays
+enum { NSUB = 4, CHUNK = 8u << 20, CHUNK_IDLE = 150 };
+uint64_t g_nr_scratch, g_nr_scratch_most, g_nr_stage;
+int nr_scratch_keep(void) {   // DM_NR_SCRATCH_KEEP=1: chunks of 32 MB, all kept, as is the upload worker's staging (nr_tex.c pre_main)
+    static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_SCRATCH_KEEP"); v = e && *e && *e != '0'; NLOG("uploads' scratch: %s", v ? "pieces of 32 MB, all kept, and the worker's staging too (DM_NR_SCRATCH_KEEP=1)" : "pieces of 8 MB, those not used for a while given back, and the worker's staging too (DM_NR_SCRATCH_KEEP=1: 32 MB, all kept)"); }
+    return v;
+}
 static nr_sub g_subs[NSUB]; static int g_subi;
 // Grown without giving the old list back (a few KB in all, it doubles): pool_awaited reads it on a loading thread, which must never find it freed
 static void cw_grow(nr_sub *s) { int c = s->capcw ? 2 * s->capcw : 64; nr_cpu_write *n = malloc((size_t)c * sizeof *n); if (!n) abort(); if (s->ncw) memcpy(n, s->cw, (size_t)s->ncw * sizeof *n); __atomic_store_n(&s->cw, n, __ATOMIC_RELEASE); s->capcw = c; }
@@ -652,16 +713,19 @@ void nr_queue_idle_all(void) {
     pthread_mutex_lock(&g_nr_qmu); nrv.vkQueueWaitIdle(N.q); pthread_mutex_unlock(&g_nr_qmu);
     if (N.qpres && N.qpres != N.q) { pthread_mutex_lock(&g_nr_pqmu); nrv.vkQueueWaitIdle(N.qpres); pthread_mutex_unlock(&g_nr_pqmu); }
 }
+static int ft_parts_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_GPUTIME_PARTS"); v = !(e && !strcmp(e, "0")); } return v; }   // (GPU time from fences: 0 = of a submission sent in parts the last one alone, as until 12-31)
 // The GPU's time per submission: timestamps around it (1), on by default, as auto resolution (nr_res_frame) and the game layer's pacing (mtl_gpu_ms) steer by it;
 //   on Mali and PowerVR the older engine took no timestamps (vk_quirks.h Q_GPU_TIME_OFF: least trustworthy around a tiler's work; DM_VK_GPU_TIME=0 / 1 decides, as
 //   there): those measure it from fences instead (2: fence_time below). DM_NR_GPUTIME=0: neither (0)
+static int ft_mark_on(void);
 static int gputime_mode(void) {
     static int m = -1; if (m >= 0) return m;
     const char *e = getenv("DM_NR_GPUTIME"), *gt = getenv("DM_VK_GPU_TIME");
     if (e && !strcmp(e, "0")) return m = 0;
     int off = nr_qnote(Q_GPU_TIME_OFF, gt && *gt ? atoi(gt) == 0 : nr_q(Q_GPU_TIME_OFF), gt && *gt ? nr_q_envsrc("DM_VK_GPU_TIME") : 0);
     m = !off && N.props.limits.timestampPeriod > 0 ? 1 : 2;
-    if (m == 2) NLOG("gpu time from fences, not timestamps (%s): each submission's end seen by a thread of its own", off ? (gt && *gt ? "DM_VK_GPU_TIME=0" : "Q_GPU_TIME_OFF: this driver's timestamps are not trusted") : "no timestamps on this device");
+    if (m == 2) NLOG("gpu time from fences, not timestamps (%s): each submission's end seen by a thread of its own, %s", off ? (gt && *gt ? "DM_VK_GPU_TIME=0" : "Q_GPU_TIME_OFF: this driver's timestamps are not trusted") : "no timestamps on this device",
+        ft_parts_on() ? "one sent in parts part by part" : "of one sent in parts the last alone (DM_NR_GPUTIME_PARTS=0)"); if (m == 2) NLOG("gpu time from fences: the wait for the screen's image %s", ft_mark_on() ? "left out" : "counted in (DM_NR_GPUTIME_MARK=0)");
     return m;
 }
 static void fence_time_push(uint64_t frame);
@@ -708,38 +772,55 @@ static void gpu_time(nr_sub *s) {   // the submission's GPU time, every 300 a li
 double nr_gpu_last_ms(void) { return g_gpu_last; }
 // ---------- GPU time from fences (gputime_mode 2: Q_GPU_TIME_OFF, Mali / PowerVR): after each submission an empty one with a fence of its own, which a thread waits for;
 //   the time from the later of its submission and the previous one's end to its end is the GPU's time for it (the GPU busy throughout when work is queued; a little
-//   more than the work itself when the queue ran dry, as the submission's own wait is counted). The same nr_frame_gpu_add / g_gpu_last the timestamps feed ----------
-enum { FT_N = 16 };
-static struct { pthread_mutex_t mu; pthread_cond_t cv; VkFence f[FT_N]; uint64_t frame[FT_N], sub_ns[FT_N]; int head, tail, n, on; } FT = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+//   more than the work itself when the queue ran dry, as the submission's own wait is counted). The same nr_frame_gpu_add / g_gpu_last the timestamps feed.
+//   12-31: a part sent ahead of its submission's last (nr_sub_split, nr_pre_uploaded) goes out with such a fence too, and the parts are added up (nr_fence_time.h) ----------
+enum { FT_N = 64 };
+static struct { pthread_mutex_t mu; pthread_cond_t cv; VkFence f[FT_N]; ft_part p[FT_N]; int head, tail, n, on; ft_open open; pthread_mutex_t one; } FT = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .one = PTHREAD_MUTEX_INITIALIZER };
+//   (one: one hand-over at a time, so the fences stand in the queue's own order. The submissions come under g_smu, the mark behind the window's copy does not)
 static uint64_t ft_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void *ft_main(void *arg) {
-    (void)arg; uint64_t prev = 0;
+    (void)arg; ft_sum sum = { 0 };
     for (;;) {
         pthread_mutex_lock(&FT.mu); while (!FT.n) pthread_cond_wait(&FT.cv, &FT.mu);
-        int k = FT.tail; VkFence f = FT.f[k]; uint64_t fr = FT.frame[k], sub = FT.sub_ns[k]; pthread_mutex_unlock(&FT.mu);
-        VkResult r = nrv.vkWaitForFences(N.dev, 1, &f, VK_TRUE, 5000000000ull); uint64_t done = ft_now();
+        int k = FT.tail; VkFence f = FT.f[k]; ft_part p = FT.p[k]; pthread_mutex_unlock(&FT.mu);
+        VkResult r; int late = 0; while ((r = nrv.vkWaitForFences(N.dev, 1, &f, VK_TRUE, 5000000000ull)) == VK_TIMEOUT) late = 1;   // (waited for to its end: the GPU is still to signal it, and the ring hands it out again)
+        uint64_t done = ft_now();
         if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("timing a submission", r);
-        if (r == VK_SUCCESS) { uint64_t from = prev > sub ? prev : sub; double ms = done > from ? (done - from) / 1e6 : 0; prev = done;
-            if (ms > 0 && ms < 10000) { nr_frame_gpu_add(fr, ms); g_gpu_last = ms; } }
-        else prev = done;
-        nr_frame_gpu_pending(fr, -1);
+        double whole, ms = ft_end(&sum, &p, done, r == VK_SUCCESS && !late, &whole); if (ms > 0) nr_frame_gpu_add(p.frame, ms); if (whole > 0) g_gpu_last = whole;
+        if (!p.mark) nr_frame_gpu_pending(p.frame, -1);
         pthread_mutex_lock(&FT.mu); FT.tail = (FT.tail + 1) % FT_N; FT.n--; pthread_cond_broadcast(&FT.cv); pthread_mutex_unlock(&FT.mu); }
     return NULL;
 }
-static void fence_time_push(uint64_t frame) {
+// What is handed over now, with the next free fence: a part (si; its hand-over counts from before the call), or the empty submission behind the last one
+static VkResult ft_hand(const VkSubmitInfo *si, uint64_t frame, int mark) {
     pthread_mutex_lock(&FT.mu);
     if (!FT.on) { FT.on = -1; VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; int ok = 1;
         for (int i = 0; i < FT_N && ok; i++) ok = !nrv.vkCreateFence(N.dev, &fi, NULL, &FT.f[i]);
         pthread_t t; if (ok && !pthread_create(&t, NULL, ft_main, NULL)) { pthread_detach(t); FT.on = 1; } else NLOG("[RED] gpu time from fences: not started"); }
-    if (FT.on < 0 || FT.n == FT_N) { pthread_mutex_unlock(&FT.mu); return; }   // (the thread behind: this one not measured)
-    int k = FT.head; VkFence f = FT.f[k];
-    nrv.vkResetFences(N.dev, 1, &f);
-    nr_frame_gpu_pending(frame, 1);
+    int k = FT.on < 0 || FT.n == FT_N ? -1 : FT.head; pthread_mutex_unlock(&FT.mu);   // (-1: the thread behind. A last part is not measured then, another is with the part after it. The head moves here alone: FT.one)
+    if (k < 0 && !si) return VK_SUCCESS;
+    VkFence f = k < 0 ? VK_NULL_HANDLE : FT.f[k];
+    if (f) { nrv.vkResetFences(N.dev, 1, &f); if (!mark) nr_frame_gpu_pending(frame, 1); }
     uint64_t t = ft_now();
-    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 0, NULL, f); pthread_mutex_unlock(&g_nr_qmu);
-    if (r) { nr_frame_gpu_pending(frame, -1); pthread_mutex_unlock(&FT.mu); return; }
-    FT.frame[k] = frame; FT.sub_ns[k] = t; FT.head = (k + 1) % FT_N; FT.n++; pthread_cond_signal(&FT.cv);
-    pthread_mutex_unlock(&FT.mu);
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, si ? 1 : 0, si, f); pthread_mutex_unlock(&g_nr_qmu);
+    if (!f) { ft_unseen(&FT.open, g_nr_subgen, t); return r; }
+    if (r) { if (!mark) nr_frame_gpu_pending(frame, -1); return r; }
+    pthread_mutex_lock(&FT.mu); FT.p[k] = mark ? (ft_part){ .handed = t, .mark = 1 } : ft_handed(&FT.open, g_nr_subgen, frame, t, !si); FT.head = (k + 1) % FT_N; FT.n++; pthread_cond_signal(&FT.cv); pthread_mutex_unlock(&FT.mu);
+    return r;
+}
+static VkResult ft_submit(const VkSubmitInfo *si, uint64_t frame) { pthread_mutex_lock(&FT.one); VkResult r = ft_hand(si, frame, 0); pthread_mutex_unlock(&FT.one); return r; }
+static void fence_time_push(uint64_t frame) { ft_submit(NULL, frame); }
+// nr_api.c present_body, right behind the window's copy: that one waits on the GPU until the screen gives an image back, and the next submission's time starts when it is through
+//   (nr_fence_time.h). Before 12-31 the rule for slow screens (slow_screen.h: the GPU idle for a third of the frame) never started on Mali and PowerVR, and the automatic resolution
+//   went down for a GPU that only waited. Timestamps do not have the fault. DM_NR_GPUTIME_MARK=0: as before
+static int ft_mark_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NR_GPUTIME_MARK"); v = !(e && !strcmp(e, "0")); } return v; }
+void nr_gpu_time_mark(void) {
+    if (gputime_mode() != 2 || !ft_mark_on()) return;
+    pthread_mutex_lock(&FT.one); pthread_mutex_lock(&FT.mu); int on = FT.on == 1; pthread_mutex_unlock(&FT.mu); if (on) ft_hand(NULL, 0, 1); pthread_mutex_unlock(&FT.one);   // (not started: nothing was timed yet)
+}
+static VkResult part_submit(const VkSubmitInfo *si, uint64_t frame) {   // a part of a submission: with a fence only where the GPU's time comes from fences
+    if (gputime_mode() == 2 && ft_parts_on()) return ft_submit(si, frame);
+    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu); return r;
 }
 // ---------- DM_NR_PASSGPU=1: the GPU time of each pass and each compute dispatch of the game, a frame; every 300 frames the costliest. A pass is known by what it is
 //   (size, formats, and which of that kind in the frame: "#2"), not by its place in a submission: a frame goes out in several (DM_NR_SPLIT) ----------
@@ -983,8 +1064,10 @@ void *nr_arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *b, VkDeviceSize *of
     if (align < 16) align = 16; if (align < N.props.limits.minUniformBufferOffsetAlignment) align = N.props.limits.minUniformBufferOffsetAlignment;
     if (align < N.props.limits.minStorageBufferOffsetAlignment) align = N.props.limits.minStorageBufferOffsetAlignment;
     for (nr_chunk *c = s->arena; c; c = c->next) { VkDeviceSize at = (c->used + align - 1) & ~(align - 1); if (at + n <= c->size) { c->used = at + n; *b = c->buf; *off = at; return c->map + at; } }
-    nr_chunk *c = calloc(1, sizeof *c); c->size = n > CHUNK ? n : CHUNK;
+    nr_chunk *c = calloc(1, sizeof *c); if (!c) return NULL; VkDeviceSize one = nr_scratch_keep() ? 32u << 20 : CHUNK; c->size = n > one ? n : one;
     void *m; c->buf = nr_buf_make(c->size, BUF_ALL, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &m, &c->mem); c->map = m;
+    if (!c->buf || !m) { free(c); NRED_ONCE(3, "no scratch memory for %llu bytes", (unsigned long long)n); return NULL; }
+    g_nr_scratch += c->size; if (g_nr_scratch > g_nr_scratch_most) g_nr_scratch_most = g_nr_scratch;
     c->next = s->arena; s->arena = c; c->used = n; *b = c->buf; *off = 0; return c->map;
 }
 VkDescriptorSet nr_desc_alloc(VkDescriptorSetLayout l) {
@@ -1056,6 +1139,12 @@ static void reset_take(nr_sub *s) {   // at the slot's next use: wait for the he
     pthread_mutex_lock(&g_rmu); while (g_rst[i] == 1) pthread_cond_wait(&g_rcv, &g_rmu); done = g_rst[i] == 2; g_rst[i] = 0; pthread_mutex_unlock(&g_rmu);
     if (!done) pools_reset(s);
 }
+static void chunks_begin(nr_sub *s) {   // (the slot's fence has passed: its scratch is free again)
+    int most = nr_scratch_keep() ? 0x7fffffff : nr_memory_short() ? 2 : CHUNK_IDLE;
+    for (nr_chunk **pp = &s->arena; *pp; ) { nr_chunk *c = *pp; c->idle = c->used ? 0 : c->idle + 1; c->used = 0;
+        if (c->idle < most || (pp == &s->arena && !c->next)) { pp = &c->next; continue; }
+        *pp = c->next; g_nr_scratch -= c->size; nrv.vkDestroyBuffer(N.dev, c->buf, NULL); nrv.vkFreeMemory(N.dev, c->mem, NULL); free(c); }
+}
 void nr_sub_begin(void) {
     nr_init(); if (!N.dev) return;
     nr_tex_pre_test_flush();   // (DM_NR_PREUPLOAD_TEST only: nr_tex.c)
@@ -1069,7 +1158,7 @@ void nr_sub_begin(void) {
     reset_take(s);
     s->dpi = 0; s->pre_used = 0; s->cb = s->cb0; s->pre = s->pre0; s->spi = 0; g_pre_up = 0;
     if (g_nr_mt) { nr_mt_slot_begin((int)(s - g_subs)); s->cb = nr_mt_vcb(); }   // (DM_NR_MT: a stand-in, its commands recorded by the workers, nr_mt.c)
-    for (nr_chunk *c = s->arena; c; c = c->next) c->used = 0;
+    chunks_begin(s);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     nrv.vkBeginCommandBuffer(s->cb, &bi); if (!g_nr_mt) nr_vrs_set(s->cb, 1);   // (a dynamic state of the game's pipelines (N.vrs): set before their first draw)
     s->frame = nr_cur_frame(); nr_frame_gpu_pending(s->frame, 1);
@@ -1095,7 +1184,7 @@ void nr_sub_split(void) {
     if (s->pre_used) { nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre); cbs[n++] = s->pre; }
     cbs[n++] = s->cb;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = cbs };
-    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu);
+    VkResult r = part_submit(&si, s->frame);
     if (r) NLOG("[RED] vkQueueSubmit (a part) failed (%d)%s", r, r == VK_ERROR_DEVICE_LOST ? ": the device is lost" : ""); if (r == VK_ERROR_DEVICE_LOST) nr_device_lost("a part's submission", r);
     s->cb = ncb; s->pre = npre; s->pre_used = 0; g_splits++; g_pre_up = 0;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -1121,7 +1210,7 @@ void nr_pre_uploaded(uint64_t bytes) {   // nr_tex.c nr_img_ready, after each up
     VkCommandBuffer npre = sub_spare(s); if (!npre) return;   // (no command buffer left in this submission: it goes with the frame)
     nr_barrier_all(s->pre); nrv.vkEndCommandBuffer(s->pre);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->pre };
-    pthread_mutex_lock(&g_nr_qmu); VkResult r = nrv.vkQueueSubmit(N.q, 1, &si, VK_NULL_HANDLE); pthread_mutex_unlock(&g_nr_qmu);
+    VkResult r = part_submit(&si, s->frame);
     if (r) NLOG("[RED] vkQueueSubmit (texture uploads) failed (%d)", r);
     s->pre = npre; s->pre_used = 0; g_pre_up = 0;
     if (!(++g_pre_splits & (g_pre_splits - 1))) NLOG("texture uploads: %llu parts sent ahead of their frames so far", (unsigned long long)g_pre_splits);

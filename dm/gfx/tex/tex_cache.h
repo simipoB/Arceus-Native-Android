@@ -6,3 +6,6 @@
 uint64_t tex_cache_key(const uint8_t *src, size_t n, int kind, int w, int h, int z);   // the source blocks and their shape
 int tex_cache_get(uint64_t key, uint8_t *out, size_t n);       // 1: out filled from the cache
 void tex_cache_put(uint64_t key, const uint8_t *data, size_t n);
+uint32_t tex_cache_version(void);   // the encoders' version (tex_prefill writes it into its pack)
+// The pack tex_prefill made at setup (DM_TEX_PREFILL, else <DM_TEX_CACHE>/prefill.pak), read before the loose files: 1 when one is open
+int tex_cache_has_pack(void);

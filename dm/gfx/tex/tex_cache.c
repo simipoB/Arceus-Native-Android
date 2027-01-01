@@ -6,26 +6,58 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 enum { TC_VERSION = 1 };   // the encoders' version: a change to their output starts a new cache (the files of the old one stop matching)
 static const char *g_dir; static long long g_used, g_cap; static int g_ready, g_full;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { char magic[4]; uint32_t version; uint64_t key, size; } tc_head;
 
-static long long dir_size(const char *d) {
+static long long dir_size(const char *d) {   // (the setup's pack, prefill.*, is not counted: it is not this cache's, and 4-5 GB of it read as a full cache)
     long long n = 0; DIR *dp = opendir(d); if (!dp) return 0; struct dirent *e; char p[1200]; struct stat st;
-    while ((e = readdir(dp))) { if (e->d_name[0] == '.') continue; snprintf(p, sizeof p, "%s/%s", d, e->d_name); if (!stat(p, &st)) n += S_ISDIR(st.st_mode) ? dir_size(p) : st.st_size; }
+    while ((e = readdir(dp))) { if (e->d_name[0] == '.' || !strncmp(e->d_name, "prefill.", 8)) continue; snprintf(p, sizeof p, "%s/%s", d, e->d_name); if (!stat(p, &st)) n += S_ISDIR(st.st_mode) ? dir_size(p) : st.st_size; }
     closedir(dp); return n;
 }
+static void pack_open(void);
 static int ready(void) {
     pthread_mutex_lock(&g_lock);
     if (!g_ready) {
         g_ready = 1; g_dir = getenv("DM_TEX_CACHE"); const char *mb = getenv("DM_TEX_CACHE_MB"); g_cap = (mb ? atoll(mb) : 1024) << 20;
         if (g_dir && (!*g_dir || g_cap <= 0)) g_dir = NULL;
         if (g_dir) { mkdir(g_dir, 0700); g_used = dir_size(g_dir); fprintf(stderr, "texture cache: %s, %lld of %lld MB used\n", g_dir, g_used >> 20, g_cap >> 20); }
+        pack_open();
     }
     pthread_mutex_unlock(&g_lock); return g_dir != NULL;
 }
+// ---------- the setup's pack (tex_prefill.c): a 64-byte header ("DMTP", version 1, encoders' version, ASTC, count +24, index offset +32), the levels, the sorted
+//   index { key, offset, size }; mapped whole, read by binary search. One whose encoders' version differs is not used (its levels would not be this build's output)
+typedef struct { uint64_t key, off; uint32_t size, pad; } tp_ent;
+static const uint8_t *g_pk; static size_t g_pk_len; static const tp_ent *g_pk_idx; static uint64_t g_pk_n;
+static void pack_open(void) {
+    const char *e = getenv("DM_TEX_PREFILL"); char p[1200];
+    if (e && (!*e || !strcmp(e, "0"))) return;
+    if (e) snprintf(p, sizeof p, "%s", e); else if (g_dir) snprintf(p, sizeof p, "%s/prefill.pak", g_dir); else return;
+    int fd = open(p, O_RDONLY); if (fd < 0) return; struct stat st;
+    if (fstat(fd, &st) || st.st_size < 64) { close(fd); return; }
+    void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0); close(fd); if (m == MAP_FAILED) return;
+    const uint8_t *h = m; uint32_t ver, tcv; uint64_t n, io; memcpy(&ver, h + 4, 4); memcpy(&tcv, h + 8, 4); memcpy(&n, h + 24, 8); memcpy(&io, h + 32, 8);
+    if (memcmp(h, "DMTP", 4) || ver != 1 || io > (uint64_t)st.st_size || n > ((uint64_t)st.st_size - io) / sizeof(tp_ent)) { munmap(m, (size_t)st.st_size); fprintf(stderr, "texture cache: %s is not a texture pack: not used\n", p); return; }
+    if (tcv != TC_VERSION) { munmap(m, (size_t)st.st_size); fprintf(stderr, "texture cache: %s was made by other encoders (version %u, this build %u): not used\n", p, tcv, TC_VERSION); return; }
+    g_pk = h; g_pk_len = (size_t)st.st_size; g_pk_idx = (const tp_ent *)(h + io); g_pk_n = n;
+    fprintf(stderr, "texture cache: the setup's pack %s, %llu levels, %lld MB\n", p, (unsigned long long)n, (long long)(st.st_size >> 20));
+}
+static int pack_get(uint64_t key, uint8_t *out, size_t n) {
+    if (!g_pk) return 0;
+    uint64_t lo = 0, hi = g_pk_n;
+    while (lo < hi) { uint64_t mid = (lo + hi) / 2; if (g_pk_idx[mid].key < key) lo = mid + 1; else hi = mid; }
+    if (lo >= g_pk_n || g_pk_idx[lo].key != key || g_pk_idx[lo].size != n || g_pk_idx[lo].off + n > g_pk_len) return 0;
+    memcpy(out, g_pk + g_pk_idx[lo].off, n); return 1;
+}
+uint32_t tex_cache_version(void) { return TC_VERSION; }
+int tex_cache_has_pack(void) { return ready() && g_pk != NULL; }
+
 static void path_of(uint64_t key, char *p, size_t n, int mk) {   // <dir>/<first hex digit>/<key>.tex (16 folders, none too large to list)
     snprintf(p, n, "%s/%x", g_dir, (unsigned)(key >> 60)); if (mk) mkdir(p, 0700);
     snprintf(p, n, "%s/%x/%016llx.tex", g_dir, (unsigned)(key >> 60), (unsigned long long)key);
@@ -40,6 +72,7 @@ uint64_t tex_cache_key(const uint8_t *src, size_t n, int kind, int w, int h, int
 }
 int tex_cache_get(uint64_t key, uint8_t *out, size_t n) {
     if (!ready()) return 0;
+    if (pack_get(key, out, n)) return 1;
     char p[1200]; path_of(key, p, sizeof p, 0); FILE *f = fopen(p, "rb"); if (!f) return 0;
     tc_head hd; int ok = fread(&hd, sizeof hd, 1, f) == 1 && !memcmp(hd.magic, "DMTC", 4) && hd.version == TC_VERSION && hd.key == key && hd.size == n && fread(out, 1, n, f) == n;
     fclose(f); if (!ok) remove(p);   // (a damaged or foreign file: converted again and written anew)

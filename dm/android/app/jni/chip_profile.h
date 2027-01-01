@@ -30,10 +30,11 @@ static const struct prof { const char *name, *what, *graphics, *aniso, *tex; } g
 static const struct prof *profile_of(const char *maker, const char *model) {
     char m[PROP_VALUE_MAX]; size_t k = 0; for (; model[k] && k + 1 < sizeof m; k++) m[k] = (char)tolower((unsigned char)model[k]); m[k] = 0;
     const char *name = NULL; int num;
-    if ((!strncmp(m, "sm", 2) && isdigit((unsigned char)m[2])) || (!strncmp(m, "sdm", 3) && isdigit((unsigned char)m[3]))) {   // Qualcomm
+    if (!strncmp(m, "qcs8550", 7) || !strncmp(m, "cq8725s", 7)) name = "sd8";   // (the names two gaming handhelds give for the 8 Gen 2 and the 8 Elite: ro.soc.model is QCS8550 on an AYN Odin 2, CQ8725S on an Odin 3)
+    else if ((!strncmp(m, "sm", 2) && isdigit((unsigned char)m[2])) || (!strncmp(m, "sdm", 3) && isdigit((unsigned char)m[3]))) {   // Qualcomm
         num = atoi(m + (m[1] == 'd' ? 3 : 2)); name = num >= 8000 && num < 8500 ? "sd8old" : num >= 8500 && num < 9000 ? "sd8" : num >= 7300 && num < 8000 ? "sd7" : num >= 4000 && num < 7300 ? "sd6" : num > 0 && num < 1000 ? "sd6" : NULL;   // (SDM845 and the like: before the SMxxxx names)
-    } else if (!strncmp(m, "mt", 2) && isdigit((unsigned char)m[2])) {   // MediaTek: MT6983 / 6985 / 6989 / 6991 Dimensity 9000-9400; MT6889-6899 Dimensity 1000-1200 and 8000-8400
-        num = atoi(m + 2); name = num == 6983 || num == 6985 || num == 6989 || num == 6991 || num == 6993 ? "high" : num >= 6889 && num <= 6899 ? "mid" : "low";
+    } else if (!strncmp(m, "mt", 2) && isdigit((unsigned char)m[2])) {   // MediaTek: MT6983 / 6985 / 6989 Dimensity 9000-9300, MT699x 9400 and later (the 9600's MT6994 / MT6995 were "low" until 12-31); MT6889-6899 Dimensity 1000-1200 and 8000-8400
+        num = atoi(m + 2); name = num == 6983 || num == 6985 || num == 6989 || (num >= 6990 && num < 7000) ? "high" : num >= 6889 && num <= 6899 ? "mid" : "low";
     } else if (!strncmp(m, "s5e", 3) || strstr(m, "exynos")) {   // Exynos: s5e99xx and "Exynos 2xxx" are the 2000 series (Xclipse); s5e88xx, Exynos 1xxx and 9xx Mali
         const char *d = m; while (*d && !isdigit((unsigned char)*d)) d++; if (!strncmp(m, "s5e", 3)) d = m + 3;
         num = atoi(d); name = (!strncmp(m, "s5e", 3) && num >= 9900 && num < 10000) || (strncmp(m, "s5e", 3) && num >= 2000 && num < 3000) ? "high" : "low";

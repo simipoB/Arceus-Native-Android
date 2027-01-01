@@ -8,9 +8,10 @@
 //   broke Adreno: freed mappings handed out again). The S25+ (Adreno 830) runs this one, as an opaque fd.
 // - heap: a dma-buf from Android's heap (/dev/dma_heap/system-uncached, else system), imported into the driver and mapped over the pool: drivers that import dma-bufs
 //   but export nothing (Mali-G615 / G720 / G57).
-// A pool the route cannot back returns 0 (nr_core.c then leaves it as it was); a failure on the first pool switches the route off for the run.
+// A pool the route cannot back returns 0 (nr_core.c then leaves it as it was); a failure on the first pool switches the route off for the run, after the other route was
+// tried once where there is one: the export after the heap (Xclipse 9xx), the heap after the export (12-31: g_heap_next).
 // When the game frees the pool, nr_pool_fd_del gives the pages back as ordinary memory with the same content, in one step (pool_pages.h), then frees the GPU memory.
-// Switches (env.txt): DM_VK_NO_FDMAP=1 neither route; DM_VK_DMAHEAP=1 the heap route first, 0 never; DM_VK_NO_DMABUF=1 no dma-buf export (opaque fd only).
+// Switches (env.txt): DM_VK_NO_FDMAP=1 neither route; DM_VK_DMAHEAP=1 the heap route first, 0 never (nor as the second choice); DM_VK_NO_DMABUF=1 no dma-buf export (opaque fd only).
 #include "nr.h"
 #include "vk_quirks.h"   // (Q_HOST_IMPORT_OFF)
 #include <errno.h>
@@ -32,6 +33,8 @@ enum { RT_NONE, RT_EXPORT, RT_HEAP };
 static int g_route;                     // decided by nr_pool_fd_dev_exts, before the device exists
 static int g_proven;                    // a pool went through: later failures are that pool's alone
 static int g_exp_next;                  // the heap route was taken first where the driver exports a dma-buf too: that route if the first pool fails on the heap
+static int g_heap_next;                 // the export was taken first where the driver takes dma-bufs too and a heap is there: the heap if the first pool fails on the export
+static int g_second;                    // ... and that is where the pools come from: no phone has been seen on it, so its first pool is read back by the GPU
 static VkExternalMemoryHandleTypeFlagBits g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 static int g_heapfd = -1; static const char *g_heapname;
 static PFN_vkGetMemoryFdKHR p_getfd;
@@ -43,6 +46,12 @@ static int env_is(const char *k, int v) { const char *e = getenv(k); return e &&
 #ifdef __linux__
 struct nr_heap_alloc { uint64_t len; uint32_t fd, fd_flags; uint64_t heap_flags; };   // (linux/dma-heap.h)
 #define NR_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct nr_heap_alloc)
+static int heap_open(void) {   // uncached first: the GPU sees the game's writes without cache upkeep
+    static const char *heaps[] = { "/dev/dma_heap/system-uncached", "/dev/dma_heap/system" };
+    for (int i = 0; i < 2 && g_heapfd < 0; i++) if ((g_heapfd = open(heaps[i], O_RDONLY | O_CLOEXEC)) >= 0) g_heapname = heaps[i];
+    return g_heapfd >= 0;
+}
+static int heap_there(void) { return !access("/dev/dma_heap/system-uncached", R_OK) || !access("/dev/dma_heap/system", R_OK); }
 static int heap_alloc(size_t n) { struct nr_heap_alloc d = { .len = n, .fd_flags = O_RDWR | O_CLOEXEC }; return ioctl(g_heapfd, NR_HEAP_IOCTL_ALLOC, &d) < 0 ? -1 : (int)d.fd; }
 static int pp_hook(void *addr, int is_write, void *uc) { (void)is_write; (void)uc; return pp_fault(addr); }
 #include <sys/stat.h>
@@ -101,27 +110,30 @@ void nr_pool_fd_dev_exts(const char **dext, uint32_t *n) {
     //   (Galar #385: 29,400 frames, no failed submission; the driver had crashed exporting its memory there), and the export only if the heap can not be had. The 530 / 540 list no import and stay on the export, which they play on (#473, Paldea #30)
     if (nr_q(Q_HOST_IMPORT_OFF) && imp_dmabuf && !heap_want && !heap_never && !(getenv("DM_VK_DMAHEAP") && *getenv("DM_VK_DMAHEAP"))) {
         int himp = 0; for (uint32_t i = 0; i < ne; i++) himp |= !strcmp(ep[i].extensionName, "VK_EXT_external_memory_host");
-        if (himp && (!access("/dev/dma_heap/system-uncached", R_OK) || !access("/dev/dma_heap/system", R_OK))) heap_want = heap_auto = 1;
+        if (himp && heap_there()) heap_want = heap_auto = 1;
     }
     free(ep);
     if (!heap_want && (exp_dmabuf || exp_opaque || !xbp)) {   // (no query at all, a 1.0 instance: the opaque fd, tried)
         g_route = RT_EXPORT; g_type = exp_dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     } else if (imp_dmabuf && !heap_never) {
-        static const char *heaps[] = { "/dev/dma_heap/system-uncached", "/dev/dma_heap/system" };   // uncached first: the GPU sees the game's writes without cache upkeep
-        for (int i = 0; i < 2 && g_heapfd < 0; i++) if ((g_heapfd = open(heaps[i], O_RDONLY | O_CLOEXEC)) >= 0) g_heapname = heaps[i];
-        if (g_heapfd >= 0) { g_route = RT_HEAP; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT; g_exp_next = heap_auto && exp_dmabuf; }
+        if (heap_open()) { g_route = RT_HEAP; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT; g_exp_next = heap_auto && exp_dmabuf; }
         else if (heap_auto && (exp_dmabuf || exp_opaque)) { g_route = RT_EXPORT; g_type = exp_dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT; }
         else NLOG("[RED] memory pools: the driver imports dma-bufs but no dma-buf heap opens (errno %d)", errno);
     } else if (has_dmabuf && !heap_want) {   // Mali lists no exportable buffer, and an export tried anyway worked on some: tried, it falls back by itself
         g_route = RT_EXPORT; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     }
     if (g_route == RT_NONE) { NLOG("[RED] memory pools: the driver neither exports nor imports buffer memory: no fd route (pools not drawn)"); return; }
+    // The export can fail where the driver offers it: MediaTek's for the PowerVR BXM-8-256 hands out memory that can not be mapped (errno 38, Galar #431 / #441), and the phone was
+    //   sent to the older engine. A dma-buf from the heap can be mapped by any process that may open the heap: where the driver takes dma-bufs too it is tried once before that. Its
+    //   extension has to be on from the start. Not on Qualcomm's and Samsung's GPUs, which play on the routes above
+    g_heap_next = g_route == RT_EXPORT && imp_dmabuf && !heap_never && N.props.vendorID != 0x5143 && N.props.vendorID != 0x144D && heap_there();
     if (v10) dext[(*n)++] = "VK_KHR_external_memory";
     dext[(*n)++] = "VK_KHR_external_memory_fd";
-    if (g_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) dext[(*n)++] = "VK_EXT_external_memory_dma_buf";
-    NLOG("memory pools: %s", g_route == RT_HEAP ? "dma-bufs from Android's heap imported into the driver and mapped over the pools (to try)"
+    if (g_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT || g_heap_next) dext[(*n)++] = "VK_EXT_external_memory_dma_buf";
+    NLOG("memory pools: %s%s", g_route == RT_HEAP ? "dma-bufs from Android's heap imported into the driver and mapped over the pools (to try)"
                           : g_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "the driver's memory exported as a dma-buf and mapped over the pools (to try)"
-                                                                                     : "the driver's memory exported as an opaque fd and mapped over the pools (to try)");
+                                                                                     : "the driver's memory exported as an opaque fd and mapped over the pools (to try)",
+         g_heap_next ? "; if that fails on the first pool, dma-bufs from Android's heap (DM_VK_DMAHEAP=0: not)" : "");
 #else
     (void)dext; (void)n;
 #endif
@@ -181,17 +193,22 @@ int nr_pool_fd_add(const void *mem, uint64_t size, VkBuffer *buf, VkDeviceMemory
     munmap(tmp, n); close(fd);
     if ((r = nrv.vkBindBufferMemory(N.dev, bf, m, 0))) NLOG("[RED] memory pool %p: vkBindBufferMemory %d", mem, r);   // (the pages are already the GPU memory's: kept)
     *buf = bf; *dm = m; *shift = (VkDeviceSize)((uintptr_t)mem - a);
-    if (getenv("DM_NR_POOL_FD_CHECK")) {   // the GPU reads what the CPU wrote through the pool's pages: the first and last 16 bytes, copied out by the GPU
+    int try2 = g_second && !g_proven, same = !(try2 && r);
+    if (same && (try2 || getenv("DM_NR_POOL_FD_CHECK"))) {   // the GPU reads what the CPU wrote through the pool's pages: the first and last 16 bytes, copied out by the GPU
         void *rm; VkBuffer rb = nr_buf_make(32, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &rm, NULL);
         uint8_t keep0 = *(uint8_t *)a, keep1 = *((uint8_t *)a + n - 1); *(volatile uint8_t *)a = 0xa5; *((volatile uint8_t *)a + n - 1) = 0x5a;   // (put back below)
         uint8_t want[32]; memcpy(want, (const void *)a, 16); memcpy(want + 16, (const uint8_t *)a + n - 16, 16);
         VkCommandBuffer cb = nr_once_begin();
         VkBufferCopy cp[2] = { { 0, 0, 16 }, { n - 16, 16, 16 } }; nrv.vkCmdCopyBuffer(cb, bf, rb, 2, cp);
         nr_once_end(cb);
-        NLOG("memory pool %p+%#zx: GPU check %s (first bytes CPU %02x%02x%02x%02x GPU %02x%02x%02x%02x)", (void *)a, n, memcmp(want, rm, 32) ? "[RED] DIFFERS" : "same",
+        same = !memcmp(want, rm, 32);
+        NLOG("memory pool %p+%#zx: GPU check %s (first bytes CPU %02x%02x%02x%02x GPU %02x%02x%02x%02x)", (void *)a, n, !same ? "[RED] DIFFERS" : "same",
              want[0], want[1], want[2], want[3], ((uint8_t *)rm)[0], ((uint8_t *)rm)[1], ((uint8_t *)rm)[2], ((uint8_t *)rm)[3]);
         *(uint8_t *)a = keep0; *((uint8_t *)a + n - 1) = keep1;
     }
+    if (try2 && !same) {   // (the driver took the dma-buf, but the GPU does not read the game's memory: the pages back, no route)
+        NLOG("[RED] memory pools: dma-bufs from Android's heap taken by the driver, but not the same memory for the GPU: off for this run");
+        g_route = RT_NONE; pthread_mutex_unlock(&g_mu); nr_pool_fd_del(mem, size, bf, m); *buf = VK_NULL_HANDLE; *dm = VK_NULL_HANDLE; return 0; }
     if (!g_proven) { g_proven = 1; NLOG("memory pools: %s works (first pool %p, %zu KB)", g_route == RT_HEAP ? g_heapname : g_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "dma-buf export" : "opaque-fd export", mem, n >> 10); }
     pthread_mutex_unlock(&g_mu);
     return 1;
@@ -200,7 +217,12 @@ fail:
     if (fd >= 0) close(fd);
     if (m) nrv.vkFreeMemory(N.dev, m, NULL);
     if (bf) nrv.vkDestroyBuffer(N.dev, bf, NULL);
-    if (!g_proven) { NLOG("[RED] memory pools: %s route failed on the first pool (%s; VkResult %d, errno %d): %s", g_route == RT_HEAP ? "the dma-buf heap" : "the export", why, r, err, g_exp_next ? "the export tried" : "off for this run");
+    if (!g_proven) { int h2 = g_heap_next && heap_open(); g_heap_next = 0;
+        NLOG("%smemory pools: %s route failed on the first pool (%s; VkResult %d, errno %d): %s", g_exp_next || h2 ? "" : "[RED] ", g_route == RT_HEAP ? "the dma-buf heap" : "the export", why, r, err,
+             g_exp_next ? "the export tried" : h2 ? "a dma-buf from Android's heap tried" : "off for this run");
+        if (h2) {   // (the app hears of it before the driver gets the first one: a crash in there, or in the first minutes on it, goes to the older engine: nr_fallback.h)
+            extern void dm_nr_heap_note(void) __attribute__((weak)); if (dm_nr_heap_note) dm_nr_heap_note();
+            g_second = 1; g_route = RT_HEAP; g_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT; pthread_mutex_unlock(&g_mu); return nr_pool_fd_add(mem, size, buf, dm, shift); }
         if (g_exp_next) { g_exp_next = 0; g_route = RT_EXPORT; pthread_mutex_unlock(&g_mu); return nr_pool_fd_add(mem, size, buf, dm, shift); }   // (Xclipse with host import: heap_auto above)
         g_route = RT_NONE; }
     else NRED_ONCE(poolfd, "memory pool %p+%#llx: %s (VkResult %d, errno %d): this pool left as it is", mem, (unsigned long long)size, why, r, err);

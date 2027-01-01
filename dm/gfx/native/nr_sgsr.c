@@ -110,6 +110,9 @@ static int sg_fmt_ok(VkFormat f) {
 int nr_sgsr_takes(const nr_img *x) {   // (the callers' check before they end a pass for an upscale: gr_vk.c gr_vk_sgsr, nr_exec.c sgsr_prepare)
     return x && x->img && x->scaled && !x->drop && x->levels == 1 && x->layers <= 1 && !x->is3d && x->samples <= 1 && (x->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && sg_fmt_ok(x->fmt);
 }
+// The full-size copy reads x, so the pass that drew it must keep its store (nr_exec.c nr_img_read). Only the copy was marked (nr_tex_view binds it in x's place), so x's store
+//   was left out once nothing else read it, and on a phone the copy then took undefined memory. DM_NR_SGSR_READ=0: as before
+static void sg_src_read(nr_img *x) { static int rd = -1; if (rd < 0) { const char *e = getenv("DM_NR_SGSR_READ"); rd = !(e && *e == '0'); if (!rd) NLOG("resolution scale: pictures read by their full-size copy alone are not kept (DM_NR_SGSR_READ=0)"); } if (rd) nr_img_read(x); }
 nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *x) {
     if (!cb || !x || !x->img || !x->scaled || x->drop || x->levels != 1 || x->layers > 1 || x->is3d || x->samples > 1 || !(x->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return NULL;
     if (nr_fmt_is_int(x->fmt) || !(x->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !sg_fmt_ok(x->fmt)) return NULL;
@@ -118,6 +121,7 @@ nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *x) {
         const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if ((fp.optimalTilingFeatures & need) != need || !(x->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return NULL;
         nr_img *t = nr_img_twin(x); if (!t || t == x || !t->img || t->fmt != x->fmt || !(t->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) { G.fails++; return NULL; }
+        sg_src_read(x);
         sg_barrier(cb);   // (x was just drawn; t may still be read by an earlier pass)
         VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 0, 0, 0 }, { (int32_t)x->w, (int32_t)x->h, 1 } },
                           { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 0, 0, 0 }, { (int32_t)t->w, (int32_t)t->h, 1 } } };
@@ -131,8 +135,7 @@ nr_img *nr_sgsr_up(VkCommandBuffer cb, nr_img *x) {
     if (!sg_base()) return NULL;
     nr_img *t = nr_img_twin(x); if (!t || t == x || !t->img || !(t->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || t->fmt != x->fmt) { G.fails++; return NULL; }
     VkPipeline p = sg_pipe(t->fmt, rp); if (!p) return NULL;
-    { static int rd = -1; if (rd < 0) { const char *e = getenv("DM_NR_SGSR_READ"); rd = !(e && *e == '0'); }   // (the upscale samples x: the pass that drew it must keep its store. Before 12-10 only the twin was
-      if (rd) nr_img_read(x); }                                                                                    //   marked (nr_tex_view), so x's store was left out once nothing else read it: on a tiler the upscale read undefined memory)
+    sg_src_read(x);
     VkImageView sv = nr_view_get(x, VK_IMAGE_VIEW_TYPE_2D, x->fmt, 0, 1, 0, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView dv = nr_view_get(t, VK_IMAGE_VIEW_TYPE_2D, t->fmt, 0, 1, 0, 1, NULL, VK_IMAGE_ASPECT_COLOR_BIT);
     VkDescriptorSet ds = sv && dv ? nr_desc_alloc(G.dsl) : VK_NULL_HANDLE; if (!ds) { G.fails++; return NULL; }

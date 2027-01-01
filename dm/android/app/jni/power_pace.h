@@ -21,6 +21,10 @@ enum { PP_LOW = 75, PP_TOP = 90, PP_WIN = 40, PP_WAIT0 = 4, PP_WAIT_MAX = 64 };
 enum { PP_FAST_LOW = 60, PP_FAST_WIN = 300, PP_FAST_LATE = 3, PP_FAST_BACK = 12, PP_FAST_BACK_MAX = 96 };
 typedef struct { int pct, efficient; int n, late, wait, back, clean; double cpu, gpu; int ngpu; int fn, flate, fclean, fback, fup; int tight; } power_pace;
 static inline int pp_fast(double period) { return period > 0 && period < 20.5; }
+// Battery saver: 85 % of the frame at once, whatever the room (12-31; in Legends: Z-A since 12-29). It was all of it: the clocks fell until a frame just fitted, and every one that weighed a
+//   little more came a refresh late. At 50 fps and up the target of the others
+enum { PP_SAVER = 85 };
+static inline int pp_saver(double period, int pct, int eco) { return pp_fast(period) && eco && pct < PP_SAVER ? pct : PP_SAVER; }
 static inline void pp_init(power_pace *p) { memset(p, 0, sizeof *p); p->pct = PP_LOW; p->back = p->wait = PP_WAIT0; p->fback = PP_FAST_BACK; }
 // one frame: ms since the last present, the frame's own length, its CPU work and GPU time (gpu <= 0: not known), limited: picture or frame rate given up already.
 //   Returns 1 when pct or efficient changed

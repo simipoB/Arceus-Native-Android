@@ -1,4 +1,4 @@
-// The touch-menu watcher's all-memory scans (touch_sched.h, fable-loads.md L2) on a fake clock: the watcher's loop (touch_menu.c watch_main: a look every 0.5 s)
+// The touch-menu watcher's all-memory scans (touch_sched.h, loads notes L2) on a fake clock: the watcher's loop (touch_menu.c watch_main: a look every 0.5 s)
 //   driven with a pane count and a load flag, each all-memory scan reading 2 GB and taking 2 s (#112's phone: 1.7-2.5 s on the title screen), against the rule
 //   before 2026-11-24 (a scan whenever none were known, every 12 s while under 2000). Expected values are hand-written.
 // Linux / WSL / macOS: cc -O1 -Wall -o /tmp/t_touch_sched t_touch_sched.c && /tmp/t_touch_sched

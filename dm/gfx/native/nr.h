@@ -60,6 +60,8 @@ extern nr_vkfn nrv;
 // ---------- The older engine's driver rules (dm/gfx/nvn/vk_quirks.h, Q_*) for this device (nr_quirk.c) ----------
 void nr_quirk_init(void);            // nr_core.c, before vkCreateDevice: the GPU's description (gpu_id), logged
 void nr_quirk_g615(void);            // Q_G615_SAFE: DM_VK_UBO_SNAPSHOT / DM_VK_BC_TRANSCODE set as the older engine sets them (before the format table)
+int nr_bc_decoded(void);             // vk_quirks.h gpu_bc_decoded: BC textures decoded to RGBA, not converted, on a GPU without them (the setup asks the same: tex_prefill.c)
+void nr_bc_tell(int has_bc, int has_etc2);   // what this GPU's rule for BC textures is, told to the app (android_main.c dm_tex_note)
 void nr_quirk_report(void);          // the rest of the table on Arm's driver, for the log
 int nr_q(int q);                     // vk_quirks.h quirk_default for this GPU (0 before nr_quirk_init)
 int nr_qnote(int q, int value, int from_env);   // vk_quirks.h quirk_note: the "[quirk]" line, once per rule
@@ -94,6 +96,7 @@ typedef struct {
     int out_layer;            // vertex shaders may write gl_Layer (Vulkan 1.2 shaderOutputLayer + shaderOutputViewportIndex): gr_vk.c DM_GR_LAYERED
     int u8_index;             // VK_EXT_index_type_uint8
     int custom_border;        // VK_EXT_custom_border_color
+    int astc8;                // VK_EXT_astc_decode_mode: ASTC in linear formats decoded to 8 bits a channel (nr_tex.c nr_view_get; DM_NR_ASTC_RGBA8)
     int divisor;              // VK_EXT_vertex_attribute_divisor
     uint32_t maxpush;         // VK_KHR_push_descriptor: a program with at most this many descriptors has them pushed into the command buffer, no set (0: none; DM_NR_PUSH=0)
     int dynren;               // dynamic rendering (Vulkan 1.3 or VK_KHR_dynamic_rendering, feature on); without it (Vulkan 1.0-1.2 GPUs) every pass is a render pass (nr_rp.c)
@@ -101,7 +104,8 @@ typedef struct {
     int fctl;                 // shaders may ask for SignedZeroInfNanPreserve on 32-bit floats (Vulkan 1.2, or VK_KHR_shader_float_controls enabled): nr_shader.c spv_norm
     int imageless;            // Vulkan 1.2 imagelessFramebuffer: render passes in place of dynamic rendering can be used (nr_rp.c)
     int store_none;           // VK_ATTACHMENT_STORE_OP_NONE: 1 Vulkan 1.3 or VK_KHR / VK_EXT_load_store_op_none (both pass kinds), 2 VK_QCOM_render_pass_store_ops only (render passes only), 0 none
-    int load_none;            // VK_ATTACHMENT_LOAD_OP_NONE_EXT: VK_KHR / VK_EXT_load_store_op_none enabled (no core version before 1.4 has it); DM_GR_LOAD_NONE=0 / 1, unset: Qualcomm only (gr_vk.c)
+    int load_none;            // VK_ATTACHMENT_LOAD_OP_NONE_EXT: VK_KHR / VK_EXT_load_store_op_none enabled (no core version before 1.4 has it); DM_GR_LOAD_NONE=0 / 1, unset: Qualcomm and PowerVR (gr_vk.c)
+    int none_ext;             // VK_KHR / VK_EXT_load_store_op_none is listed, used or not: tells the newer PowerVRs (Tensor G5 and later; gr_vk.c hoist_on)
     int has_bc, aniso, dual_src, logic_op, depth_clamp, nonsolid, ind_blend, geom, tess;
     int origin_ll, depth_zero, tex_pool_n;   // NVN window origin (1 lower left), depth mode (1 near = 0), texture pool size
     VkBuffer zero_buf;        // 64 KB of zeros: unbound buffers and vertex attributes read 0, as on the Switch
@@ -113,9 +117,18 @@ uint32_t nr_mem_type(uint32_t bits, VkMemoryPropertyFlags want);
 VkBuffer nr_buf_make(VkDeviceSize n, VkBufferUsageFlags use, VkMemoryPropertyFlags props, void **map, VkDeviceMemory *mem);
 
 // Game memory pools: an address (a host pointer: the game's own memory) → the Vulkan buffer holding it and the offset there; left = bytes from there to the pool's end
+// ---- nr_memory.c: the GPU memory counted, and given back when the phone runs short
+void nr_memory_install(void), nr_memory_log(void), nr_memory_frame(void), nr_mem_pressure(int why); int nr_memory_short(void); extern uint64_t g_nr_scratch, g_nr_scratch_most, g_nr_stage;   // the submissions' scratch chunks (now, at most), the upload-ahead worker's staging: bytes
+int nr_scratch_keep(void);                                                  // nr_core.c: DM_NR_SCRATCH_KEEP=1, neither given back
+ uint64_t nr_memory_live(uint64_t *peak, unsigned *n);
+typedef struct { uint64_t live, unread, big, bare; int n, nunread, big_flags, nbare; } nr_pool_stat;
+void nr_pool_stats(nr_pool_stat *s);                                        // nr_core.c
+void nr_img_stats(uint64_t *all, uint64_t *targets, uint64_t *ahead); int nr_img_drop_ahead(uint64_t *bytes);   // nr_tex.c
+int nr_pool_has(uint64_t addr, VkDeviceSize *left);                         // nr_core.c: in a pool with GPU memory? (nr_pool_buf without counting it as read)
 void nr_pool_add(const void *mem, uint64_t size);
 void nr_pool_del(const void *mem);
 int nr_pool_del_late(const void *mem); void nr_pool_del_pages(void), nr_pool_late_frame(void);   // (the same without waiting for the GPU, in two steps: nr_core.c)
+int nr_pool_in(uint64_t addr);                      // in a pool with GPU memory at this moment? (nr_core.c; nr_pool_buf without handing anything out)
 int nr_pool_buf(uint64_t addr, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *left);
 // what the GPU reads through a draw's addresses stays inside the pool (DM_NR_IND_BOUND=0: unchecked, as before): of max records of rec bytes, stride apart, in the
 // left bytes from the first, how many fit (0: none, the draw is left out); of count indices of bpi bytes, how many fit
@@ -138,7 +151,7 @@ void nr_pool_fd_del(const void *mem, uint64_t size, VkBuffer buf, VkDeviceMemory
 
 // Submissions: a command buffer for the work in order (cb) and one run before it for uploads and image set-up (pre); per-submission scratch memory (arena) and
 // descriptor sets, reused once the submission's fence has passed
-typedef struct nr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize size, used; struct nr_chunk *next; } nr_chunk;
+typedef struct nr_chunk { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; VkDeviceSize size, used; struct nr_chunk *next; int idle; } nr_chunk;   // (idle: submissions of its slot in a row that did not touch it)
 typedef struct { void *ptr; uint32_t mode, value; } nr_cpu_write;   // mode 0: write value (32-bit), 1: add value, 2: a counter report (16 bytes: value 0, timestamp in ns)
 typedef struct {
     VkCommandPool pool; VkCommandBuffer cb, pre; VkFence fence; uint64_t value; int busy, pre_used;
@@ -166,6 +179,7 @@ void nr_once_end(VkCommandBuffer cb);
 void nr_once_end_nowait(VkCommandBuffer cb);   // submitted, not waited for (same queue: ordered before every later submission); freed once done
 void nr_sub_begin(void);
 void nr_sub_split(void);
+void nr_gpu_time_mark(void);                  // nr_core.c: behind a submission that waits for something outside the GPU (the window's copy): that wait is no frame's GPU time
 void nr_vrs_set(VkCommandBuffer cb, uint32_t px);   // nr_core.c: the fragment shading rate (px x px pixels a fragment) from here on in cb; nothing without N.vrs
 void nr_pre_uploaded(uint64_t bytes); uint64_t nr_upload_split_bytes(void);   // nr_core.c: texture uploads sent to the GPU in parts (DM_NR_UPLOAD_SPLIT_MB)
 uint64_t nr_cur_frame(void); void nr_frame_gpu_pending(uint64_t f, int d);
@@ -235,10 +249,12 @@ void nr_res_frame(void);                      // each frame's end (nr_exec_frame
 // Reading the pixel under the one drawn (texelFetch at gl_FragCoord), at a resolution scale. The translated shaders take gl_FragCoord to the game's full size and the
 //   coordinates back down, cut to whole numbers both times: at 70 % one column and one row in seven came out one short, so 27 % of the pixels of every full-screen
 //   step (Legends: Arceus's lighting, shadow mask, post effects) read their neighbour. Their other mode, asked for by a negative scale, adds the rest of the
-//   division back and lands on the pixel itself: used where the image is as large as the pass's targets. The scale a hair larger (2e-6): a pixel centre that divides
-//   to a whole number (3.5 / 0.7) stays below it on every GPU, whatever its division's last bit. DM_NR_PIXEL_EXACT=0: as before
+//   division back and lands on the pixel itself: used where the image is as large as the pass's targets. The scale a hair smaller (2e-6): a pixel centre that divides
+//   to a whole number (3.5 / 0.7) stays past it on every GPU, whatever its division's last bit, and the texture's size, which the shaders divide by the same scale and
+//   cut, stays the game's (a hair larger, until 12-31: 1919 for 1920, and the steps that find their pixel by the size, water reflections among them, were off by one
+//   over most of the picture). DM_NR_PIXEL_EXACT=0: as before
 int nr_pixel_exact(void);   // nr_exec.c
-static inline float nr_px_scale(float s) { return s * 1.000002f; }
+static inline float nr_px_scale(float s) { return s * 0.999998f; }
 static inline float nr_img_sx(const nr_img *x) { return x && x->scaled ? (float)x->w / (float)x->lw : 1.0f; }
 static inline float nr_img_sy(const nr_img *x) { return x && x->scaled ? (float)x->h / (float)x->lh : 1.0f; }
 nr_img *nr_img_twin(nr_img *x);               // x at the game's size (x itself when it is not scaled; NULL: not made)
@@ -301,7 +317,7 @@ typedef struct nr_shader {
     VkShaderModule tfmod;                       // their capture variant (spv_tf_variant): the outputs stored into storage buffers NR_TF_BIND + b
     spv_input glin[32]; int nglin;              // (the GL-depth variant's own inputs: their types decide the vertex formats when it is used, pso_make)
     uint32_t *vcode, *glcode; size_t vnw, glnw;   // vertex shaders: their code (and the GL-depth variant's), kept for the integer-read variants below
-    struct { uint32_t um, sm; int gl, lay; uint64_t drop; VkShaderModule m; } vraw[16]; int nvraw;   // (lay: gl_Layer from SpecId NR_LAYER_SPEC, spv_layer_out)
+    struct { uint32_t um, sm; int gl, lay, gone; uint64_t drop; VkShaderModule m; } vraw[16]; int nvraw;   // (lay: gl_Layer from SpecId NR_LAYER_SPEC, spv_layer_out)
     uint8_t lbias;                              // (its gl_Layer writes less SpecId SPV_LAYER_BIAS_SPEC_ID: spv_layer_bias, a layered pass drawn in groups (nr_layer_cap))
     int8_t lay_ok;                              // (vertex shaders: 0 not asked yet, 1 the gl_Layer variant can be made, -1 not: nr_vs_layer_ok)   // (vertex variants: 8 / 16-bit integer formats under float inputs read as integers and bitcast, spv_vin_raw (Arm GPUs); outputs the fragment stage never reads dropped, spv_drop_outputs)
     VkShaderModule glmod;                       // vertex shaders on a GPU without VK_EXT_depth_clip_control (Mali): the translator's GL-depth variant (<key>.gl.spv, z remapped from [-w, w]), used for GL-depth draws
@@ -309,8 +325,12 @@ typedef struct nr_shader {
     int8_t sidx[64]; uint8_t nsidx;             // each texture / image binding's place among the support buffer's render scales (the translator's descriptor order: textures by
                                                 // binding, then images; -1 none, 100 past the table) and how many there are (nr_exec.c sup_prepare: resolution scale)
     uint64_t fnv;                               // (fragment shaders: FNV-1a of the SPIR-V before DM_NR_FS_RELAXED, nr_mm.c's name for it when that is off; gr_vk.c DM_GR_HALF)
+    // The code and modules above are there only while held (nr_code_hold / nr_code_let) or used in the last seconds; packed copies wait for the next pipeline that wants them
+    uint8_t *pk, *gpk; uint32_t pkn, gpkn; int pins; uint32_t used; struct fvar *fv;   // (fv: a fragment shader's module variants)
     struct nr_shader *plain;                    // (nr_shader.c shader_plain: without the float rules, for a pipeline that crashed the driver; NULL until asked for)
 } nr_shader;
+int nr_code_hold(nr_shader *s); void nr_code_let(nr_shader *s);   // around any use of code / vcode / glcode / mod / glmod / vraw / fv (NULL: nothing to do); 0: no memory for it. Whether there is code at all: nw / vnw / glnw
+void nr_code_stats(uint64_t *raw, uint64_t *packed, uint32_t *out, uint32_t *all);
 enum { NR_TF_BIND = 320 };   // the capture buffers' bindings (past every stage's range)
 typedef struct nr_prog {
     nr_shader *sh[6]; int compute, tf, push, stw, sup, dyn;   // dyn: its uniform buffers are dynamic ones (DM_NR_DYNUBO, nr_dyn_fix): that many, at bindings dynb (in order)

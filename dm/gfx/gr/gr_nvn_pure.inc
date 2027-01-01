@@ -251,7 +251,8 @@ GRN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size;
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a sparse virtual pool's own address range (see MapVirtual)
-    else if (o->mem) { mtl_pool_add(o->mem, o->size); if (mtl_pool_flags) mtl_pool_flags(o->mem, o->flags); nvn_dirty_add_range(o->mem, o->size); }   // (flags: nvn_vk.c's pool census)
+    else if (o->mem) { extern int nr_pool_bare(const void *, uint64_t, int) __attribute__((weak));   // (nr_core.c: a render-target pool the native renderer needs no GPU memory for; by hand 12-31, as hle_nvn.c has it)
+        if (!(nr_pool_bare && nr_pool_bare(o->mem, o->size, o->flags))) mtl_pool_add(o->mem, o->size); if (mtl_pool_flags) mtl_pool_flags(o->mem, o->flags); nvn_dirty_add_range(o->mem, o->size); }   // (flags: nvn_vk.c's pool census)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
     OLOG("MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, o->size, o->flags);
@@ -261,7 +262,9 @@ GRN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) { rq_drain(); if (((pool_t *)
     if (((pool_t *)p)->mem && !(((pool_t *)p)->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
  nvn_dirty_remove_range(((pool_t *)p)->mem);
    extern void gr_pool_del_begin(void) __attribute__((weak)), gr_pool_del_end(void) __attribute__((weak));   // (DM_GR=2: not while the game renderer records)
-   if (gr_pool_del_begin) gr_pool_del_begin(); mtl_pool_del(((pool_t *)p)->mem); if (gr_pool_del_end) gr_pool_del_end(); } mtl_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
+   extern int nr_pool_del_late(const void *) __attribute__((weak)); extern void nr_pool_del_pages(void) __attribute__((weak));   // (the native renderer: without waiting for the GPU, the pages outside the lock; by hand 12-31, as the generator writes it)
+   if (gr_pool_del_begin) gr_pool_del_begin(); int late = nr_pool_del_late && nr_pool_del_pages && nr_pool_del_late(((pool_t *)p)->mem); if (!late) mtl_pool_del(((pool_t *)p)->mem); if (gr_pool_del_end) gr_pool_del_end();
+   if (late) nr_pool_del_pages(); } mtl_alias_drop_pool(p); ((pool_t *)p)->magic = 0; }
 GRN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) { const pool_t *o = (const pool_t *)p; if (o->mem) ft_flush(o->mem + off, n); }
 GRN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) { return (NVNbufferAddress)((const pool_t *)p)->mem; }
 GRN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
